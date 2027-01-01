@@ -92,7 +92,7 @@ fn clean_diff_path(raw: &str) -> String {
 }
 
 fn parse_hunk_range_token(token: &str) -> Option<(u32, u32)> {
-    let digits = token.trim_start_matches(|c: char| c == '-' || c == '+');
+    let digits = token.trim_start_matches(['-', '+']);
     if let Some((start_s, len_s)) = digits.split_once(',') {
         let start = start_s.parse::<u32>().ok()?;
         let len = len_s.parse::<u32>().ok()?;
@@ -184,7 +184,8 @@ pub fn parse_unified_diff_spans(diff_text: &str) -> (Vec<ChangedFileSpan>, bool)
 
     // Also scan standard `--- ` / `+++ ` / `@@ ` headers so multi-file diffs that
     // omit `diff --git` separators or have compact hunk bodies never drop files.
-    let mut seen_file_hunks: BTreeSet<(String, Option<(u32, u32)>, Option<(u32, u32)>)> = spans
+    type FileHunkKey = (String, Option<(u32, u32)>, Option<(u32, u32)>);
+    let mut seen_file_hunks: BTreeSet<FileHunkKey> = spans
         .iter()
         .map(|s| (s.path.clone(), s.old_lines, s.new_lines))
         .collect();
@@ -782,7 +783,10 @@ pub async fn execute_diff_tour(
         }
     }
 
-    let all_rows = store.list(&namespace, None, None).await.unwrap_or_default();
+    let all_rows = store
+        .list(&namespace, None, None)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let visible_rows: Vec<SearchResult> = all_rows
         .into_iter()
         .filter(|r| !crate::registry::is_registry_row(&r.payload.metadata))
@@ -824,7 +828,7 @@ pub async fn execute_diff_tour(
         if let Some(raw_calls) = row.payload.metadata.get("calls").and_then(|v| v.as_array()) {
             for c in raw_calls.iter().filter_map(|v| v.as_str()) {
                 let terminal = c
-                    .rsplit(|ch: char| ch == ':' || ch == '.')
+                    .rsplit([':', '.'])
                     .next()
                     .unwrap_or(c)
                     .to_ascii_lowercase();

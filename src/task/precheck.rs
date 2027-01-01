@@ -560,19 +560,43 @@ mod tests {
     #[tokio::test]
     async fn precheck_ignores_unnormalized_targets_on_auto_ingestor_and_qualified_rows() {
         let mock = crate::guard::testkit::MockStore::new();
+        // Seed a distinct, properly normalized row that is neither
+        // auto-ingested nor namespace-qualified.
+        crate::traits::VectorStore::upsert(
+            &mock,
+            "ns",
+            "ns::src/real.rs",
+            vec![0.0; 4],
+            crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: "alice".into(),
+                memory_type: "file".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
         for (id, user_id, metadata) in [
-            ("ns::src/lib.rs", "auto-ingestor", serde_json::json!({})),
-            // Bare id with auto-ingestor user_id: only the user_id arm skips it.
+            // Auto-ingestor user_id: skipped by user_id arm only.
             (
                 "ingested-bare-doc",
                 "auto-ingestor",
-                serde_json::json!({ "related_to": ["src/lib.rs"] }),
+                serde_json::json!({ "related_to": ["src/real.rs"] }),
             ),
-            // Qualified id with non-ingestor user_id: only the `::` arm skips it.
+            // Qualified id with auto-ingestor user_id: skipped by BOTH arms.
+            (
+                "ns::src/generated.rs",
+                "auto-ingestor",
+                serde_json::json!({ "related_to": ["src/real.rs"] }),
+            ),
+            // Qualified id with non-ingestor user_id: skipped by qualified id arm only.
             (
                 "ns::src/main.rs",
                 "alice",
-                serde_json::json!({ "related_to": ["src/lib.rs"] }),
+                serde_json::json!({ "related_to": ["src/real.rs"] }),
             ),
         ] {
             crate::traits::VectorStore::upsert(
@@ -597,5 +621,15 @@ mod tests {
         normalize_and_precheck_namespace(store, "ns")
             .await
             .expect("ingested/qualified rows are skipped by normalization and must not block AC4");
+        // Removing either skip arm would let normalization rewrite the
+        // skipped rows' declared target to the materialized row id.
+        for id in ["ingested-bare-doc", "ns::src/main.rs"] {
+            let metadata = mock.metadata_of("ns", id).expect("seeded row");
+            assert_eq!(
+                metadata["related_to"][0],
+                serde_json::json!("src/real.rs"),
+                "row {id} must not be rewritten by normalization"
+            );
+        }
     }
 }

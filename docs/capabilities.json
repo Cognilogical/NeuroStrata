@@ -176,7 +176,7 @@
     },
     {
       "id": "harness-plugin-session-stamp",
-      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. (Hermes uses a Python shim + Node bridge; session stamping is not implemented in the v1 bridge.)",
+      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. Official Nous Hermes (hermesagent.com) plugin stamps session ids via Python shim + Node bridge, passing session_id through @neurostrata/plugin-core, returning modifiedArgs when inputs change, defaulting strictMode to true (fail-closed).",
       "entrypoints": [
         {
           "kind": "ts_fn",
@@ -294,6 +294,99 @@
         "expected_failure": "missing namespace rejection must set isError"
       },
       "docs": ["docs/features-api/mcp-and-http-api.md"]
+    },
+    {
+      "id": "realtime-mesh-transport",
+      "claim": "Starting a real-time NeuroMesh node through POST /mesh/realtime persists inbound twin and cognitive deltas as mesh-stamped LadybugStore rows that survive store reopen across peers.",
+      "entrypoints": [
+        {
+          "kind": "http_route",
+          "file": "src/daemon.rs",
+          "symbol": "/mesh/realtime"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/daemon.rs",
+          "symbol": "handle_http_mesh_realtime"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/synaptic_mesh/cli.rs",
+          "symbol": "daemon_mesh_up_at"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/synaptic_mesh/reactor.rs",
+          "symbol": "persist_twin_delta_to_store"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/daemon.rs",
+          "symbol": "handle_http_mesh_realtime"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "daemon::tests::mesh_realtime_http_up_join_peers_persists_ladybug_rows"
+      },
+      "persistence": {
+        "probe_test": "daemon::tests::mesh_realtime_http_up_join_peers_persists_ladybug_rows",
+        "reopen": true
+      },
+      "mutation": {
+        "patch": "tests/capability-mutations/realtime-mesh-transport.patch",
+        "expected_failure": "deltas published through the daemon route must persist in node B's store"
+      },
+      "docs": [
+        "docs/features-api/mcp-and-http-api.md",
+        "docs/features-api/cli-reference.md"
+      ]
+    },
+    {
+      "id": "learning-promotion-guards",
+      "claim": "Promoting or rolling back a learning candidate copies the serving bundle to the root cache before mutating ActiveManifest and fails closed without mutating manifest state when root-cache sync fails.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "promote"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "rollback"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "copy_bundle_to_root_cache"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "safe_candidate_bundle_dir"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "learning::trainer::tests::promote_fails_closed_on_root_cache_copy_failure_and_keeps_manifest"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/learning-promotion-guards.patch",
+        "expected_failure": "on an `Ok` value"
+      },
+      "docs": ["docs/features-api/cli-reference.md"]
     }
   ]
 }

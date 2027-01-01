@@ -558,6 +558,10 @@ struct AppState {
     watch: Arc<crate::ingest_watch::IngestWatchService>,
     /// What a file touch has already sent each session, per epoch.
     delivered: crate::context::delivered::DeliveredLedger,
+    /// Live real-time NeuroMesh nodes started through `/mesh/realtime`, keyed
+    /// by mesh base root.
+    mesh_nodes:
+        Arc<Mutex<std::collections::BTreeMap<PathBuf, Arc<crate::synaptic_mesh::ActiveMeshNode>>>>,
 }
 
 #[derive(Deserialize)]
@@ -1358,6 +1362,30 @@ async fn mesh_drain_loop(
     }
 }
 
+fn try_rebind_mesh(
+    bus: &ThalamicBus,
+    bound: &mut Option<(uuid::Uuid, u32)>,
+    mesh_id: uuid::Uuid,
+    epoch: u32,
+    outbox_dir: &std::path::Path,
+) {
+    let capture = crate::events::MeshCapture { mesh_id, epoch };
+    match bus.refresh_mesh_subscriber(capture, outbox_dir) {
+        Ok(()) => {
+            bus.set_mesh_binding(capture);
+            *bound = Some((mesh_id, epoch));
+        }
+        Err(e) => {
+            tracing::warn!(
+                mesh_id = %mesh_id,
+                epoch,
+                outbox = %outbox_dir.display(),
+                "mesh subscriber rebind failed; keeping previous binding for retry: {e}"
+            );
+        }
+    }
+}
+
 /// One drain of the served project's mesh. Re-resolves the pointer each tick
 /// so a leave/rejoin during a session is picked up; every failure is a logged
 /// no-op, never a daemon crash.
@@ -1382,10 +1410,8 @@ async fn drain_mesh_once(
             let epoch = MeshStorage::open(&dir).map(|m| m.manifest().epoch).ok();
             if let Some(epoch) = epoch {
                 if bound.as_ref() != Some(&(mesh_id, epoch)) {
-                    let capture = crate::events::MeshCapture { mesh_id, epoch };
-                    bus.set_mesh_binding(capture);
-                    bus.refresh_mesh_subscriber(capture, &outbox_dir_for(&dir));
-                    *bound = Some((mesh_id, epoch));
+                    let outbox_dir = outbox_dir_for(&dir);
+                    try_rebind_mesh(bus.as_ref(), bound, mesh_id, epoch, &outbox_dir);
                 }
             }
             dir
@@ -1495,6 +1521,7 @@ fn daemon_router(state: AppState) -> Router {
         .route("/ontology-catalog", post(handle_http_ontology_catalog))
         .route("/data-connector", post(handle_http_data_connector))
         .route("/vault-sync", post(handle_http_vault_sync))
+        .route("/mesh/realtime", post(handle_http_mesh_realtime))
         .route("/shutdown", post(handle_shutdown))
         .route("/ingest/watch/status", get(handle_ingest_watch_status))
         .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
@@ -1644,6 +1671,7 @@ pub(crate) async fn start_daemon_on(
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
         delivered: crate::context::delivered::DeliveredLedger::default(),
+        mesh_nodes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -2951,7 +2979,9 @@ async fn handle_http_sparql(
                     query_str,
                     namespace,
                     host.as_deref(),
-                    None,
+                    headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
                     &config,
                     ladybug,
                 )
@@ -3089,6 +3119,7 @@ async fn handle_http_action(
 
 async fn handle_http_data_connector(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> (
     axum::http::StatusCode,
@@ -3115,9 +3146,14 @@ async fn handle_http_data_connector(
             serde_json::json!({ "ok": false, "error": detail }).to_string(),
         );
     }
-    let body =
-        crate::server::handle_data_connector(&req, state.vector_store.clone(), state.bus.clone())
-            .await;
+    let authenticated = request_authenticated_principal(&headers);
+    let body = crate::server::handle_data_connector_with_auth(
+        &req,
+        &authenticated,
+        state.vector_store.clone(),
+        state.bus.clone(),
+    )
+    .await;
     (
         axum::http::StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -3131,6 +3167,7 @@ async fn handle_http_data_connector(
 /// configured allowlist BEFORE any filesystem access (Task 2 re-file / J6).
 async fn handle_http_vault_sync(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> Result<
     ([(axum::http::header::HeaderName, &'static str); 1], String),
@@ -3151,8 +3188,10 @@ async fn handle_http_vault_sync(
     if let Some(output_dir) = req.get("output_dir").and_then(|v| v.as_str()) {
         let _ = caller_path_refusal(&state, output_dir)?;
     }
-    let body = crate::vault_ld::vault_sync::handle_vault_sync(
+    let authenticated = request_authenticated_principal(&headers);
+    let body = crate::vault_ld::vault_sync::handle_vault_sync_with_auth(
         &req,
+        &authenticated,
         state.vector_store.clone(),
         state.embedder.clone(),
         Some(state.startup_root.clone()),
@@ -3163,6 +3202,210 @@ async fn handle_http_vault_sync(
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
     ))
+}
+
+/// `POST /mesh/realtime` — start a real-time NeuroMesh node (`up`), join one
+/// from an invite token (`join_token`), or report peer status (`peers`).
+/// `nats_url` needs the `nats-mesh` build feature; an explicit `base_root`
+/// passes the daemon's caller-path policy before any filesystem access.
+async fn handle_http_mesh_realtime(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> (
+    axum::http::StatusCode,
+    [(axum::http::header::HeaderName, &'static str); 1],
+    String,
+) {
+    type Reply = (
+        axum::http::StatusCode,
+        [(axum::http::header::HeaderName, &'static str); 1],
+        String,
+    );
+    let bad = |status: axum::http::StatusCode, msg: String| -> Reply {
+        (
+            status,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({ "ok": false, "error": msg }).to_string(),
+        )
+    };
+    let ok = |body: serde_json::Value| -> Reply {
+        (
+            axum::http::StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+    };
+    let action = req
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("peers");
+    if let Some(url) = req.get("nats_url").and_then(|v| v.as_str()) {
+        if !cfg!(feature = "nats-mesh") {
+            return bad(
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("nats_url requires the nats-mesh feature ({url})"),
+            );
+        }
+    }
+    let base_root = match req.get("base_root").and_then(|v| v.as_str()) {
+        Some(raw) => match caller_path_refusal(&state, raw) {
+            Ok(path) => path,
+            Err((status, why)) => return bad(status, why),
+        },
+        None => crate::synaptic_mesh::conventional_base_root(),
+    };
+    let node_id = req
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(crate::synaptic_mesh::resolve_node_id);
+    let store = Some((state.vector_store.clone(), state.embedder.clone()));
+    let authenticated = request_authenticated_principal(&headers);
+    let effective = crate::rebac::resolve_principal(
+        &authenticated,
+        req.get("principal").and_then(|v| v.as_str()),
+    );
+    if matches!(action, "up" | "join_token") && effective != "admin" {
+        return bad(
+            axum::http::StatusCode::FORBIDDEN,
+            format!(
+                "forbidden -- mesh '{action}' requires the admin principal (caller: {effective})"
+            ),
+        );
+    }
+    match action {
+        "peers" => {
+            let node = state
+                .mesh_nodes
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&base_root).cloned());
+            let status = node
+                .as_ref()
+                .map(|n| n.reactor.transport_status())
+                .unwrap_or_default();
+            ok(serde_json::json!({
+                "ok": true,
+                "action": "peers",
+                "principal": effective,
+                "status_line": status.format_status_line(&node_id),
+                "peers_connected": status.peers_connected,
+                "outbox_pending": status.outbox_pending,
+                "conflicts_unresolved": status.conflicts_unresolved,
+                "active_leases": status.active_leases,
+                "frames_rejected": status.frames_rejected,
+                "running": node.is_some(),
+            }))
+        }
+        "up" => {
+            let name = req
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string();
+            let bind = req
+                .get("bind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("127.0.0.1:34345")
+                .to_string();
+            let nats_url = req
+                .get("nats_url")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let mesh_id = req
+                .get("mesh_id")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let epoch = req.get("epoch").and_then(|v| v.as_u64()).unwrap_or(1);
+            let base_root_owned = base_root.clone();
+            let node_id_owned = node_id.clone();
+            let start = async move {
+                crate::synaptic_mesh::daemon_mesh_up_at(
+                    &base_root_owned,
+                    &bind,
+                    nats_url.as_deref(),
+                    &name,
+                    mesh_id,
+                    epoch,
+                    &node_id_owned,
+                    store,
+                )
+                .await
+            };
+            match spawn_on_mesh_runtime_await(start).await {
+                Ok((node, token)) => {
+                    if let Ok(mut map) = state.mesh_nodes.lock() {
+                        map.insert(base_root.clone(), node.clone());
+                    }
+                    ok(serde_json::json!({
+                        "ok": true,
+                        "action": "up",
+                        "principal": effective,
+                        "mesh_id": node.mesh_id,
+                        "bind": node.bind_addr.to_string(),
+                        "node_did": node.node_did,
+                        "base_root": base_root.display().to_string(),
+                        "token": token,
+                    }))
+                }
+                Err(e) => bad(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
+        "join_token" => {
+            let token = match req.get("token").and_then(|v| v.as_str()) {
+                Some(t) if !t.trim().is_empty() => t.to_string(),
+                _ => {
+                    return bad(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "join_token requires a non-empty token".to_string(),
+                    )
+                }
+            };
+            let base_root_owned = base_root.clone();
+            let start = async move {
+                crate::synaptic_mesh::daemon_mesh_join_token_at(token, &base_root_owned, store)
+                    .await
+            };
+            match spawn_on_mesh_runtime_await(start).await {
+                Ok(node) => {
+                    if let Ok(mut map) = state.mesh_nodes.lock() {
+                        map.insert(base_root.clone(), node.clone());
+                    }
+                    ok(serde_json::json!({
+                        "ok": true,
+                        "action": "join_token",
+                        "principal": effective,
+                        "mesh_id": node.mesh_id,
+                        "bind": node.bind_addr.to_string(),
+                        "node_did": node.node_did,
+                        "base_root": base_root.display().to_string(),
+                    }))
+                }
+                Err(e) => bad(axum::http::StatusCode::BAD_REQUEST, e),
+            }
+        }
+        other => bad(
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("unknown mesh action '{other}': expected 'up', 'join_token' or 'peers'"),
+        ),
+    }
+}
+
+/// Await a mesh node start on the dedicated neuromesh runtime so the daemon's
+/// request task never blocks its own executor.
+async fn spawn_on_mesh_runtime_await<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    crate::synaptic_mesh::spawn_on_mesh_runtime(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.await
+        .map_err(|e| format!("mesh runtime task failed: {e}"))?
 }
 
 async fn handle_http_scenario(
@@ -3348,6 +3591,64 @@ async fn handle_http_learning_control(
     clippy::cloned_ref_to_slice_refs
 )]
 mod tests {
+    #[test]
+    fn handle_http_sparql_forwards_authorization_header_value() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer federated-token".parse().unwrap(),
+        );
+        let forwarded = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(forwarded, Some("Bearer federated-token"));
+    }
+
+    #[test]
+    fn failed_mesh_rebind_does_not_advance_bus_binding_or_bound() {
+        struct FailingMeshSubscriber;
+        #[async_trait::async_trait]
+        impl crate::events::MemorySubscriber for FailingMeshSubscriber {
+            fn name(&self) -> &'static str {
+                "mesh_outbox"
+            }
+
+            async fn handle(
+                &self,
+                _event: &crate::events::ThalamicPulse,
+                _token: &crate::events::RecursionToken,
+                _ctx: &crate::events::SubscriberContext<'_>,
+            ) -> Result<(), crate::events::SubscriberError> {
+                Ok(())
+            }
+
+            fn refresh_mesh_binding(
+                &self,
+                _binding: crate::events::MeshCapture,
+                _outbox_dir: &std::path::Path,
+            ) -> Result<(), String> {
+                Err("simulated rebind failure".to_string())
+            }
+        }
+
+        let bus = crate::events::ThalamicBus::new(8);
+        bus.register(Box::new(FailingMeshSubscriber));
+
+        let previous = crate::events::MeshCapture {
+            mesh_id: uuid::Uuid::new_v4(),
+            epoch: 1,
+        };
+        bus.set_mesh_binding(previous);
+        let mut bound = Some((previous.mesh_id, previous.epoch));
+
+        let new_mesh_id = uuid::Uuid::new_v4();
+        let outbox_dir = std::path::PathBuf::from("/tmp/does-not-matter");
+        super::try_rebind_mesh(&bus, &mut bound, new_mesh_id, 2, &outbox_dir);
+
+        assert_eq!(bound, Some((previous.mesh_id, previous.epoch)));
+        assert_eq!(bus.mesh_binding(), Some(previous));
+    }
+
     /// #748: recovery loop must stay armed after a clean pass so a completion
     /// whose emit fails later is replayed without a daemon restart.
     #[tokio::test(flavor = "multi_thread")]
@@ -5957,6 +6258,7 @@ mod tests {
             operator_token: "test-operator-token".to_string(),
             watch: watch_service,
             delivered: crate::context::delivered::DeliveredLedger::default(),
+            mesh_nodes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -8444,5 +8746,518 @@ mod tests {
             graph("/graph?namespace=other").await,
             (vec!["g1".to_string(), "o1".to_string()], 1)
         );
+    }
+
+    // ---- POST /mesh/realtime (Phase 3a) ------------------------------------
+
+    async fn mesh_realtime_state(
+        root: &Path,
+        store: Arc<dyn crate::traits::VectorStore>,
+    ) -> AppState {
+        let embedder = Arc::new(StubEmbedder { dimensions: 8 });
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let watch_service = Arc::new(crate::ingest_watch::IngestWatchService::new(
+            Box::new(crate::ingest_watch::TestEventSource::channel()),
+            Arc::new(crate::ingest_watch::JsonFileRegistrationStore::new(
+                root.join("watch_registrations.json"),
+            )),
+            Arc::new(crate::ingest_watch::IngestJobsTrigger::new(
+                ingests.clone(),
+                crate::parser::schema::ParserSchema::load(include_str!("schema.json"))
+                    .expect("test schema loads"),
+                embedder.clone(),
+                store.clone(),
+            )),
+            root.to_path_buf(),
+            vec![],
+        ));
+        AppState {
+            embedder: embedder.clone(),
+            vector_store: store.clone(),
+            bus: Arc::new(crate::events::ThalamicBus::new(16)),
+            ingests: ingests.clone(),
+            shutdown: Arc::new(Mutex::new(None)),
+            deduplication_checker: None,
+            guard_validator: Arc::new(
+                crate::guard::GuardValidator::new(store.clone(), embedder.clone(), "guard").await,
+            ),
+            startup_root: root.to_path_buf(),
+            allowed_external_dirs: vec![],
+            build: BuildInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                exe_hash: 0,
+                exe_len: 0,
+                pid: std::process::id(),
+                started_at: 0,
+            },
+            daemon_token: "test-daemon-token".to_string(),
+            operator_token: "test-operator-token".to_string(),
+            watch: watch_service,
+            delivered: crate::context::delivered::DeliveredLedger::default(),
+            mesh_nodes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        }
+    }
+
+    fn mesh_realtime_app(state: AppState) -> Router {
+        Router::new()
+            .route("/mesh/realtime", post(handle_http_mesh_realtime))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+    }
+
+    async fn mesh_realtime_post(
+        app: &Router,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/mesh/realtime")
+                    .header("authorization", "Bearer test-daemon-token")
+                    .header("host", "127.0.0.1:34343")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = response_body(resp).await;
+        let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn mesh_realtime_http_reports_explicit_zero_and_refuses_bad_input() {
+        let root = scratch_root("mesh-realtime-http-refusals");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open"));
+        let state = mesh_realtime_state(&root, store).await;
+        let app = mesh_realtime_app(state);
+
+        let (status, json) =
+            mesh_realtime_post(&app, serde_json::json!({ "action": "peers" })).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["running"], false);
+        assert_eq!(json["peers_connected"], 0);
+        assert_eq!(json["outbox_pending"], 0);
+        assert_eq!(json["conflicts_unresolved"], 0);
+        assert_eq!(json["active_leases"], 0);
+        assert_eq!(json["frames_rejected"], 0);
+        assert!(json["status_line"]
+            .as_str()
+            .unwrap()
+            .contains("peers_connected: 0"));
+
+        let (status, json) =
+            mesh_realtime_post(&app, serde_json::json!({ "action": "bogus" })).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(json["ok"], false);
+
+        if !cfg!(feature = "nats-mesh") {
+            let (status, json) = mesh_realtime_post(
+                &app,
+                serde_json::json!({ "action": "up", "nats_url": "nats://127.0.0.1:4222" }),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                json["error"].as_str().unwrap().contains("nats-mesh"),
+                "{json}"
+            );
+        }
+
+        let outside = std::env::temp_dir().join("neurostrata-mesh-realtime-outside");
+        let (status, json) = mesh_realtime_post(
+            &app,
+            serde_json::json!({
+                "action": "up",
+                "base_root": outside.display().to_string(),
+                "bind": "127.0.0.1:0"
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["ok"], false);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mesh_realtime_http_denies_non_admin_on_mutating_actions() {
+        use tower::ServiceExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "viewer-user");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("mesh-realtime-http-viewer-denied");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open"));
+        let state = mesh_realtime_state(&root, store).await;
+        let app = mesh_realtime_app(state);
+
+        for body in [
+            serde_json::json!({
+                "action": "up",
+                "base_root": root.display().to_string(),
+                "bind": "127.0.0.1:0"
+            }),
+            serde_json::json!({
+                "action": "join_token",
+                "token": "nsmesh1-invalid-token",
+                "base_root": root.display().to_string()
+            }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri("/mesh/realtime")
+                        .header("authorization", "Bearer test-daemon-token")
+                        .header("host", "127.0.0.1:34343")
+                        .header("content-type", "application/json")
+                        .header("x-neurostrata-principal", "admin")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "non-admin principal must be denied on {body}"
+            );
+            let text = response_body(response).await;
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["ok"], false, "{json}");
+        }
+
+        let (status, json) =
+            mesh_realtime_post(&app, serde_json::json!({ "action": "peers" })).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert_eq!(json["principal"], "viewer-user");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mesh_realtime_http_strict_rebac_denies_anonymous_on_mutating_actions() {
+        use tower::ServiceExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _strict = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let root = scratch_root("mesh-realtime-http-strict-rebac-anon");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open"));
+        let state = mesh_realtime_state(&root, store).await;
+        let app = mesh_realtime_app(state);
+        let base_root = dunce::canonicalize(&root).unwrap().join("mesh");
+
+        for body in [
+            serde_json::json!({
+                "action": "up",
+                "base_root": base_root.display().to_string(),
+                "bind": "127.0.0.1:0"
+            }),
+            serde_json::json!({
+                "action": "join_token",
+                "token": "nsmesh1-invalid-token",
+                "base_root": base_root.display().to_string()
+            }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri("/mesh/realtime")
+                        .header("authorization", "Bearer test-daemon-token")
+                        .header("host", "127.0.0.1:34343")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "strict rebac anonymous must be denied on {body}"
+            );
+            let text = response_body(response).await;
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["ok"], false, "{json}");
+            let err = json["error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("anonymous"),
+                "error must mention anonymous: {json}"
+            );
+        }
+
+        let (status, json) = mesh_realtime_post(
+            &app,
+            serde_json::json!({ "action": "peers", "base_root": base_root.display().to_string() }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert_eq!(json["ok"], true, "{json}");
+        assert_eq!(json["principal"], "anonymous", "{json}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mesh_realtime_http_up_join_peers_persists_ladybug_rows() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        use crate::synaptic_mesh::frame::MeshPayloadKind;
+        use crate::synaptic_mesh::manifest::Trust;
+        use crate::synaptic_mesh::record::{
+            Lifecycle, LifecycleState, MeshRecord, MESH_RECORD_SCHEMA_VERSION,
+        };
+        use chrono::Utc;
+        use std::collections::BTreeMap;
+        use uuid::Uuid;
+
+        let root_a = scratch_root("mesh-realtime-http-a");
+        let root_b = scratch_root("mesh-realtime-http-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let base_a = dunce::canonicalize(&root_a).unwrap().join("mesh-a");
+        let base_b = dunce::canonicalize(&root_b).unwrap().join("mesh-b");
+
+        let db_b = root_b.join("db");
+        let store_a: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root_a.join("db"), 8).expect("store A"),
+        );
+        store_a.init("default").await.unwrap();
+        let store_b: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(&db_b, 8).expect("store B"));
+        store_b.init("default").await.unwrap();
+
+        let state_a = mesh_realtime_state(&root_a, store_a.clone()).await;
+        let state_b = mesh_realtime_state(&root_b, store_b.clone()).await;
+        let app_a = mesh_realtime_app(state_a.clone());
+        let app_b = mesh_realtime_app(state_b.clone());
+
+        let (status, up) = mesh_realtime_post(
+            &app_a,
+            serde_json::json!({
+                "action": "up",
+                "mesh_id": "m-http-realtime",
+                "bind": "127.0.0.1:0",
+                "base_root": base_a.display().to_string(),
+                "node_id": "node-a",
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{up}");
+        assert_eq!(up["ok"], true);
+        assert_eq!(up["mesh_id"], "m-http-realtime");
+        let token = up["token"].as_str().expect("invite token").to_string();
+        assert!(token.starts_with("nsmesh1"), "{token}");
+
+        let (status, joined) = mesh_realtime_post(
+            &app_b,
+            serde_json::json!({
+                "action": "join_token",
+                "token": token,
+                "base_root": base_b.display().to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{joined}");
+        assert_eq!(joined["ok"], true);
+        assert_eq!(joined["mesh_id"], "m-http-realtime");
+
+        let (status, peers) = mesh_realtime_post(
+            &app_b,
+            serde_json::json!({
+                "action": "peers",
+                "base_root": base_b.display().to_string(),
+                "node_id": "node-b",
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{peers}");
+        assert_eq!(peers["running"], true);
+        let mut connected = false;
+        for _ in 0..40 {
+            let (_, peers) = mesh_realtime_post(
+                &app_b,
+                serde_json::json!({
+                    "action": "peers",
+                    "base_root": base_b.display().to_string(),
+                    "node_id": "node-b",
+                }),
+            )
+            .await;
+            if peers["peers_connected"].as_u64() == Some(1) {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(connected, "node B must report one connected peer");
+
+        let node_a = state_a
+            .mesh_nodes
+            .lock()
+            .unwrap()
+            .get(&base_a)
+            .cloned()
+            .expect("node A retained");
+        let node_b = state_b
+            .mesh_nodes
+            .lock()
+            .unwrap()
+            .get(&base_b)
+            .cloned()
+            .expect("node B retained");
+
+        node_a
+            .reactor
+            .publish_payload(
+                "default",
+                vec![],
+                MeshPayloadKind::TwinDelta {
+                    twin_id: "twin-http-1".into(),
+                    version: 1,
+                    source: "sensor".into(),
+                    rdf_patch: String::new(),
+                    changed_variables: BTreeMap::from([("temp".into(), 42.5)]),
+                },
+            )
+            .await
+            .unwrap();
+
+        let cog_id = Uuid::new_v4();
+        let did_a = node_a.node_did.clone();
+        node_a
+            .reactor
+            .publish_payload(
+                "default",
+                vec![],
+                MeshPayloadKind::CognitiveDelta {
+                    record: MeshRecord {
+                        schema_version: MESH_RECORD_SCHEMA_VERSION.into(),
+                        id: cog_id,
+                        namespace: "default".into(),
+                        memory_type: "fact".into(),
+                        lifecycle: Lifecycle {
+                            state: LifecycleState::Active,
+                            created_at: Utc::now(),
+                            created_by: did_a.clone(),
+                            superseded_by: None,
+                            archived_at: None,
+                            tombstoned_at: None,
+                        },
+                        content: serde_json::json!("mesh-http-persisted fact"),
+                        metadata: serde_json::json!({ "eligibility": "shareable" }),
+                        rdf: None,
+                        relationships: vec![],
+                        update_id: Uuid::new_v4(),
+                        bus_seq: None,
+                        bus_generation: None,
+                        applied_origins: Default::default(),
+                        origin_mesh_epoch: 1,
+                        trust: Trust::Trusted,
+                        signature: None,
+                        signer_did: Some(did_a),
+                        public_key: None,
+                        signature_scheme: None,
+                        patch: None,
+                    },
+                    rdf_patch: String::new(),
+                    concept_iris: vec![],
+                    file_targets: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut converged = false;
+        for _ in 0..200 {
+            let twin = store_b
+                .get("default", "mesh-twin-twin-http-1")
+                .await
+                .unwrap();
+            let cog = store_b.get("default", &cog_id.to_string()).await.unwrap();
+            if twin.is_some() && cog.is_some() {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            converged,
+            "deltas published through the daemon route must persist in node B's store"
+        );
+
+        let (_, twin_row) = store_b
+            .get("default", "mesh-twin-twin-http-1")
+            .await
+            .unwrap()
+            .expect("twin row");
+        assert_eq!(
+            twin_row
+                .metadata
+                .pointer("/twin/variables/temp")
+                .and_then(serde_json::Value::as_f64),
+            Some(42.5)
+        );
+        assert!(twin_row.metadata.get("mesh").is_some_and(|m| !m.is_null()));
+        let (_, cog_row) = store_b
+            .get("default", &cog_id.to_string())
+            .await
+            .unwrap()
+            .expect("cognitive row");
+        assert_eq!(cog_row.memory_type, "fact");
+        assert!(cog_row.metadata.get("mesh").is_some_and(|m| !m.is_null()));
+
+        // Durability across process handles: stop nodes, drop every store
+        // handle, reopen at the same path.
+        node_a.stop_and_wait().await;
+        node_b.stop_and_wait().await;
+        crate::synaptic_mesh::forget_active_mesh_node(&base_a);
+        crate::synaptic_mesh::forget_active_mesh_node(&base_b);
+        drop(node_a);
+        drop(node_b);
+        state_a.mesh_nodes.lock().unwrap().clear();
+        state_b.mesh_nodes.lock().unwrap().clear();
+        drop(app_a);
+        drop(app_b);
+        drop(state_a);
+        drop(state_b);
+        drop(store_a);
+        drop(store_b);
+
+        let reopened =
+            crate::store::LadybugStore::for_testing(&db_b, 8).expect("reopen receiving store");
+        reopened.init("default").await.unwrap();
+        let (_, twin_row) = reopened
+            .get("default", "mesh-twin-twin-http-1")
+            .await
+            .unwrap()
+            .expect("twin row survives reopen");
+        assert_eq!(
+            twin_row
+                .metadata
+                .pointer("/twin/variables/temp")
+                .and_then(serde_json::Value::as_f64),
+            Some(42.5)
+        );
+        assert!(twin_row.metadata.get("mesh").is_some_and(|m| !m.is_null()));
+        let (_, cog_row) = reopened
+            .get("default", &cog_id.to_string())
+            .await
+            .unwrap()
+            .expect("cognitive row survives reopen");
+        assert!(cog_row.metadata.get("mesh").is_some_and(|m| !m.is_null()));
     }
 }

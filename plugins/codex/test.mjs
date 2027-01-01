@@ -288,7 +288,7 @@ function createMockDaemonServer(port = 0) {
                   content: [
                     {
                       type: 'text',
-                      text: '{"verdict":{"bucket":"Pass"},"rule_ids_triggered":[]}'
+                      text: '{"verdict":{"bucket":"SandboxPassHighFidelity"},"rule_ids_triggered":[]}'
                     }
                   ]
                 })

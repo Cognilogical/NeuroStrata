@@ -13,11 +13,13 @@ use crate::synaptic_mesh::attention::AttentionFilter;
 use crate::synaptic_mesh::conflict::{self, ConflictKind};
 use crate::synaptic_mesh::frame::{
     strip_procedure_runtime_counters, validate_egress_candidate, validate_ingress_frame, MeshFrame,
-    MeshPayloadKind, SovereigntyGateError, SyncHello, TaskMeshAction,
+    MeshPayloadKind, SovereigntyGateError, SyncHello,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::record::MeshRecord;
 use crate::synaptic_mesh::transport::{LeaseVerdict, MeshTransport};
+use crate::traits::{Embedder, MemoryPayload, VectorStore};
+use serde_json::Value;
 
 /// Outcome of applying a verified inbound [`MeshFrame`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +36,6 @@ pub enum ReactorApplyOutcome {
 pub enum ReactorApplyError {
     Sovereignty(SovereigntyGateError),
     PrivateCollision(String),
-    Lock2Violation(String),
     Storage(String),
 }
 
@@ -44,12 +45,6 @@ impl std::fmt::Display for ReactorApplyError {
             Self::Sovereignty(e) => write!(f, "sovereignty gate violation: {e}"),
             Self::PrivateCollision(id) => {
                 write!(f, "refusing mesh import over sovereign private row {id}")
-            }
-            Self::Lock2Violation(task_id) => {
-                write!(
-                    f,
-                    "Lock 2 violation: remote task `{task_id}` completed with zero extracted memories"
-                )
             }
             Self::Storage(e) => write!(f, "reactor storage error: {e}"),
         }
@@ -73,6 +68,69 @@ struct TwinMirrorState {
 
 const MAX_REORDER_BUFFER_PER_PEER: usize = 64;
 
+/// Mirror of `SHAREABLE_MEMORY_TYPES` in `synaptic_mesh/import.rs`: the mesh
+/// is closed over these memory types, and private/structural rows never
+/// cross onto a store.
+fn record_is_mesh_eligible(record: &MeshRecord) -> bool {
+    matches!(
+        record.memory_type.as_str(),
+        "rule" | "fact" | "procedure" | "action_type" | "thesis" | "concept"
+    )
+}
+
+/// The `metadata.mesh` provenance object for a row the live reactor persists
+/// into an attached store. Mirrors the import-path shape (`import.rs`
+/// `mesh_provenance`) with a distinct funnel name so the worker's feedback
+/// guard recognizes the row as mesh-applied and never re-exports it, and a
+/// reader can tell a mesh-mirrored row from a locally authored one.
+fn mesh_live_provenance(
+    mesh_id: &str,
+    origin_node_id: &str,
+    subject_id: &str,
+    origin_mesh_epoch: u32,
+    lifecycle_state: &str,
+) -> Value {
+    serde_json::json!({
+        "mesh_id": mesh_id,
+        "subject_id": subject_id,
+        "origin": "mesh-p2p",
+        "origin_node_id": origin_node_id,
+        "origin_mesh_epoch": origin_mesh_epoch,
+        "lifecycle_state": lifecycle_state,
+        "recorded_at": chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// Best-effort `MeshRecord` -> `MemoryPayload` projection used when an
+/// inbound record is persisted into a `VectorStore`.
+fn mesh_record_to_memory_payload(record: &MeshRecord) -> Option<MemoryPayload> {
+    let content = match &record.content {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).ok()?,
+    };
+    let metadata = record.metadata.clone();
+    let user_id = metadata
+        .get("user_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| record.signer_did.clone())
+        .unwrap_or_else(|| "did:key:unknown".to_string());
+    let location = metadata
+        .get("location")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(MemoryPayload {
+        content,
+        user_id,
+        memory_type: record.memory_type.clone(),
+        agent_name: None,
+        location,
+        location_lines: String::new(),
+        metadata,
+    })
+}
+
 /// Coordinates outbound frame signing/publishing and inbound per-stratum state merges.
 pub struct MeshReactor {
     mesh_id: String,
@@ -90,8 +148,9 @@ pub struct MeshReactor {
     reorder_buffer: Mutex<BTreeMap<String, BTreeMap<u64, MeshFrame>>>,
     local_private_ids: Mutex<BTreeSet<String>>,
     cognitive_records: Mutex<BTreeMap<String, MeshRecord>>,
-    tasks: Mutex<BTreeMap<String, serde_json::Value>>,
     twins: Mutex<BTreeMap<String, TwinMirrorState>>,
+    store: Option<Arc<dyn VectorStore>>,
+    embedder: Option<Arc<dyn Embedder>>,
 }
 
 impl MeshReactor {
@@ -105,6 +164,64 @@ impl MeshReactor {
         transport: Arc<dyn MeshTransport>,
         attention: Arc<AttentionFilter>,
         conflicts_dir: PathBuf,
+    ) -> Self {
+        Self::build(
+            mesh_id,
+            epoch,
+            local_did,
+            privkey,
+            outbox,
+            transport,
+            attention,
+            conflicts_dir,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // Store-backed constructor: built by the M1 wire-persistence test
+    // today; the daemon's store-backed node wiring lives outside this
+    // module and lands with the daemon integration.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_store(
+        mesh_id: String,
+        epoch: u64,
+        local_did: String,
+        privkey: PKey<Private>,
+        outbox: Arc<Outbox>,
+        transport: Arc<dyn MeshTransport>,
+        attention: Arc<AttentionFilter>,
+        conflicts_dir: PathBuf,
+        store: Arc<dyn VectorStore>,
+        embedder: Arc<dyn Embedder>,
+    ) -> Self {
+        Self::build(
+            mesh_id,
+            epoch,
+            local_did,
+            privkey,
+            outbox,
+            transport,
+            attention,
+            conflicts_dir,
+            Some(store),
+            Some(embedder),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        mesh_id: String,
+        epoch: u64,
+        local_did: String,
+        privkey: PKey<Private>,
+        outbox: Arc<Outbox>,
+        transport: Arc<dyn MeshTransport>,
+        attention: Arc<AttentionFilter>,
+        conflicts_dir: PathBuf,
+        store: Option<Arc<dyn VectorStore>>,
+        embedder: Option<Arc<dyn Embedder>>,
     ) -> Self {
         let initial_seq = outbox.max_seq_for(&local_did).unwrap_or(0);
         let initial_cursors = outbox.all_peer_cursors().unwrap_or_default();
@@ -130,12 +247,16 @@ impl MeshReactor {
             reorder_buffer: Mutex::new(BTreeMap::new()),
             local_private_ids: Mutex::new(BTreeSet::new()),
             cognitive_records: Mutex::new(BTreeMap::new()),
-            tasks: Mutex::new(BTreeMap::new()),
             twins: Mutex::new(BTreeMap::new()),
+            store,
+            embedder,
         }
     }
 
     /// Mark `id` as a sovereign local private row that can never be overwritten by mesh peers.
+    // Exercised by the sovereignty tests today; daemon-side private-row
+    // registration arrives with the daemon integration.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn register_local_private_id(&self, id: &str) {
         if let Ok(mut set) = self.local_private_ids.lock() {
             set.insert(id.to_string());
@@ -305,6 +426,161 @@ impl MeshReactor {
         Ok(())
     }
 
+    /// Persist an accepted record into the attached `VectorStore`
+    /// (LadybugStore). Sovereignty rules:
+    ///
+    /// * a row that already exists in the store with no `metadata.mesh`
+    ///   provenance is locally authored — left untouched, never overwritten;
+    /// * a row that exists with `metadata.mesh` provenance is a mesh-mirrored
+    ///   row — the mesh owns it, so the merged record is written in place;
+    /// * a row this reactor creates is stamped with `metadata.mesh`
+    ///   provenance before the write, so the worker's outbox feedback guard
+    ///   recognizes it and never re-exports it.
+    ///
+    /// Store write errors (and embedder errors) propagate — never swallowed.
+    async fn persist_record_to_store(
+        &self,
+        record: &MeshRecord,
+        origin_node_id: &str,
+    ) -> Result<(), ReactorApplyError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        if !record_is_mesh_eligible(record) {
+            return Ok(());
+        }
+        let id = record.id.to_string();
+        let existing = store
+            .get(&record.namespace, &id)
+            .await
+            .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+        if let Some((_, existing_payload)) = &existing {
+            let locally_authored = existing_payload
+                .metadata
+                .get("mesh")
+                .is_none_or(|v| v.is_null());
+            if locally_authored {
+                return Ok(());
+            }
+        }
+        let mut payload = mesh_record_to_memory_payload(record).ok_or_else(|| {
+            ReactorApplyError::Storage(format!("record {id} has no MemoryPayload form"))
+        })?;
+        let provenance = mesh_live_provenance(
+            &self.mesh_id,
+            origin_node_id,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+            &record.lifecycle.state.to_string(),
+        );
+        match payload.metadata.as_object_mut() {
+            Some(meta) => {
+                meta.insert("mesh".to_string(), provenance);
+            }
+            None => {
+                payload.metadata = serde_json::json!({ "mesh": provenance });
+            }
+        }
+        let vector = self.embed_for_store(&payload.content).await?;
+        match existing {
+            Some(_) => {
+                store
+                    .upsert(&record.namespace, &id, vector, payload)
+                    .await
+                    .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+            }
+            None => {
+                store
+                    .append_record(&record.namespace, &id, vector, payload)
+                    .await
+                    .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Embed content for a store write. Fails closed on an embedder error —
+    /// a row must not land without its vector while the caller believes the
+    /// write complete. No embedder attached means no vector is available:
+    /// the row is stored without one, exactly like hand-written machine
+    /// records, and lexical search still reaches it.
+    async fn embed_for_store(&self, content: &str) -> Result<Vec<f32>, ReactorApplyError> {
+        match self.embedder.as_ref() {
+            None => Ok(vec![]),
+            Some(embedder) => embedder.embed(content).await.map_err(|e| {
+                ReactorApplyError::Storage(format!("embedding for mesh store write failed: {e:#}"))
+            }),
+        }
+    }
+
+    /// Is `id` registered as a sovereign local-private row?
+    fn is_local_private_id(&self, id: &str) -> Result<bool, ReactorApplyError> {
+        self.local_private_ids
+            .lock()
+            .map_err(|_| ReactorApplyError::Storage("local_private_ids lock".into()))
+            .map(|set| set.contains(id))
+    }
+
+    /// Persist the merged twin mirror state into the attached store as a
+    /// `memory_type: "digital_twin"` row under a deterministic mesh id, with
+    /// the merged variables under `metadata.twin` matching the twin engine's
+    /// row shape. Mesh provenance is stamped; write errors propagate.
+    async fn persist_twin_delta_to_store(
+        &self,
+        twin_id: &str,
+        version: u64,
+        merged_vars: &BTreeMap<String, f64>,
+        frame: &MeshFrame,
+    ) -> Result<(), ReactorApplyError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let mut variables = serde_json::Map::new();
+        for (name, value) in merged_vars {
+            variables.insert(name.clone(), serde_json::json!(value));
+        }
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "twin".to_string(),
+            serde_json::json!({
+                "id": twin_id,
+                "version": version,
+                "variables": variables,
+            }),
+        );
+        metadata.insert(
+            "mesh".to_string(),
+            mesh_live_provenance(&self.mesh_id, &frame.origin_node_id, twin_id, 0, "active"),
+        );
+        let content = serde_json::to_string(&merged_vars)
+            .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+        let vector = self.embed_for_store(&content).await?;
+        let payload = MemoryPayload {
+            content,
+            user_id: "mesh-p2p".to_string(),
+            memory_type: "digital_twin".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::Value::Object(metadata),
+        };
+        // The row id is a bare deterministic id: the store's qualified-id
+        // rule (DR-2) reads any `::` as a namespace prefix that must match
+        // the row's namespace, and the twin engine's own rows are bare UUID
+        // ids with identity in `metadata.twin.id` — so a `mesh-twin-*` id
+        // can never collide with a locally authored twin row.
+        store
+            .put_record(
+                &frame.namespace,
+                &format!("mesh-twin-{twin_id}"),
+                vector,
+                payload,
+            )
+            .await
+            .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     async fn apply_single_verified_frame(
         &self,
         frame: MeshFrame,
@@ -323,161 +599,155 @@ impl MeshReactor {
                     return Err(ReactorApplyError::PrivateCollision(rec_id));
                 }
 
-                let mut store = self
-                    .cognitive_records
-                    .lock()
-                    .map_err(|_| ReactorApplyError::Storage("cognitive_records lock".into()))?;
-                if let Some(existing) = store.get(&rec_id).cloned() {
-                    if existing.update_id == record.update_id {
-                        self.commit_accepted_frame(&frame, key)?;
-                        return Ok(ReactorApplyOutcome::NoOpDuplicate);
-                    }
-                    let local_k = existing.lifecycle.state.to_kernel();
-                    let cand_k = record.lifecycle.state.to_kernel();
-                    let content_changed = existing.content != record.content;
-                    let explicit_supersede = record.lifecycle.superseded_by
-                        == Some(existing.update_id)
-                        || record.lifecycle.superseded_by == Some(existing.id)
-                        || existing.lifecycle.superseded_by == Some(record.id);
-                    let concurrent = !explicit_supersede && content_changed;
-                    let same_sup =
-                        existing.lifecycle.superseded_by == record.lifecycle.superseded_by;
-                    let merge_decision = crate::formal_kernel::classify_merge_decision(
-                        local_k,
-                        cand_k,
-                        same_sup,
-                        content_changed,
-                        concurrent,
-                    );
-                    match merge_decision {
-                        crate::formal_kernel::KernelMergeDecision::Apply => {
-                            store.insert(rec_id, record.clone());
-                        }
-                        crate::formal_kernel::KernelMergeDecision::ApplyCombinationArchiveEdit => {
-                            let edited_content = if existing.lifecycle.state
-                                == crate::synaptic_mesh::record::LifecycleState::Archived
-                            {
-                                record.content.clone()
-                            } else {
-                                existing.content.clone()
-                            };
-                            let archived_at = record
-                                .lifecycle
-                                .archived_at
-                                .or(existing.lifecycle.archived_at)
-                                .or_else(|| Some(Utc::now()));
-                            let mut combined = record.clone();
-                            combined.content = edited_content;
-                            combined.lifecycle.state =
-                                crate::synaptic_mesh::record::LifecycleState::Archived;
-                            combined.lifecycle.archived_at = archived_at;
-                            store.insert(rec_id, combined);
-                        }
-                        crate::formal_kernel::KernelMergeDecision::SupersedeWinsPreserveEdit => {
-                            let losing_edit = if existing.lifecycle.state
-                                == crate::synaptic_mesh::record::LifecycleState::Superseded
-                            {
-                                record.clone()
-                            } else {
-                                store.insert(rec_id.clone(), record.clone());
-                                existing.clone()
-                            };
-                            conflict::register_conflict(
-                                &self.conflicts_dir,
-                                &frame.namespace,
-                                &rec_id,
-                                &losing_edit.update_id.to_string(),
-                                "supersede wins; concurrent edit preserved",
-                                ConflictKind::Preserved,
-                                &losing_edit,
-                            )
-                            .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
-                            let mut preserved = losing_edit;
-                            preserved.id = uuid::Uuid::new_v4();
-                            preserved.update_id = uuid::Uuid::new_v4();
-                            preserved.signature = None;
-                            preserved.public_key = None;
-                            preserved.signer_did = None;
-                            preserved.lifecycle.state =
-                                crate::synaptic_mesh::record::LifecycleState::Active;
-                            preserved.lifecycle.superseded_by = None;
-                            preserved.lifecycle.archived_at = None;
-                            preserved.lifecycle.tombstoned_at = None;
-                            if !preserved
-                                .relationships
-                                .iter()
-                                .any(|r| r.kind == "references" && r.target == existing.id)
-                            {
-                                preserved.relationships.push(
-                                    crate::synaptic_mesh::record::Relationship {
-                                        kind: "references".to_string(),
-                                        target: existing.id,
-                                    },
-                                );
-                            }
-                            store.insert(preserved.id.to_string(), preserved);
-                        }
-                        crate::formal_kernel::KernelMergeDecision::Skip
-                        | crate::formal_kernel::KernelMergeDecision::RefuseTombstoneWins
-                        | crate::formal_kernel::KernelMergeDecision::RefuseStaleRestore
-                        | crate::formal_kernel::KernelMergeDecision::RefuseIllegalTransition => {
+                let persist_new = {
+                    let mut persist_update: Option<MeshRecord> = None;
+                    let mut store = self
+                        .cognitive_records
+                        .lock()
+                        .map_err(|_| ReactorApplyError::Storage("cognitive_records lock".into()))?;
+                    if let Some(existing) = store.get(&rec_id).cloned() {
+                        if existing.update_id == record.update_id {
                             self.commit_accepted_frame(&frame, key)?;
                             return Ok(ReactorApplyOutcome::NoOpDuplicate);
                         }
-                        crate::formal_kernel::KernelMergeDecision::ConflictTwoReplacements
-                        | crate::formal_kernel::KernelMergeDecision::ConflictRestoreArchive
-                        | crate::formal_kernel::KernelMergeDecision::ConflictIncompatibleEdits => {
-                            let reason = match merge_decision {
-                                crate::formal_kernel::KernelMergeDecision::ConflictTwoReplacements => {
-                                    "two different replacements"
+                        let local_k = existing.lifecycle.state.to_kernel();
+                        let cand_k = record.lifecycle.state.to_kernel();
+                        let content_changed = existing.content != record.content;
+                        let explicit_supersede = record.lifecycle.superseded_by
+                            == Some(existing.update_id)
+                            || record.lifecycle.superseded_by == Some(existing.id)
+                            || existing.lifecycle.superseded_by == Some(record.id);
+                        let concurrent = !explicit_supersede && content_changed;
+                        let same_sup =
+                            existing.lifecycle.superseded_by == record.lifecycle.superseded_by;
+                        let merge_decision = crate::formal_kernel::classify_merge_decision(
+                            local_k,
+                            cand_k,
+                            same_sup,
+                            content_changed,
+                            concurrent,
+                        );
+                        match merge_decision {
+                            crate::formal_kernel::KernelMergeDecision::Apply => {
+                                store.insert(rec_id, record.clone());
+                                persist_update = Some(record.clone());
+                            }
+                            crate::formal_kernel::KernelMergeDecision::ApplyCombinationArchiveEdit => {
+                                let edited_content = if existing.lifecycle.state
+                                    == crate::synaptic_mesh::record::LifecycleState::Archived
+                                {
+                                    record.content.clone()
+                                } else {
+                                    existing.content.clone()
+                                };
+                                let archived_at = record
+                                    .lifecycle
+                                    .archived_at
+                                    .or(existing.lifecycle.archived_at)
+                                    .or_else(|| Some(Utc::now()));
+                                let mut combined = record.clone();
+                                combined.content = edited_content;
+                                combined.lifecycle.state =
+                                    crate::synaptic_mesh::record::LifecycleState::Archived;
+                                combined.lifecycle.archived_at = archived_at;
+                                store.insert(rec_id, combined.clone());
+                                persist_update = Some(combined);
+                            }
+                            crate::formal_kernel::KernelMergeDecision::SupersedeWinsPreserveEdit => {
+                                let losing_edit = if existing.lifecycle.state
+                                    == crate::synaptic_mesh::record::LifecycleState::Superseded
+                                {
+                                    record.clone()
+                                } else {
+                                    store.insert(rec_id.clone(), record.clone());
+                                    persist_update = Some(record.clone());
+                                    existing.clone()
+                                };
+                                conflict::register_conflict(
+                                    &self.conflicts_dir,
+                                    &frame.namespace,
+                                    &rec_id,
+                                    &losing_edit.update_id.to_string(),
+                                    "supersede wins; concurrent edit preserved",
+                                    ConflictKind::Preserved,
+                                    &losing_edit,
+                                )
+                                .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+                                let mut preserved = losing_edit;
+                                preserved.id = uuid::Uuid::new_v4();
+                                preserved.update_id = uuid::Uuid::new_v4();
+                                preserved.signature = None;
+                                preserved.public_key = None;
+                                preserved.signer_did = None;
+                                preserved.lifecycle.state =
+                                    crate::synaptic_mesh::record::LifecycleState::Active;
+                                preserved.lifecycle.superseded_by = None;
+                                preserved.lifecycle.archived_at = None;
+                                preserved.lifecycle.tombstoned_at = None;
+                                if !preserved
+                                    .relationships
+                                    .iter()
+                                    .any(|r| r.kind == "references" && r.target == existing.id)
+                                {
+                                    preserved.relationships.push(
+                                        crate::synaptic_mesh::record::Relationship {
+                                            kind: "references".to_string(),
+                                            target: existing.id,
+                                        },
+                                    );
                                 }
-                                crate::formal_kernel::KernelMergeDecision::ConflictRestoreArchive => {
-                                    "restore + archive"
-                                }
-                                _ => "incompatible content edits",
-                            };
-                            conflict::register_conflict(
-                                &self.conflicts_dir,
-                                &frame.namespace,
-                                &rec_id,
-                                &record.update_id.to_string(),
-                                reason,
-                                ConflictKind::Unresolved,
-                                record,
-                            )
-                            .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
-                            self.commit_accepted_frame(&frame, key)?;
-                            return Ok(ReactorApplyOutcome::ConflictPreserved { id: rec_id });
+                                store.insert(preserved.id.to_string(), preserved);
+                            }
+                            crate::formal_kernel::KernelMergeDecision::Skip
+                            | crate::formal_kernel::KernelMergeDecision::RefuseTombstoneWins
+                            | crate::formal_kernel::KernelMergeDecision::RefuseStaleRestore
+                            | crate::formal_kernel::KernelMergeDecision::RefuseIllegalTransition => {
+                                drop(store);
+                                self.commit_accepted_frame(&frame, key)?;
+                                return Ok(ReactorApplyOutcome::NoOpDuplicate);
+                            }
+                            crate::formal_kernel::KernelMergeDecision::ConflictTwoReplacements
+                            | crate::formal_kernel::KernelMergeDecision::ConflictRestoreArchive
+                            | crate::formal_kernel::KernelMergeDecision::ConflictIncompatibleEdits => {
+                                let reason = match merge_decision {
+                                    crate::formal_kernel::KernelMergeDecision::ConflictTwoReplacements => {
+                                        "two different replacements"
+                                    }
+                                    crate::formal_kernel::KernelMergeDecision::ConflictRestoreArchive => {
+                                        "restore + archive"
+                                    }
+                                    _ => "incompatible content edits",
+                                };
+                                conflict::register_conflict(
+                                    &self.conflicts_dir,
+                                    &frame.namespace,
+                                    &rec_id,
+                                    &record.update_id.to_string(),
+                                    reason,
+                                    ConflictKind::Unresolved,
+                                    record,
+                                )
+                                .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
+                                self.commit_accepted_frame(&frame, key)?;
+                                return Ok(ReactorApplyOutcome::ConflictPreserved { id: rec_id });
+                            }
                         }
+                        persist_update
+                    } else {
+                        store.insert(rec_id, record.clone());
+                        Some(record.clone())
                     }
-                } else {
-                    store.insert(rec_id, record.clone());
+                };
+                if let Some(record) = persist_new {
+                    self.persist_record_to_store(&record, &frame.origin_node_id)
+                        .await?;
                 }
                 ReactorApplyOutcome::Applied
             }
-            MeshPayloadKind::TaskDelta {
-                task_id,
-                action,
-                task_json,
-                extracted_memory_ids,
-            } => {
-                if *action == TaskMeshAction::Completed && extracted_memory_ids.is_empty() {
-                    return Err(ReactorApplyError::Lock2Violation(task_id.clone()));
-                }
-                let mut tasks = self
-                    .tasks
-                    .lock()
-                    .map_err(|_| ReactorApplyError::Storage("tasks lock".into()))?;
-                match tasks.get(task_id) {
-                    None => {
-                        tasks.insert(task_id.clone(), task_json.clone());
-                    }
-                    Some(existing) => {
-                        let merged = merge_task_json(existing, task_json);
-                        tasks.insert(task_id.clone(), merged);
-                    }
-                }
-                ReactorApplyOutcome::Applied
+            MeshPayloadKind::TaskDelta { .. } => {
+                return Err(ReactorApplyError::Sovereignty(
+                    SovereigntyGateError::ForbiddenMemoryType("task".to_string()),
+                ));
             }
             MeshPayloadKind::TaskLeaseDelta { lease } => {
                 let verdict = self
@@ -493,32 +763,46 @@ impl MeshReactor {
                 changed_variables,
                 ..
             } => {
-                let mut twins = self
-                    .twins
-                    .lock()
-                    .map_err(|_| ReactorApplyError::Storage("twins lock".into()))?;
-                let entry = twins.entry(twin_id.clone()).or_default();
-                if *version > entry.version {
-                    entry.version = *version;
-                }
-                for (var_name, &val) in changed_variables {
-                    let should_update = match entry.vars.get(var_name) {
-                        None => true,
-                        Some(cell) => {
-                            (frame.lamport_ts, &frame.origin_node_id)
-                                > (cell.lamport_ts, &cell.origin_node_id)
-                        }
-                    };
-                    if should_update {
-                        entry.vars.insert(
-                            var_name.clone(),
-                            TwinVarCell {
-                                value: val,
-                                lamport_ts: frame.lamport_ts,
-                                origin_node_id: frame.origin_node_id.clone(),
-                            },
-                        );
+                let (mirror_version, mirror_vars) = {
+                    let mut twins = self
+                        .twins
+                        .lock()
+                        .map_err(|_| ReactorApplyError::Storage("twins lock".into()))?;
+                    let entry = twins.entry(twin_id.clone()).or_default();
+                    if *version > entry.version {
+                        entry.version = *version;
                     }
+                    for (var_name, &val) in changed_variables {
+                        let should_update = match entry.vars.get(var_name) {
+                            None => true,
+                            Some(cell) => {
+                                (frame.lamport_ts, &frame.origin_node_id)
+                                    > (cell.lamport_ts, &cell.origin_node_id)
+                            }
+                        };
+                        if should_update {
+                            entry.vars.insert(
+                                var_name.clone(),
+                                TwinVarCell {
+                                    value: val,
+                                    lamport_ts: frame.lamport_ts,
+                                    origin_node_id: frame.origin_node_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    let vars = entry
+                        .vars
+                        .iter()
+                        .map(|(k, cell)| (k.clone(), cell.value))
+                        .collect();
+                    (entry.version, vars)
+                };
+                // Mirror the merged twin state into the attached store unless
+                // the twin id is sovereign local-private.
+                if !self.is_local_private_id(twin_id)? {
+                    self.persist_twin_delta_to_store(twin_id, mirror_version, &mirror_vars, &frame)
+                        .await?;
                 }
                 ReactorApplyOutcome::Applied
             }
@@ -567,6 +851,9 @@ impl MeshReactor {
     }
 
     /// Snapshot the current merged variable map and version for a Digital Twin.
+    // Read by the wire-persistence tests today; daemon status surfaces it
+    // once the daemon integration lands.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_twin_state(&self, twin_id: &str) -> Option<(u64, BTreeMap<String, f64>)> {
         let twins = self.twins.lock().ok()?;
         let state = twins.get(twin_id)?;
@@ -578,17 +865,15 @@ impl MeshReactor {
         Some((state.version, vars))
     }
 
-    /// Snapshot the current merged JSON state for a distributed Central Executive task.
-    pub fn get_task_state(&self, task_id: &str) -> Option<serde_json::Value> {
-        self.tasks.lock().ok()?.get(task_id).cloned()
-    }
-
     /// Snapshot the underlying transport status (`active`, `connected_peers`, `frames_rejected`).
     pub fn transport_status(&self) -> crate::synaptic_mesh::transport::TransportStatus {
         self.transport.status()
     }
 
     /// Request missing frames from the underlying transport for `hello`.
+    // Driven by the catch-up test today; the daemon's join-time catch-up
+    // trigger arrives with the daemon integration.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn request_transport_catchup(
         &self,
         hello: SyncHello,
@@ -626,54 +911,6 @@ impl MeshReactor {
         replay.sort_by_key(|f| (f.lamport_ts, f.seq));
         Ok(replay)
     }
-}
-
-fn task_status_rank(status: &str) -> u8 {
-    let k_status = match status {
-        "done" => crate::formal_kernel::KernelTaskStatus::Done,
-        "in_progress" => crate::formal_kernel::KernelTaskStatus::InProgress,
-        "blocked" => crate::formal_kernel::KernelTaskStatus::Blocked,
-        _ => crate::formal_kernel::KernelTaskStatus::Open,
-    };
-    crate::formal_kernel::task_status_rank(k_status)
-}
-
-fn merge_task_json(
-    existing: &serde_json::Value,
-    incoming: &serde_json::Value,
-) -> serde_json::Value {
-    let mut merged = incoming.clone();
-    let old_status = existing
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("open");
-    let new_status = incoming
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("open");
-    if task_status_rank(old_status) > task_status_rank(new_status) {
-        if let Some(obj) = merged.as_object_mut() {
-            obj.insert(
-                "status".to_string(),
-                serde_json::Value::String(old_status.to_string()),
-            );
-        }
-    }
-    if let (Some(old_notes), Some(new_notes)) = (
-        existing.get("notes").and_then(|v| v.as_array()),
-        incoming.get("notes").and_then(|v| v.as_array()),
-    ) {
-        let mut union_notes = old_notes.clone();
-        for n in new_notes {
-            if !union_notes.contains(n) {
-                union_notes.push(n.clone());
-            }
-        }
-        if let Some(obj) = merged.as_object_mut() {
-            obj.insert("notes".to_string(), serde_json::Value::Array(union_notes));
-        }
-    }
-    merged
 }
 
 #[cfg(test)]
@@ -781,7 +1018,6 @@ mod tests {
                 SovereigntyGateError::ForbiddenMemoryType(ref t)
             )) if t == "task"
         ));
-        assert!(reactor_b.get_task_state("t-1").is_none());
 
         // 2. Concurrent TwinDelta updates merge per-variable by (lamport_ts, origin_node_id)
         let f_twin_a = reactor_a
@@ -1549,6 +1785,336 @@ mod tests {
                 .count(),
             0,
             "RefuseTombstoneWins must not write a conflict artifact"
+        );
+    }
+
+    /// Deterministic 4-dim embeddings matching the test store's dimension.
+    struct FixedEmbedder;
+
+    #[async_trait::async_trait]
+    impl Embedder for FixedEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.5; 4])
+        }
+
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// M1: two real LadybugStore-backed nodes over the real P2P wire. Node
+    /// A publishes a CognitiveDelta and a TwinDelta across TCP; node B's
+    /// reactor must persist both into its attached LadybugStore with mesh
+    /// provenance, and the rows must survive closing and reopening the
+    /// receiving store. A signed TaskDelta pushed across the same wire must
+    /// be refused on the receiving side — task rows never travel (AGENTS.md
+    /// §3b), so the transport rejects the frame and the reactor's ingress
+    /// gate refuses it, leaving no row and no mirror.
+    #[tokio::test]
+    async fn reactor_persists_inbound_deltas_into_ladybug_store_across_reopen() {
+        let psk = [0x66u8; 32];
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox_a = Arc::new(Outbox::open(&tmp.path().join("m1-a.outbox")).unwrap());
+        let outbox_b = Arc::new(Outbox::open(&tmp.path().join("m1-b.outbox")).unwrap());
+        let trans_a =
+            P2pMeshTransport::bind("127.0.0.1:0", "m-store".into(), 1, psk, outbox_a.clone())
+                .await
+                .unwrap();
+        let trans_b =
+            P2pMeshTransport::bind("127.0.0.1:0", "m-store".into(), 1, psk, outbox_b.clone())
+                .await
+                .unwrap();
+
+        let (pkey_a, did_a, _) = generate_keypair().unwrap();
+        let (pkey_b, did_b, _) = generate_keypair().unwrap();
+
+        // Real receiving store: LadybugDB-backed VectorStore at a stable path.
+        let store_path = tmp.path().join("b.ladybug");
+        let store_b: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&store_path, 4).expect("open receiving store"),
+        );
+        store_b.init("ns").await.unwrap();
+
+        let reactor_a = MeshReactor::new(
+            "m-store".into(),
+            1,
+            did_a.clone(),
+            pkey_a.clone(),
+            outbox_a,
+            trans_a.clone(),
+            Arc::new(AttentionFilter::new()),
+            tmp.path().join("m1-a.conflicts"),
+        );
+        let reactor_b = Arc::new(MeshReactor::with_store(
+            "m-store".into(),
+            1,
+            did_b.clone(),
+            pkey_b,
+            outbox_b,
+            trans_b.clone(),
+            Arc::new(AttentionFilter::new()),
+            tmp.path().join("m1-b.conflicts"),
+            store_b.clone(),
+            Arc::new(FixedEmbedder),
+        ));
+
+        // B's inbound pump over the real wire.
+        let mut rx_b = trans_b.subscribe().await.unwrap();
+        let pump_reactor = reactor_b.clone();
+        let pump = tokio::spawn(async move {
+            while let Ok(frame) = rx_b.recv().await {
+                let now_ms = Utc::now().timestamp_millis();
+                if let Err(e) = pump_reactor.apply_inbound_frame(frame, now_ms).await {
+                    eprintln!("[m1-pump] apply error: {e:?}");
+                }
+            }
+        });
+
+        trans_a
+            .connect_peer(&trans_b.local_addr().to_string())
+            .await
+            .expect("dial node B over TCP");
+
+        // 1. CognitiveDelta: mesh-eligible fact, shareable.
+        let cog_id = Uuid::new_v4();
+        let cog_record = MeshRecord {
+            schema_version: MESH_RECORD_SCHEMA_VERSION.into(),
+            id: cog_id,
+            namespace: "ns".into(),
+            memory_type: "fact".into(),
+            lifecycle: Lifecycle {
+                state: LifecycleState::Active,
+                created_at: Utc::now(),
+                created_by: did_a.clone(),
+                superseded_by: None,
+                archived_at: None,
+                tombstoned_at: None,
+            },
+            content: serde_json::json!("mesh-persisted fact"),
+            metadata: serde_json::json!({ "eligibility": "shareable" }),
+            rdf: None,
+            relationships: vec![],
+            update_id: Uuid::new_v4(),
+            bus_seq: None,
+            bus_generation: None,
+            applied_origins: Default::default(),
+            origin_mesh_epoch: 1,
+            trust: Trust::Trusted,
+            signature: None,
+            signer_did: Some(did_a.clone()),
+            public_key: None,
+            signature_scheme: None,
+            patch: None,
+        };
+        reactor_a
+            .publish_payload(
+                "ns",
+                vec![],
+                MeshPayloadKind::CognitiveDelta {
+                    record: cog_record,
+                    rdf_patch: String::new(),
+                    concept_iris: vec![],
+                    file_targets: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. TwinDelta with one changed variable.
+        reactor_a
+            .publish_payload(
+                "ns",
+                vec![],
+                MeshPayloadKind::TwinDelta {
+                    twin_id: "twin-m1".into(),
+                    version: 3,
+                    source: "sensor".into(),
+                    rdf_patch: String::new(),
+                    changed_variables: BTreeMap::from([("temp".into(), 21.5)]),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 3. TaskDelta never travels: sovereignty keeps task rows off the
+        // mesh wire (validate_wire_envelope refuses the payload kind), so
+        // push a signed TaskDelta across the same wire and prove the
+        // receiving side enforces the boundary end-to-end — the transport
+        // rejects it (frames_rejected) and the reactor's ingress gate
+        // refuses it with ForbiddenMemoryType, leaving no row and no
+        // in-memory mirror.
+        let mut task_frame = MeshFrame {
+            mesh_id: "m-store".into(),
+            epoch: 1,
+            origin_node_id: did_a.clone(),
+            seq: 3,
+            lamport_ts: 3,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            namespace: "ns".into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TaskDelta {
+                task_id: "task-m1".into(),
+                action: TaskMeshAction::Updated,
+                task_json: serde_json::json!({
+                    "id": "task-m1",
+                    "title": "mesh task",
+                    "status": "updated",
+                    "assignee": "lane-c2",
+                }),
+                extracted_memory_ids: vec![],
+            },
+            signature: String::new(),
+        };
+        task_frame.sign_frame(&pkey_a).unwrap();
+        trans_a
+            .publish(&task_frame)
+            .await
+            .expect("wire-deliver TaskDelta to node B");
+
+        // Bounded wait for B's transport-level rejection to land.
+        let mut transport_rejected = false;
+        for _ in 0..200 {
+            if reactor_b.transport_status().frames_rejected >= 1 {
+                transport_rejected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            transport_rejected,
+            "the transport must reject a wire-delivered TaskDelta"
+        );
+        let ingress = reactor_b
+            .apply_inbound_frame(task_frame, Utc::now().timestamp_millis())
+            .await;
+        assert!(
+            matches!(
+                &ingress,
+                Err(ReactorApplyError::Sovereignty(
+                    SovereigntyGateError::ForbiddenMemoryType(t)
+                )) if t == "task"
+            ),
+            "the reactor's ingress gate must refuse a TaskDelta: {ingress:?}"
+        );
+        assert!(store_b.get("ns", "task-m1").await.unwrap().is_none());
+
+        // Bounded convergence: wire delivery is concurrent, so poll the
+        // receiving store until both traveling rows and the twin mirror
+        // land (or fail loudly at the deadline).
+        let mut converged = false;
+        for _ in 0..200 {
+            let cog = store_b
+                .get("ns", &cog_id.to_string())
+                .await
+                .unwrap()
+                .is_some();
+            let twin = store_b
+                .get("ns", "mesh-twin-twin-m1")
+                .await
+                .unwrap()
+                .is_some();
+            let twin_mirror = reactor_b
+                .get_twin_state("twin-m1")
+                .is_some_and(|(v, vars)| v == 3 && vars.get("temp") == Some(&21.5));
+            if cog && twin && twin_mirror {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            converged,
+            "all traveling deltas must land in the receiving store"
+        );
+
+        // TaskLeaseDelta still arbitrates cleanly over the same store-backed
+        // reactor (leases are coordination metadata, not task rows).
+        let mut lease_frame = MeshFrame {
+            mesh_id: "m-store".into(),
+            epoch: 1,
+            origin_node_id: did_a.clone(),
+            seq: 3,
+            lamport_ts: 3,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            namespace: "ns".into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TaskLeaseDelta {
+                lease: crate::synaptic_mesh::frame::TaskLease {
+                    task_id: "lease-m1".into(),
+                    holder_node_id: did_a.clone(),
+                    session_id: "ses-m1".into(),
+                    lamport_ts: 1,
+                    ttl_ms: 60_000,
+                    expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+                },
+            },
+            signature: String::new(),
+        };
+        lease_frame.sign_frame(&pkey_a).unwrap();
+        let lease_outcome = reactor_b
+            .apply_inbound_frame(lease_frame, Utc::now().timestamp_millis())
+            .await
+            .expect("TaskLeaseDelta arbitrates cleanly on store-backed reactor");
+        assert!(matches!(
+            lease_outcome,
+            ReactorApplyOutcome::LeaseArbitrated(_)
+        ));
+
+        // Row shapes: memory types, twin variables, and mesh provenance.
+        let (_, cog_row) = store_b
+            .get("ns", &cog_id.to_string())
+            .await
+            .unwrap()
+            .expect("cognitive row");
+        assert_eq!(cog_row.memory_type, "fact");
+        assert!(
+            cog_row.metadata.get("mesh").is_some_and(|m| !m.is_null()),
+            "cognitive row must carry metadata.mesh provenance"
+        );
+        let (_, twin_row) = store_b
+            .get("ns", "mesh-twin-twin-m1")
+            .await
+            .unwrap()
+            .expect("twin row");
+        assert_eq!(twin_row.memory_type, "digital_twin");
+        assert_eq!(
+            twin_row
+                .metadata
+                .pointer("/twin/variables/temp")
+                .and_then(serde_json::Value::as_f64),
+            Some(21.5)
+        );
+        assert!(twin_row.metadata.get("mesh").is_some_and(|m| !m.is_null()));
+
+        // Durability: stop the pump, drop every handle on the receiving
+        // store (reactor included), reopen at the same path — the rows must
+        // survive, or the mesh mirror was never real.
+        pump.abort();
+        let _ = pump.await;
+        drop(reactor_b);
+        drop(store_b);
+        let reopened: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&store_path, 4)
+                .expect("reopen receiving store"),
+        );
+        reopened.init("ns").await.unwrap();
+        let (_, cog_row) = reopened
+            .get("ns", &cog_id.to_string())
+            .await
+            .unwrap()
+            .expect("cognitive row survives reopen");
+        assert!(cog_row.metadata.get("mesh").is_some_and(|m| !m.is_null()));
+        let (_, twin_row) = reopened
+            .get("ns", "mesh-twin-twin-m1")
+            .await
+            .unwrap()
+            .expect("twin row survives reopen");
+        assert_eq!(
+            twin_row
+                .metadata
+                .pointer("/twin/variables/temp")
+                .and_then(serde_json::Value::as_f64),
+            Some(21.5)
         );
     }
 }

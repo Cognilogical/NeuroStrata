@@ -655,14 +655,13 @@ fn precommit_no_longer_fabricates_ledger_rows() {
         &std::fs::read_to_string(&ledger_path).expect("the hook writes the ledger"),
     )
     .expect("the ledger is JSON");
-    let no_fabricated_rows = ledger
+    let rows = ledger
         .get("queries")
         .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .all(|row| row.get("tool").and_then(Value::as_str) != Some("pre-commit"))
-        })
-        .unwrap_or(true);
+        .expect("ledger must contain a queries array");
+    let no_fabricated_rows = rows
+        .iter()
+        .all(|row| row.get("tool").and_then(Value::as_str) != Some("pre-commit"));
     assert!(
         no_fabricated_rows,
         "pre-commit hook fabricated ledger rows: {ledger}"
