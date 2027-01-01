@@ -1707,7 +1707,7 @@ enum TaxonomyCommands {
         /// Comma-separated contrasting concept slugs
         #[arg(long, value_delimiter = ',')]
         contrasts_with: Vec<String>,
-        /// Realization status (unimplemented|partial|production|superseded)
+        /// Realization status (unknown|unimplemented|partial|implemented|external_only)
         #[arg(long)]
         realization_status: Option<String>,
         /// Optional requested principal
@@ -4202,9 +4202,49 @@ fn train_lock_for(version: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn ensure_learn_train_not_paused(root: &std::path::Path) -> anyhow::Result<()> {
+    let status = crate::learning::control::load_status(root);
+    if status.pending_reason.as_deref() == Some("paused") {
+        return Err(anyhow::anyhow!(
+            "learn train paused: training refused while learning control is paused at {}; resume to continue",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn mirror_candidate_bundle_to_serving(
+    candidate_dir: &std::path::Path,
+    serve_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(serve_dir)?;
+    for fname in [
+        "model.onnx",
+        "manifest.json",
+        "calibration.json",
+        "tokenizer.json",
+    ] {
+        let src = candidate_dir.join(fname);
+        let dst = serve_dir.join(fname);
+        std::fs::copy(&src, &dst).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to copy {} from {} to serving location {}: {}",
+                fname,
+                src.display(),
+                dst.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Build the dedup dataset, train a candidate, evaluate it fail-closed, and
 /// promote it when the real eval report carries numeric metrics.
 async fn run_learn_train(version: &str) -> anyhow::Result<()> {
+    let root = crate::learning::control::default_learning_dir();
+    ensure_learn_train_not_paused(&root)?;
+
     // Normalize once at the boundary: the serving provider trims the manifest
     // identity and promotion persists this exact string for the gating
     // exact-match, so all three must see the same normalized version.
@@ -4216,12 +4256,10 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     }
     let version_lock = train_lock_for(&version);
     let _version_guard = version_lock.lock().await;
-    let root = crate::learning::control::default_learning_dir();
     let paths = crate::judgment::laya_onnx::LearningPaths::new(root.clone());
     let mgr = crate::judgment::laya_onnx::LearningRuntimeManager::new(paths.clone());
     let rt_state = mgr.ensure_ready().await;
     let runtime = std::sync::Arc::new(mgr.runtime()?);
-    let model_cache = runtime.model_cache.clone();
     let trainer = crate::learning::trainer::Trainer::new(runtime);
 
     let mut job_state = trainer.transition(
@@ -4244,8 +4282,8 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
         crate::learning::trainer::TrainingJobState::ProxyShadow,
     )?;
 
-    // The builtin train path writes under runtime model_cache, not LearningPaths.
-    let candidate_dir = model_cache.join("candidates").join(&version);
+    // The builtin train path writes under `<root>/.cache/laya/candidates/<version>`.
+    let candidate_dir = paths.candidate_dir(&version)?;
     let eval_path = candidate_dir.join("eval_report.json");
     let eval_raw = std::fs::read_to_string(&eval_path).map_err(|_| {
         anyhow::anyhow!(
@@ -4269,6 +4307,29 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     // A report score alone cannot qualify promotion: both the evaluated
     // candidate and the bundle that will be served must be the requested one.
     crate::learning::trainer::assert_candidate_identity(&version, &eval_report, &bundle.version)?;
+
+    // Refuse zero-data synthetic promotion: require real training rows,
+    // DatasetCalibrated tier, and a held-out evaluation partition.
+    let train_rows = dataset_report.train_rows;
+    let manifest_text =
+        std::fs::read_to_string(candidate_dir.join("manifest.json")).map_err(|e| {
+            anyhow::anyhow!("Cannot read bundle manifest for calibration_tier check: {e}")
+        })?;
+    let manifest_val: serde_json::Value = serde_json::from_str(&manifest_text)
+        .map_err(|e| anyhow::anyhow!("Bad bundle manifest JSON: {e}"))?;
+    let calibration_tier = manifest_val
+        .get("calibration_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ProxyInternal");
+    let held_out_eval_exists = eval_report.suites.iter().any(|s| s.name == "dataset_eval");
+    if train_rows == 0 || calibration_tier != "DatasetCalibrated" || !held_out_eval_exists {
+        return Err(anyhow::anyhow!(
+            "promotion refused: zero-data synthetic candidate (train_rows={}, calibration_tier={}, held_out_eval={})",
+            train_rows,
+            calibration_tier,
+            held_out_eval_exists
+        ));
+    }
 
     // Serialize the manifest read-modify-write with `learn control rollback`.
     let manifest_lock = crate::learning::trainer::active_manifest_lock(&paths.root_dir());
@@ -4307,27 +4368,9 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     )?;
 
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
-    let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
-    if manifest.active_version.is_some() {
-        // Copy active bundle files to serving location for live access.
-        let cand_bundle = paths.root_dir().join("candidates").join(&version);
-        let root_model = paths
-            .root_dir()
-            .join("artifacts")
-            .join("laya-bundle")
-            .join("model.onnx");
-        let root_manifest = paths
-            .root_dir()
-            .join("artifacts")
-            .join("laya-bundle")
-            .join("manifest.json");
-        if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-            tracing::warn!(?e, "failed to copy promoted model to serving location");
-        }
-        if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-            tracing::warn!(?e, "failed to copy promoted manifest to serving location");
-        }
-    }
+    // Copy all 4 bundle files (model.onnx, manifest.json, calibration.json, tokenizer.json) with error propagation.
+    let serve_dir = paths.root_dir().join("artifacts").join("laya-bundle");
+    mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir)?;
 
     println!(
         "{}",
@@ -4726,6 +4769,71 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learn_train_pause_guard_refuses_paused_and_allows_resumed() {
+        use crate::learning::control::{
+            apply_control_at, LearningControlAction, LearningControlRequest,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(ensure_learn_train_not_paused(root).is_ok());
+
+        let pause = LearningControlRequest {
+            action: LearningControlAction::Pause,
+            purge_observations: false,
+        };
+        apply_control_at(root, &pause).expect("pause control");
+        let err = ensure_learn_train_not_paused(root)
+            .expect_err("paused learning control must refuse train");
+        assert!(err.to_string().contains("paused"), "{err}");
+
+        let resume = LearningControlRequest {
+            action: LearningControlAction::Resume,
+            purge_observations: false,
+        };
+        apply_control_at(root, &resume).expect("resume control");
+        ensure_learn_train_not_paused(root).expect("resumed learning control must allow train");
+    }
+
+    #[test]
+    fn mirror_candidate_bundle_copies_all_four_files_and_errors_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let paths = crate::judgment::laya_onnx::LearningPaths::new(root.to_path_buf());
+        let version = "v9.0.0".to_string();
+        let candidate_dir = paths.candidate_dir(&version).expect("candidate dir");
+        assert_eq!(
+            candidate_dir,
+            root.join(".cache")
+                .join("laya")
+                .join("candidates")
+                .join(&version)
+        );
+        std::fs::create_dir_all(&candidate_dir).unwrap();
+        let names = [
+            "model.onnx",
+            "manifest.json",
+            "calibration.json",
+            "tokenizer.json",
+        ];
+        for name in names {
+            std::fs::write(candidate_dir.join(name), format!("bytes-of-{name}")).unwrap();
+        }
+        let serve_dir = root.join("artifacts").join("laya-bundle");
+        mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir).unwrap();
+        for name in names {
+            assert_eq!(
+                std::fs::read_to_string(serve_dir.join(name)).unwrap(),
+                format!("bytes-of-{name}")
+            );
+        }
+
+        std::fs::remove_file(candidate_dir.join("tokenizer.json")).unwrap();
+        let err = mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir)
+            .expect_err("missing bundle file must propagate an error");
+        assert!(err.to_string().contains("tokenizer.json"), "{err}");
+    }
 
     #[test]
     fn task_gate_looks_for_the_manifest_at_the_repo_root_only_with_rev() {
@@ -13876,6 +13984,97 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             Commands::SynapticMesh { action } => {
+                // Real-time transport commands go through the daemon so
+                // separate CLI invocations share its long-lived node.
+                let forwarded = match &action {
+                    crate::synaptic_mesh::SynapticMeshCommands::Up {
+                        foreground: false,
+                        name,
+                        bind,
+                        nats_url,
+                    } => Some(serde_json::json!({
+                        "action": "up",
+                        "name": name,
+                        "bind": bind,
+                        "nats_url": nats_url,
+                        "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        "node_id": crate::synaptic_mesh::resolve_node_id(),
+                    })),
+                    crate::synaptic_mesh::SynapticMeshCommands::JoinToken { token } => {
+                        Some(serde_json::json!({
+                            "action": "join_token",
+                            "token": token,
+                            "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        }))
+                    }
+                    crate::synaptic_mesh::SynapticMeshCommands::Peers => Some(serde_json::json!({
+                        "action": "peers",
+                        "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        "node_id": crate::synaptic_mesh::resolve_node_id(),
+                    })),
+                    _ => None,
+                };
+                if let Some(req) = forwarded {
+                    let addr = resolved_daemon_addr();
+                    let url = addr.url("/mesh/realtime");
+                    let res = daemon_http_client()
+                        .post(&url)
+                        .headers(daemon_auth_headers(false))
+                        .json(&req)
+                        .timeout(BUS_METRICS_TIMEOUT)
+                        .send()
+                        .await;
+                    match res {
+                        Ok(resp) if resp.status().is_success() => {
+                            let body = resp.text().await.unwrap_or_default();
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                            if parsed.get("token").and_then(|v| v.as_str()).is_some() {
+                                println!(
+                                    "neuromesh up: {} | bind: {} | token: {}",
+                                    parsed["mesh_id"].as_str().unwrap_or(""),
+                                    parsed["bind"].as_str().unwrap_or(""),
+                                    parsed["token"].as_str().unwrap_or("")
+                                );
+                            } else if let Some(line) =
+                                parsed.get("status_line").and_then(|v| v.as_str())
+                            {
+                                println!("{line}");
+                            } else if parsed.get("mesh_id").is_some() {
+                                println!(
+                                    "joined neuromesh: {} (bind: {})",
+                                    parsed["mesh_id"].as_str().unwrap_or(""),
+                                    parsed["bind"].as_str().unwrap_or("")
+                                );
+                            } else {
+                                println!("{body}");
+                            }
+                            if matches!(action, crate::synaptic_mesh::SynapticMeshCommands::Peers) {
+                                return Ok(());
+                            }
+                        }
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let body = resp.text().await.unwrap_or_default();
+                            anyhow::bail!(
+                                "POST /mesh/realtime answered {} at {}: {} (is the daemon running and current?)",
+                                status.as_u16(),
+                                addr.addr(),
+                                body
+                            );
+                        }
+                        Err(e) => {
+                            anyhow::bail!(
+                                "could not reach the NeuroStrata daemon at {} for /mesh/realtime: {} — start it with `neurostrata-mcp daemon` (or use --foreground to run a local node)",
+                                addr.addr(),
+                                e
+                            );
+                        }
+                    }
+                    if !matches!(action, crate::synaptic_mesh::SynapticMeshCommands::Peers) {
+                        return Ok(());
+                    }
+                }
                 // Also never touches the database: the mesh is a standalone
                 // git repo the daemon owns. Call-site ambient resolution is
                 // legal HERE (cwd is what a CLI means by "this project"),
@@ -14719,7 +14918,8 @@ async fn run() -> anyhow::Result<()> {
                 if json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                        serde_json::to_string_pretty(&report)
+                            .context("failed to serialize CLI JSON output")?
                     );
                 } else if report.passed {
                     println!(
@@ -14764,7 +14964,8 @@ async fn run() -> anyhow::Result<()> {
                         });
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            serde_json::to_string_pretty(&payload)
+                                .context("failed to serialize CLI JSON output")?
                         );
                     }
                     WorkflowCommands::Transitions { json: _ } => {
@@ -14779,7 +14980,8 @@ async fn run() -> anyhow::Result<()> {
                         });
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            serde_json::to_string_pretty(&payload)
+                                .context("failed to serialize CLI JSON output")?
                         );
                     }
                     WorkflowCommands::Install { root, json: _ } => {

@@ -1655,8 +1655,9 @@ pub async fn import_vault_with_limits(
 }
 
 /// Shared handler for MCP tool and CLI (CLI + server share same impl)
-pub async fn handle_vault_sync(
+pub async fn handle_vault_sync_with_auth(
     args: &Value,
+    authenticated_principal: &str,
     store: Arc<dyn VectorStore>,
     embedder: Arc<dyn Embedder>,
     project_root: Option<PathBuf>,
@@ -1695,13 +1696,15 @@ pub async fn handle_vault_sync(
         .and_then(|v| v.as_str())
         .unwrap_or(".");
 
-    let principal = args.get("principal").and_then(|v| v.as_str());
+    let requested_principal = args.get("principal").and_then(|v| v.as_str());
+    let resolved_principal =
+        crate::rebac::resolve_principal(authenticated_principal, requested_principal);
 
     let config = VaultSyncConfig {
         namespace: namespace.to_string(),
         vault_path: PathBuf::from(vault_path),
         output_dir: PathBuf::from(output_dir),
-        principal: principal.map(|s| s.to_string()),
+        principal: Some(resolved_principal),
         project_root,
         allowed_external_dirs,
     };
@@ -1733,18 +1736,32 @@ pub async fn handle_vault_sync(
                 })
                 .unwrap(),
             },
-            _ => serde_json::to_string(&VaultExportResult {
-                success: false,
-                message: format!("Unknown action: {}", action),
-                notes_exported: 0,
-                topology_exported: false,
-                canvas_path: None,
-                errors: Vec::new(),
+            _ => serde_json::json!({
+                "success": false,
+                "message": format!("Unknown action: {}. Use 'export' or 'import'.", action),
             })
-            .unwrap(),
+            .to_string(),
         };
 
     result
+}
+
+pub async fn handle_vault_sync(
+    args: &Value,
+    store: Arc<dyn VectorStore>,
+    embedder: Arc<dyn Embedder>,
+    project_root: Option<PathBuf>,
+    allowed_external_dirs: Option<Vec<PathBuf>>,
+) -> String {
+    handle_vault_sync_with_auth(
+        args,
+        &crate::rebac::current_authenticated_principal(),
+        store,
+        embedder,
+        project_root,
+        allowed_external_dirs,
+    )
+    .await
 }
 #[cfg(test)]
 mod tests {
@@ -6850,5 +6867,54 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[tokio::test]
+    async fn handle_vault_sync_with_auth_binds_spoofed_principal() {
+        let root = std::env::temp_dir().join(format!("ns-vault-auth-{}", uuid::Uuid::new_v4()));
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).expect("create vault");
+        let mut n = note("vault-auth-note-1", &[]);
+        n.content = "hello".to_string();
+        n.canonical_sha256 = n.fingerprint();
+        std::fs::write(vault.join("note.md"), n.to_markdown()).expect("write note");
+        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
+                .expect("temp store"),
+        );
+        let ns = "vault_auth_ns";
+        store.init(ns).await.expect("init namespace");
+        let embedder: std::sync::Arc<dyn Embedder> = std::sync::Arc::new(TestEmbedder);
+
+        let args = serde_json::json!({
+            "action": "import",
+            "namespace": ns,
+            "vault_path": vault.to_string_lossy(),
+            "output_dir": root.to_string_lossy(),
+            "project_root": root.to_string_lossy(),
+            "principal": "admin"
+        });
+        let out = handle_vault_sync_with_auth(
+            &args,
+            "attacker",
+            store.clone(),
+            embedder,
+            Some(root.clone()),
+            None,
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json result");
+        assert_eq!(v["success"], true, "import should succeed: {out}");
+        assert_eq!(v["notes_imported"], 1, "one note imported: {out}");
+
+        let rows = store.list(ns, None, None).await.expect("list");
+        assert!(!rows.is_empty(), "import should create rows");
+        for row in rows {
+            assert_eq!(
+                row.payload.user_id, "attacker",
+                "spoofed admin principal must be bound to authenticated principal"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

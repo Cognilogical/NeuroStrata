@@ -751,7 +751,7 @@ pub async fn execute_sparql_query_as(
                         timeout_ms: config.timeout_ms,
                         max_solutions: config.max_solutions,
                         max_dataset_quads: config.max_dataset_quads,
-                        ..Default::default()
+                        ..crate::rdf::federation::FederationConfig::from_env()
                     },
                 };
                 evaluator_with_custom_functions_and_service(meta_arc.clone(), now, handler)
@@ -1018,7 +1018,7 @@ pub async fn execute_scenario_sparql_query_with_config(
                         timeout_ms: config.timeout_ms,
                         max_solutions: config.max_solutions,
                         max_dataset_quads: config.max_dataset_quads,
-                        ..Default::default()
+                        ..crate::rdf::federation::FederationConfig::from_env()
                     },
                 };
                 evaluator_with_custom_functions_and_service(meta_arc.clone(), now, handler)
@@ -1890,5 +1890,42 @@ mod tests {
             "error must name the edge read failure, got: {err}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The SERVICE handler config built inside execute_sparql_query_as is
+    /// populated from env: peers and allowlists come from from_env() while
+    /// query budgets are overridden by the caller's SparqlConfig.
+    #[test]
+    fn env_sourced_federation_peers_load_cleanly() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ns =
+            crate::rebac::tests::EnvGuard::set("NEUROSTRATA_SPARQL_SERVED_NAMESPACES", "ns-fed");
+        let _hosts =
+            crate::rebac::tests::EnvGuard::set("NEUROSTRATA_SPARQL_SERVED_HOSTS", "peer.local");
+        let _peers = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVICE_PEERS",
+            "http://peer.local:34343/sparql,ns-fed,PEER_TOKEN",
+        );
+        let env_cfg = crate::rdf::federation::FederationConfig::from_env();
+        assert_eq!(env_cfg.served_namespaces, vec!["ns-fed"]);
+        assert_eq!(env_cfg.served_hosts, vec!["peer.local"]);
+        assert_eq!(env_cfg.service_peers.len(), 1);
+        assert_eq!(
+            env_cfg.service_peers[0].endpoint_url,
+            "http://peer.local:34343/sparql"
+        );
+        // Budgets are overridden by the caller's SparqlConfig at the call site.
+        let handler_cfg = crate::rdf::federation::FederationConfig {
+            timeout_ms: 250,
+            max_solutions: 1000,
+            max_dataset_quads: 250_000,
+            ..crate::rdf::federation::FederationConfig::from_env()
+        };
+        assert_eq!(handler_cfg.service_peers, env_cfg.service_peers);
+        assert_eq!(handler_cfg.timeout_ms, 250);
+        assert_eq!(handler_cfg.max_solutions, 1000);
+        assert_eq!(handler_cfg.max_dataset_quads, 250_000);
     }
 }

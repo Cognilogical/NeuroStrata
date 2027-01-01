@@ -270,49 +270,85 @@ impl AgentKernel {
         let mut matched: Option<(DataPoolSchema, String)> = None;
         for (schema, records) in persisted {
             let scoped_id = Self::scoped_connector_pool_id(namespace, &schema.pool_id);
-            let effective_pool_id = if connector.supports_pool_registration() {
-                let mut connector_schema = schema.clone();
-                connector_schema.pool_id = scoped_id.clone();
-                connector.register_pool(connector_schema).await?;
-                scoped_id
-            } else {
-                schema.pool_id.clone()
-            };
             let key = (
                 namespace.to_string(),
                 schema.connector_id.clone(),
                 schema.pool_id.clone(),
             );
-            let already_hydrated = self
+            // Claim the pool BEFORE any await: checking membership first and
+            // inserting only after the async hydration lets two concurrent
+            // calls both pass the check and double-apply seeds or receipts.
+            // `insert` returns false when an earlier call already hydrated.
+            let claimed = self
                 .hydrated_pools
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&key);
-            if !already_hydrated {
-                if let Some(recs) = records {
-                    for (uri, values) in recs {
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.clone());
+            if claimed {
+                let hydration: anyhow::Result<String> = async {
+                    let effective_pool_id = if connector.supports_pool_registration() {
+                        let mut connector_schema = schema.clone();
+                        connector_schema.pool_id = scoped_id.clone();
+                        connector.register_pool(connector_schema).await?;
+                        scoped_id.clone()
+                    } else {
+                        schema.pool_id.clone()
+                    };
+                    if let Some(recs) = records {
+                        for (uri, values) in recs {
+                            connector
+                                .seed_records(&effective_pool_id, &uri, values)
+                                .await?;
+                        }
+                    }
+                    // Review 14c61663#r4650345073: retries through a fresh kernel
+                    // must see the persisted receipts, not re-apply the effect.
+                    // Review 0fce913e#r4650457720: a receipt-load or hydration failure
+                    // must fail the request, not silently hydrate without receipts
+                    // and let a retry duplicate the effect.
+                    let receipts = self.memory.pool_idempotency(namespace, &schema).await?;
+                    if !receipts.is_empty() {
                         connector
-                            .seed_records(&effective_pool_id, &uri, values)
+                            .hydrate_idempotency(&effective_pool_id, &receipts)
                             .await?;
                     }
+                    Ok(effective_pool_id)
                 }
-                // Review 14c61663#r4650345073: retries through a fresh kernel
-                // must see the persisted receipts, not re-apply the effect.
-                // Review 0fce913e#r4650457720: a receipt-load or hydration failure
-                // must fail the request, not silently hydrate without receipts
-                // and let a retry duplicate the effect.
-                let receipts = self.memory.pool_idempotency(namespace, &schema).await?;
-                if !receipts.is_empty() {
-                    connector
-                        .hydrate_idempotency(&effective_pool_id, &receipts)
-                        .await?;
+                .await;
+                match hydration {
+                    Ok(effective_pool_id) => {
+                        if schema.pool_id == pool_id {
+                            matched = Some((schema, effective_pool_id));
+                        }
+                    }
+                    Err(err) => {
+                        // Roll the claim back so a later attempt retries the
+                        // hydration instead of finding a dry pool "done".
+                        self.hydrated_pools
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&key);
+                        if schema.pool_id != pool_id {
+                            tracing::warn!(
+                                namespace = %namespace,
+                                connector_id = %schema.connector_id,
+                                pool_id = %schema.pool_id,
+                                error = %err,
+                                "describe_pool_with_hydration: skipping unrelated persisted pool that failed hydration"
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
                 }
-                self.hydrated_pools
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key);
-            }
-            if schema.pool_id == pool_id {
+            } else if schema.pool_id == pool_id {
+                // Already hydrated through this kernel: reuse the pool id
+                // the earlier registration produced.
+                let effective_pool_id = if connector.supports_pool_registration() {
+                    scoped_id
+                } else {
+                    schema.pool_id.clone()
+                };
                 matched = Some((schema, effective_pool_id));
             }
         }
@@ -4871,6 +4907,604 @@ mod tests {
         assert!(
             !kernel2.hydrated_pools.lock().unwrap().contains(&key),
             "pool must not be marked hydrated after hydrate_idempotency failure"
+        );
+    }
+
+    /// Pre-#351 digest encoding: SHA-256 over the plain concatenation of
+    /// each record's serialized JSON, with no per-record length prefix.
+    fn legacy_source_digest(records: &[serde_json::Value]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for record in records {
+            hasher.update(serde_json::to_vec(record).expect("serialize record"));
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// F6: the real in-memory connector through the real kernel must report
+    /// the legacy prior digest of the PRE-mutation records; before the fix
+    /// the receipt hashed the post-effect state, so a legacy-digest CAS
+    /// expectation was denied by the write-back post-gate.
+    #[tokio::test]
+    async fn real_inmemory_legacy_digest_cas_write_back_via_kernel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_legacy_cas_inmem";
+        store.init(ns).await.expect("init ns");
+        let bus = Arc::new(ThalamicBus::new(64));
+        let now = now_epoch();
+        let legacy_digest = legacy_source_digest(&[json!({"v": 1})]);
+
+        let kernel = AgentKernel::new(store.clone(), bus.clone(), dir.path().to_path_buf());
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pool",
+                    "schema": {
+                        "connector_id": "memory_pool",
+                        "pool_id": "legacy_mem",
+                        "access_mode": "read_write",
+                        "entity_types": ["item"],
+                        "max_slice_rows": 25,
+                        "max_slice_bytes": 2048,
+                        "description": "Legacy CAS write-back"
+                    },
+                    "records": { "mem://items": [{"v": 1}] }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pool");
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pointer",
+                    "record": {
+                        "pointer_id": "ptr_legacy_mem",
+                        "connector_id": "memory_pool",
+                        "pool_id": "legacy_mem",
+                        "pointer_uri": "mem://items",
+                        "entity_type": "item",
+                        "expected_source_sha256": null,
+                        "captured_at_secs": now,
+                        "max_staleness_secs": 3600
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pointer");
+        seed_receipt(
+            &store_impl,
+            ns,
+            "rcpt_legacy_mem",
+            "ptr_legacy_mem",
+            "legacy_mem",
+            false,
+        )
+        .await;
+
+        let receipt = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "apply_effect",
+                    "req": {
+                        "pointer_id": "ptr_legacy_mem",
+                        "operation": "append",
+                        "payload": {"v": 2},
+                        "action_receipt_id": "rcpt_legacy_mem",
+                        "expected_source_sha256": legacy_digest,
+                        "idempotency_key": "idem-legacy-mem"
+                    },
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("legacy digest of the prior records must pass the CAS post-gate");
+        assert_eq!(receipt["applied"], true);
+        assert_eq!(
+            receipt["prior_source_sha256_legacy"],
+            json!(legacy_digest),
+            "the legacy prior digest must describe the pre-mutation records"
+        );
+
+        let slice = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "resolve_pointer",
+                    "req": {
+                        "pointer_id": "ptr_legacy_mem",
+                        "offset": 0,
+                        "limit": 10,
+                        "max_bytes": 1024
+                    },
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("resolve after write-back");
+        assert_eq!(
+            slice["records"],
+            json!([{"v": 1}, {"v": 2}]),
+            "the append must be visible after the write-back: {slice}"
+        );
+    }
+
+    /// F6 companion: a CAS expectation matching neither encoding of the
+    /// prior records must fail at the connector's CAS check with the pool
+    /// left unmutated.
+    #[tokio::test]
+    async fn real_inmemory_legacy_digest_cas_mismatch_leaves_pool_unmutated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_mismatch_cas_inmem";
+        store.init(ns).await.expect("init ns");
+        let bus = Arc::new(ThalamicBus::new(64));
+        let now = now_epoch();
+        // Digest of records this pool never held: matches no encoding of [v:1].
+        let wrong_digest = legacy_source_digest(&[json!({"v": 9})]);
+
+        let kernel = AgentKernel::new(store.clone(), bus.clone(), dir.path().to_path_buf());
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pool",
+                    "schema": {
+                        "connector_id": "memory_pool",
+                        "pool_id": "mismatch_mem",
+                        "access_mode": "read_write",
+                        "entity_types": ["item"],
+                        "max_slice_rows": 25,
+                        "max_slice_bytes": 2048,
+                        "description": "Legacy CAS mismatch"
+                    },
+                    "records": { "mem://items": [{"v": 1}] }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pool");
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pointer",
+                    "record": {
+                        "pointer_id": "ptr_mismatch_mem",
+                        "connector_id": "memory_pool",
+                        "pool_id": "mismatch_mem",
+                        "pointer_uri": "mem://items",
+                        "entity_type": "item",
+                        "expected_source_sha256": null,
+                        "captured_at_secs": now,
+                        "max_staleness_secs": 3600
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pointer");
+        seed_receipt(
+            &store_impl,
+            ns,
+            "rcpt_mismatch_mem",
+            "ptr_mismatch_mem",
+            "mismatch_mem",
+            false,
+        )
+        .await;
+
+        let err = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "apply_effect",
+                    "req": {
+                        "pointer_id": "ptr_mismatch_mem",
+                        "operation": "append",
+                        "payload": {"v": 2},
+                        "action_receipt_id": "rcpt_mismatch_mem",
+                        "expected_source_sha256": wrong_digest,
+                        "idempotency_key": "idem-mismatch-mem"
+                    },
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect_err("mismatched CAS expectation must fail");
+        assert!(
+            err.to_string().contains("CAS conflict"),
+            "unexpected error: {err}"
+        );
+
+        let slice = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "resolve_pointer",
+                    "req": {
+                        "pointer_id": "ptr_mismatch_mem",
+                        "offset": 0,
+                        "limit": 10,
+                        "max_bytes": 1024
+                    },
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("resolve after the denied effect");
+        assert_eq!(
+            slice["records"],
+            json!([{"v": 1}]),
+            "the pool must stay unmutated: {slice}"
+        );
+    }
+
+    /// F6 on the file-backed connector: the legacy prior digest is captured
+    /// from the pre-mutation on-disk records, and the accepted append is
+    /// durable on disk.
+    #[tokio::test]
+    async fn real_jsonfile_legacy_digest_cas_write_back_via_kernel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_legacy_cas_json";
+        store.init(ns).await.expect("init ns");
+        let bus = Arc::new(ThalamicBus::new(64));
+        let now = now_epoch();
+
+        let file_name = "legacy_items.json";
+        let file_path = dir.path().join(file_name);
+        std::fs::write(
+            &file_path,
+            serde_json::to_string_pretty(&vec![json!({"v": 1})]).expect("seed file"),
+        )
+        .expect("seed file");
+        let legacy_digest = legacy_source_digest(&[json!({"v": 1})]);
+
+        let kernel = AgentKernel::new(store.clone(), bus.clone(), dir.path().to_path_buf());
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pool",
+                    "schema": {
+                        "connector_id": "json_file",
+                        "pool_id": "legacy_json",
+                        "access_mode": "read_write",
+                        "entity_types": ["item"],
+                        "max_slice_rows": 25,
+                        "max_slice_bytes": 2048,
+                        "description": "Legacy CAS json write-back"
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pool");
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pointer",
+                    "record": {
+                        "pointer_id": "ptr_legacy_json",
+                        "connector_id": "json_file",
+                        "pool_id": "legacy_json",
+                        "pointer_uri": file_name,
+                        "entity_type": "item",
+                        "expected_source_sha256": null,
+                        "captured_at_secs": now,
+                        "max_staleness_secs": 3600
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pointer");
+        seed_receipt(
+            &store_impl,
+            ns,
+            "rcpt_legacy_json",
+            "ptr_legacy_json",
+            "legacy_json",
+            false,
+        )
+        .await;
+
+        let receipt = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "apply_effect",
+                    "req": {
+                        "pointer_id": "ptr_legacy_json",
+                        "operation": "append",
+                        "payload": {"v": 2},
+                        "action_receipt_id": "rcpt_legacy_json",
+                        "expected_source_sha256": legacy_digest,
+                        "idempotency_key": "idem-legacy-json"
+                    },
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("legacy digest of the prior records must pass the CAS post-gate");
+        assert_eq!(receipt["applied"], true);
+        assert_eq!(
+            receipt["prior_source_sha256_legacy"],
+            json!(legacy_digest),
+            "the legacy prior digest must describe the pre-mutation records"
+        );
+
+        let on_disk: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&file_path).expect("read file"))
+                .expect("parse on-disk records");
+        assert_eq!(
+            on_disk,
+            vec![json!({"v": 1}), json!({"v": 2})],
+            "the append must be durable on disk"
+        );
+    }
+
+    /// F6 companion: a mismatched expectation must leave the file-backed
+    /// pool's on-disk records untouched.
+    #[tokio::test]
+    async fn real_jsonfile_legacy_digest_cas_mismatch_leaves_file_unmutated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_mismatch_cas_json";
+        store.init(ns).await.expect("init ns");
+        let bus = Arc::new(ThalamicBus::new(64));
+        let now = now_epoch();
+
+        let file_name = "mismatch_items.json";
+        let file_path = dir.path().join(file_name);
+        std::fs::write(
+            &file_path,
+            serde_json::to_string_pretty(&vec![json!({"v": 1})]).expect("seed file"),
+        )
+        .expect("seed file");
+        let wrong_digest = legacy_source_digest(&[json!({"v": 9})]);
+
+        let kernel = AgentKernel::new(store.clone(), bus.clone(), dir.path().to_path_buf());
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pool",
+                    "schema": {
+                        "connector_id": "json_file",
+                        "pool_id": "mismatch_json",
+                        "access_mode": "read_write",
+                        "entity_types": ["item"],
+                        "max_slice_rows": 25,
+                        "max_slice_bytes": 2048,
+                        "description": "Legacy CAS json mismatch"
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pool");
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pointer",
+                    "record": {
+                        "pointer_id": "ptr_mismatch_json",
+                        "connector_id": "json_file",
+                        "pool_id": "mismatch_json",
+                        "pointer_uri": file_name,
+                        "entity_type": "item",
+                        "expected_source_sha256": null,
+                        "captured_at_secs": now,
+                        "max_staleness_secs": 3600
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pointer");
+        seed_receipt(
+            &store_impl,
+            ns,
+            "rcpt_mismatch_json",
+            "ptr_mismatch_json",
+            "mismatch_json",
+            false,
+        )
+        .await;
+
+        let err = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "apply_effect",
+                    "req": {
+                        "pointer_id": "ptr_mismatch_json",
+                        "operation": "append",
+                        "payload": {"v": 2},
+                        "action_receipt_id": "rcpt_mismatch_json",
+                        "expected_source_sha256": wrong_digest,
+                        "idempotency_key": "idem-mismatch-json"
+                    },
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect_err("mismatched CAS expectation must fail");
+        assert!(
+            err.to_string().contains("CAS conflict"),
+            "unexpected error: {err}"
+        );
+
+        let on_disk: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&file_path).expect("read file"))
+                .expect("parse on-disk records");
+        assert_eq!(
+            on_disk,
+            vec![json!({"v": 1})],
+            "the on-disk records must stay unmutated"
+        );
+    }
+
+    /// M4: one broken persisted pool must not fail hydration of a healthy
+    /// sibling; the broken pool itself still surfaces its own error, and a
+    /// failed claim is rolled back instead of lingering as hydrated.
+    #[tokio::test]
+    async fn describe_pool_with_hydration_skips_unrelated_broken_pool() {
+        struct FailRegisterConnector {
+            pools: std::sync::Mutex<HashMap<String, DataPoolSchema>>,
+        }
+        #[async_trait]
+        impl DataConnector for FailRegisterConnector {
+            fn connector_id(&self) -> &str {
+                "fail_reg"
+            }
+            fn supports_pool_registration(&self) -> bool {
+                true
+            }
+            async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema> {
+                self.pools
+                    .lock()
+                    .unwrap()
+                    .get(pool_id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("pool '{pool_id}' not found"))
+            }
+            async fn register_pool(&self, schema: DataPoolSchema) -> Result<DataPoolSchema> {
+                if schema.pool_id.contains("broken_pool") {
+                    anyhow::bail!("register failed for {}", schema.pool_id);
+                }
+                self.pools
+                    .lock()
+                    .unwrap()
+                    .insert(schema.pool_id.clone(), schema.clone());
+                Ok(schema)
+            }
+            async fn resolve_slice(
+                &self,
+                _pool_id: &str,
+                _pointer_uri: &str,
+                _offset: u32,
+                _limit: u32,
+                _max_bytes: u32,
+            ) -> Result<DataSlicePayload> {
+                anyhow::bail!("unexpected resolve_slice")
+            }
+            async fn apply_external_effect(
+                &self,
+                _pool_id: &str,
+                _pointer_uri: &str,
+                _req: &ExternalEffectRequest,
+            ) -> Result<ExternalEffectReceipt> {
+                anyhow::bail!("unexpected apply_external_effect")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ns = "ns_skip_broken";
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        store.init(ns).await.expect("init");
+        let bus = Arc::new(ThalamicBus::new(16));
+        let reg = DataConnectorRegistry::new();
+        reg.register(Arc::new(FailRegisterConnector {
+            pools: std::sync::Mutex::new(HashMap::new()),
+        }))
+        .unwrap();
+        let fail_conn = reg.get("fail_reg").unwrap();
+        let mut kernel = AgentKernel::new(store.clone(), bus, dir.path().to_path_buf());
+        kernel.connectors = Arc::new(reg);
+
+        let healthy_pool = DataPoolSchema {
+            connector_id: "fail_reg".to_string(),
+            pool_id: "healthy_pool".to_string(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec!["item".to_string()],
+            max_slice_rows: 10,
+            max_slice_bytes: 4096,
+            description: "healthy".to_string(),
+        };
+        let broken_pool = DataPoolSchema {
+            pool_id: "broken_pool".to_string(),
+            description: "broken".to_string(),
+            ..healthy_pool.clone()
+        };
+        let mut healthy_records = HashMap::new();
+        healthy_records.insert("items".to_string(), vec![json!({"v": 1})]);
+        kernel
+            .memory
+            .register_data_pool(ns, &healthy_pool, Some(&healthy_records), Some(ns))
+            .await
+            .expect("persist healthy pool");
+        kernel
+            .memory
+            .register_data_pool(ns, &broken_pool, None, Some(ns))
+            .await
+            .expect("persist broken pool");
+
+        // The healthy pool hydrates even though its broken sibling fails.
+        let (matched_schema, matched_id) = kernel
+            .describe_pool_with_hydration(ns, &fail_conn, "healthy_pool")
+            .await
+            .expect("healthy pool must hydrate despite the broken sibling");
+        assert_eq!(matched_schema.pool_id, "healthy_pool");
+        assert_eq!(
+            matched_id,
+            AgentKernel::scoped_connector_pool_id(ns, "healthy_pool")
+        );
+
+        // The broken pool surfaces its own error instead of being skipped.
+        let err = kernel
+            .describe_pool_with_hydration(ns, &fail_conn, "broken_pool")
+            .await
+            .expect_err("the requested broken pool must report its error");
+        assert!(
+            err.to_string().contains("register failed for"),
+            "unexpected error: {err}"
+        );
+
+        // The failed claim must not linger as hydrated.
+        let healthy_key = (
+            ns.to_string(),
+            "fail_reg".to_string(),
+            "healthy_pool".to_string(),
+        );
+        let broken_key = (
+            ns.to_string(),
+            "fail_reg".to_string(),
+            "broken_pool".to_string(),
+        );
+        let hydrated = kernel.hydrated_pools.lock().unwrap();
+        assert!(
+            hydrated.contains(&healthy_key),
+            "the healthy pool stays claimed"
+        );
+        assert!(
+            !hydrated.contains(&broken_key),
+            "the broken pool claim must be rolled back"
         );
     }
 }

@@ -163,4 +163,8 @@ To add a new harness adapter:
 
 The adapter must not hardcode the project name or namespace; both are discovered at runtime from the workspace filesystem.
 
+## Fail-Closed Guard Verdict Parsing
+
+`parseGuardValidate` in `plugins/core/index.ts` uses an explicit pass-bucket whitelist: only `SandboxPassHighFidelity`, `SandboxPassLowFidelity`, and the documented non-shell `ApprovedFailOpen` verdict return `verdict: 'pass'`. `Unknown`, missing, empty, non-string, reject, and any unrecognized bucket return `verdict: 'reject'`. All plugin adapter test fixtures use real `ValidateVerdict` bucket names (`SandboxPassHighFidelity`).
+
 <!-- PR #733: plugins/core session-event report errors are now logged instead of swallowed. -->

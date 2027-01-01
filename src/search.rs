@@ -331,10 +331,11 @@ pub fn append_search_contract_line(
     graph_expanded_ids: Vec<String>,
 ) -> String {
     let contract = SearchMemoryContract::from_arguments(arguments, graph_expanded_ids);
-    report.push_str(&format!(
-        "\n\nsearch_contract: {}",
-        serde_json::to_string(&contract).unwrap_or_default()
-    ));
+    let contract_json = serde_json::to_string(&contract).unwrap_or_else(|e| {
+        serde_json::json!({"error": format!("search_contract_serialization_failed: {e}")})
+            .to_string()
+    });
+    report.push_str(&format!("\n\nsearch_contract: {}", contract_json));
     report
 }
 
@@ -362,6 +363,7 @@ pub fn append_scan_incomplete_line(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default, clippy::unnecessary_sort_by)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -511,11 +513,13 @@ mod tests {
 
     #[test]
     fn passes_filters_combines() {
-        let mut f = SearchFilters::default();
-        f.memory_types = vec!["fact".to_string()];
-        f.path_prefix = Some("src/".to_string());
-        f.exclude_stale = true;
-        f.include_code_ast = true;
+        let f = SearchFilters {
+            memory_types: vec!["fact".to_string()],
+            path_prefix: Some("src/".to_string()),
+            exclude_stale: true,
+            include_code_ast: true,
+            ..Default::default()
+        };
         let meta = json!({"source_currency":"current"});
         assert!(passes_filters("fact", &meta, "src/x.rs", &f));
         // wrong type
@@ -534,8 +538,10 @@ mod tests {
         let no_decision = json!({"source_currency":"current"});
         assert!(!passes_filters("fact", &no_decision, "src/x.rs", &f2));
         // code_ast type_allowed respects include_code_ast
-        let mut f3 = SearchFilters::default();
-        f3.include_code_ast = false;
+        let f3 = SearchFilters {
+            include_code_ast: false,
+            ..Default::default()
+        };
         assert!(!passes_filters("code_ast", &json!({}), "src/x.rs", &f3));
     }
 }

@@ -346,7 +346,8 @@ pub fn purge_observations_offline_at(
     for dir in ["observations", "blobs", "dataset"] {
         let p = root.join(dir);
         if p.exists() {
-            let _ = std::fs::remove_dir_all(&p);
+            std::fs::remove_dir_all(&p)
+                .map_err(|e| format!("failed to remove '{}': {e}", p.display()))?;
         }
     }
     let res = apply_control_at(
@@ -408,5 +409,56 @@ mod offline_purge_tests {
         assert!(std::fs::read_to_string(dir.join("control.json"))
             .unwrap()
             .contains("\"action\""));
+    }
+
+    #[test]
+    fn purge_observations_offline_propagates_deletion_failure_and_keeps_status() {
+        use std::os::unix::fs::PermissionsExt;
+        // Non-root only: root ignores directory read/write mode on this path.
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        if is_root {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ns-purge-fail-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("observations")).unwrap();
+        std::fs::write(dir.join("observations").join("stuck.txt"), b"x").unwrap();
+        std::fs::write(
+            dir.join("status.json"),
+            serde_json::to_string(&LearnStatus {
+                observation_count: 7,
+                labeled_pair_count: 3,
+                ..LearnStatus::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            dir.join("observations"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let err = purge_observations_offline_at(&dir, true).unwrap_err();
+        assert!(err.contains("failed to remove"), "{err}");
+        std::fs::set_permissions(
+            dir.join("observations"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(dir.join("observations")).ok();
+        let status: LearnStatus =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(status.observation_count, 7);
+        assert_eq!(status.labeled_pair_count, 3);
+        assert!(!dir.join("control.json").exists());
     }
 }

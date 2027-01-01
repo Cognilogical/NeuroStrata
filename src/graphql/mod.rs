@@ -1207,21 +1207,18 @@ pub fn execute(
             h.block_on(execute_async(store, namespace, principal, query, variables))
         })
     } else {
-        // Fallback: build a current-thread runtime or use empty records.
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        // Fallback: build a current-thread runtime.
+        match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            rt.block_on(execute_async(store, namespace, principal, query, variables))
-        } else {
-            execute_on_records(
-                &[],
-                &std::collections::HashMap::new(),
-                namespace,
-                principal,
-                query,
-                variables,
-            )
+            Ok(rt) => rt.block_on(execute_async(store, namespace, principal, query, variables)),
+            Err(e) => GraphQLResponse {
+                data: None,
+                errors: vec![GraphQLError {
+                    message: format!("failed to build tokio runtime for graphql execution: {e}"),
+                }],
+            },
         }
     }
 }

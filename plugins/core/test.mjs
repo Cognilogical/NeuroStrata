@@ -253,7 +253,8 @@ import {
   markWorkingSetTouches,
   wsSyncBridges,
   wsRecallMemoryIds,
-  canonicalToolName
+  canonicalToolName,
+  parseGuardValidate
 } from './dist/index.js'
 import {
   createMockDaemonServer,
@@ -21012,7 +21013,7 @@ describe('session start, end and compaction reports', () => {
                 bucket: 'DeterministicReject',
                 reasons: ['task held by ses-a']
               }
-            : { bucket: 'Pass' }
+            : { bucket: 'SandboxPassHighFidelity' }
         json(200, {
           jsonrpc: '2.0',
           id: rpc.id,
@@ -22293,6 +22294,51 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
         out,
         'the result decodes back to itself (no lone surrogate)'
       )
+    }
+  })
+})
+
+describe('parseGuardValidate fail-closed verdict buckets', () => {
+  it('passes whitelisted SandboxPass buckets', () => {
+    for (const bucket of [
+      'SandboxPassHighFidelity',
+      'SandboxPassLowFidelity'
+    ]) {
+      const res = parseGuardValidate(
+        JSON.stringify({
+          verdict: { bucket, notes: ['ok'] },
+          rule_ids_triggered: []
+        })
+      )
+      assert.equal(res.verdict, 'pass', bucket)
+      assert.equal(res.bucket, bucket)
+    }
+  })
+  it('passes documented ApprovedFailOpen non-shell verdict', () => {
+    const res = parseGuardValidate(
+      JSON.stringify({
+        verdict: { bucket: 'ApprovedFailOpen', warning: 'non-shell' }
+      })
+    )
+    assert.equal(res.verdict, 'pass')
+  })
+  it('rejects Unknown, missing, empty, reject, and unrecognized buckets', () => {
+    const cases = [
+      JSON.stringify({ verdict: { bucket: 'Unknown' } }),
+      JSON.stringify({ verdict: {} }),
+      JSON.stringify({ verdict: { bucket: '' } }),
+      JSON.stringify({}),
+      JSON.stringify({
+        verdict: { bucket: 'DeterministicReject', reasons: ['x'] }
+      }),
+      JSON.stringify({ verdict: { bucket: 'SandboxReject', reasons: ['x'] } }),
+      JSON.stringify({ verdict: { bucket: 'Pass' } }),
+      JSON.stringify({ verdict: { bucket: 'SomethingNew' } }),
+      JSON.stringify({ verdict: { bucket: 42 } })
+    ]
+    for (const text of cases) {
+      const res = parseGuardValidate(text)
+      assert.equal(res.verdict, 'reject', text)
     }
   })
 })

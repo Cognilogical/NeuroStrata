@@ -400,6 +400,176 @@ pub struct Trainer {
     runtime: Arc<LocalTrainingRuntime>,
 }
 
+fn calibration_row_key(example: &([f32; 6], bool)) -> ([u32; 6], bool) {
+    let mut bits = [0u32; 6];
+    for (slot, value) in bits.iter_mut().zip(example.0.iter()) {
+        *slot = value.to_bits();
+    }
+    (bits, example.1)
+}
+
+fn filter_overlapping_calibration(
+    train: &[([f32; 6], bool)],
+    cal: Vec<([f32; 6], bool)>,
+) -> Vec<([f32; 6], bool)> {
+    let mut remaining: std::collections::HashMap<([u32; 6], bool), usize> =
+        std::collections::HashMap::new();
+    for row in train {
+        *remaining.entry(calibration_row_key(row)).or_insert(0) += 1;
+    }
+    cal.into_iter()
+        .filter(|row| match remaining.get_mut(&calibration_row_key(row)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+type FeatureExample = ([f32; 6], bool);
+type CalibrationSplit = (Vec<FeatureExample>, Vec<FeatureExample>);
+
+fn split_disjoint_calibration(
+    effective_examples: &[FeatureExample],
+    version: &str,
+) -> CalibrationSplit {
+    let len = effective_examples.len();
+    let split = ((len * 4) / 5).clamp(1, len.saturating_sub(1));
+    let mut shuffled = effective_examples.to_vec();
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    version.hash(&mut hasher);
+    let seed = hasher.finish();
+    for i in (1..len).rev() {
+        let j = (seed as usize).wrapping_add(i) % (i + 1);
+        shuffled.swap(i, j);
+    }
+    (shuffled[..split].to_vec(), shuffled[split..].to_vec())
+}
+
+fn safe_candidate_bundle_dir(model_cache: &Path, version: &str) -> Result<std::path::PathBuf> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed == ".."
+        || trimmed == "."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(anyhow!(
+            "candidate bundle path refused: version '{trimmed}' is not a safe single path component"
+        ));
+    }
+    Ok(model_cache.join("candidates").join(trimmed))
+}
+
+fn copy_bundle_to_root_cache(cand_bundle: &Path, root_cache: &Path) -> Result<()> {
+    const BUNDLE_FILES: [&str; 4] = [
+        "model.onnx",
+        "manifest.json",
+        "calibration.json",
+        "tokenizer.json",
+    ];
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    if !cand_bundle.is_dir() {
+        return Err(anyhow!(
+            "candidate bundle directory {} does not exist",
+            cand_bundle.display()
+        ));
+    }
+
+    for name in BUNDLE_FILES {
+        let src = cand_bundle.join(name);
+        if !src.is_file() {
+            return Err(anyhow!(
+                "candidate bundle {} missing required artifact {}",
+                cand_bundle.display(),
+                name
+            ));
+        }
+    }
+
+    std::fs::create_dir_all(root_cache)?;
+    for name in BUNDLE_FILES {
+        let dst = root_cache.join(name);
+        if dst.is_dir() {
+            return Err(anyhow!(
+                "failed to copy {name} to root cache: destination is a directory"
+            ));
+        }
+    }
+
+    let pid = std::process::id();
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut staged: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for name in BUNDLE_FILES {
+        let src = cand_bundle.join(name);
+        let stage = root_cache.join(format!(".{name}.stage.{pid}.{seq}"));
+        match std::fs::copy(&src, &stage) {
+            Ok(_) => staged.push((name.to_string(), stage)),
+            Err(e) => {
+                for (_, p) in &staged {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_file(&stage);
+                return Err(anyhow!("failed to copy {name} to root cache: {e}"));
+            }
+        }
+    }
+
+    let mut backups: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new(); // (name, dst, bak)
+    let mut installed: Vec<std::path::PathBuf> = Vec::new();
+    for (name, stage) in &staged {
+        let dst = root_cache.join(name);
+        let bak = root_cache.join(format!(".{name}.bak.{pid}.{seq}"));
+        if dst.exists() {
+            if let Err(e) = std::fs::rename(&dst, &bak) {
+                for p in &installed {
+                    let _ = std::fs::remove_file(p);
+                }
+                for (_, d, b) in backups.iter().rev() {
+                    let _ = std::fs::rename(b, d);
+                }
+                for (_, s) in &staged {
+                    let _ = std::fs::remove_file(s);
+                }
+                return Err(anyhow!("failed to copy {name} to root cache: {e}"));
+            }
+            backups.push((name.clone(), dst.clone(), bak));
+        }
+        if let Err(e) = std::fs::rename(stage, &dst) {
+            let _ = std::fs::remove_file(stage);
+            for p in &installed {
+                let _ = std::fs::remove_file(p);
+            }
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            for (_, d, b) in backups.iter().rev() {
+                let _ = std::fs::rename(b, d);
+            }
+            for (_, s) in &staged {
+                let _ = std::fs::remove_file(s);
+            }
+            return Err(anyhow!("failed to copy {name} to root cache: {e}"));
+        }
+        installed.push(dst);
+    }
+
+    for (_, _, bak) in &backups {
+        let _ = std::fs::remove_file(bak);
+    }
+    for (_, stage) in &staged {
+        let _ = std::fs::remove_file(stage);
+    }
+
+    Ok(())
+}
+
 impl Trainer {
     pub fn new(runtime: Arc<LocalTrainingRuntime>) -> Self {
         Self { runtime }
@@ -471,16 +641,7 @@ impl Trainer {
             let mut training_examples = read_training_examples(&train_jsonl);
             if training_examples.is_empty() {
                 if let Some(dir) = &dataset_dir {
-                    // Gold-adjudicated pairs first; fall back to the proxy
-                    // calibration/train partitions when gold files are empty.
-                    for fallback_file in
-                        ["gold_calibration.jsonl", "calibration.jsonl", "train.jsonl"]
-                    {
-                        training_examples = read_training_examples(&dir.join(fallback_file));
-                        if !training_examples.is_empty() {
-                            break;
-                        }
-                    }
+                    training_examples = read_training_examples(&dir.join("train.jsonl"));
                 }
             }
             let from_dataset = !training_examples.is_empty();
@@ -569,10 +730,60 @@ impl Trainer {
                     ([0.30, 0.20, 0.15, 0.20, 0.60, 0.0], false),
                 ]
             };
-            // Real deterministic logistic fit over the pairwise vector, then
-            // temperature on the model's own probabilities (not raw scores).
-            let model = fit_logistic_regression(&effective_examples, 200, 0.1, 1e-3);
-            let temp_pairs: Vec<(f32, bool)> = effective_examples
+
+            // Calibration split: prefer an explicit calibration partition,
+            // otherwise use a deterministic disjoint holdout for real datasets
+            // with at least 4 examples. Proxy data or tiny datasets fall back to
+            // using all examples for both.
+            let explicit_calibration: Option<Vec<([f32; 6], bool)>> =
+                if from_dataset && training_uses_real_features {
+                    dataset_dir.as_ref().and_then(|dir| {
+                        for filename in ["gold_calibration.jsonl", "calibration.jsonl"] {
+                            let path = dir.join(filename);
+                            if !path.exists() {
+                                continue;
+                            }
+                            let rows: Vec<([f32; 6], bool)> = read_training_examples(&path)
+                                .into_iter()
+                                .filter(|ex| ex.has_real_features())
+                                .map(|ex| (example_to_features(&ex), ex.label))
+                                .collect();
+                            if !rows.is_empty() {
+                                return Some(rows);
+                            }
+                        }
+                        None
+                    })
+                } else {
+                    None
+                };
+            let (train_examples, cal_examples) = match explicit_calibration {
+                Some(explicit) => {
+                    let disjoint = filter_overlapping_calibration(&effective_examples, explicit);
+                    if !disjoint.is_empty() {
+                        (effective_examples.clone(), disjoint)
+                    } else if from_dataset
+                        && training_uses_real_features
+                        && effective_examples.len() >= 4
+                    {
+                        split_disjoint_calibration(&effective_examples, version)
+                    } else {
+                        (effective_examples.clone(), effective_examples.clone())
+                    }
+                }
+                None if from_dataset
+                    && training_uses_real_features
+                    && effective_examples.len() >= 4 =>
+                {
+                    split_disjoint_calibration(&effective_examples, version)
+                }
+                None => (effective_examples.clone(), effective_examples.clone()),
+            };
+
+            // Real deterministic logistic fit over the training split only.
+            let model = fit_logistic_regression(&train_examples, 200, 0.1, 1e-3);
+            // Temperature fitting on the DISJOINT calibration split.
+            let cal_pairs: Vec<(f32, bool)> = cal_examples
                 .iter()
                 .map(|(f, label)| {
                     let z = model.bias
@@ -584,7 +795,7 @@ impl Trainer {
                 })
                 .collect();
             let fitted_temp =
-                crate::learning::calibration::TemperatureFitter::new().fit(&temp_pairs)?;
+                crate::learning::calibration::TemperatureFitter::new().fit(&cal_pairs)?;
             // A temperature fit is part of the certificate: without a finite
             // positive fitted temperature no dataset tier is granted.
             let temperature_fitted = fitted_temp.is_finite() && fitted_temp > 0.0;
@@ -759,46 +970,31 @@ impl Trainer {
         if version.is_empty() {
             return Err(anyhow!("Promotion refused: empty candidate version"));
         }
+        let cand_bundle = safe_candidate_bundle_dir(&self.runtime.model_cache, version)?;
+        let root_cache = &self.runtime.model_cache;
+        copy_bundle_to_root_cache(&cand_bundle, root_cache)?;
         tracing::debug!(candidate = %version, score = score, "promoting candidate report");
         manifest.previous_good_version = manifest.active_version.clone();
         manifest.active_version = Some(version.to_string());
         manifest.candidate_version = None;
         manifest.shadow_version = Some(version.to_string());
-        // Copy active bundle to root cache so it stays in sync.
-        let cand_bundle = self.runtime.model_cache.join("candidates").join(version);
-        let root_model = self.runtime.model_cache.join("model.onnx");
-        let root_manifest = self.runtime.model_cache.join("manifest.json");
-        if cand_bundle.join("model.onnx").exists() && cand_bundle.join("manifest.json").exists() {
-            if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-                tracing::warn!(?e, "failed to copy model onnx to root cache");
-            }
-            if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-                tracing::warn!(?e, "failed to copy manifest.json to root cache");
-            }
-        }
         Ok(())
     }
 
     /// Rollback to previous good version on failure (preserves history).
     pub fn rollback(&self, manifest: &mut ActiveManifest) -> Result<()> {
+        if let Some(prev) = manifest.previous_good_version.as_ref() {
+            let prev = prev.trim();
+            if prev.is_empty() {
+                return Err(anyhow!("Rollback refused: previous_good_version is empty"));
+            }
+            let cand_bundle = safe_candidate_bundle_dir(&self.runtime.model_cache, prev)?;
+            let root_cache = &self.runtime.model_cache;
+            copy_bundle_to_root_cache(&cand_bundle, root_cache)?;
+        }
         manifest.active_version = manifest.previous_good_version.clone();
         manifest.candidate_version = None;
         manifest.shadow_version = None;
-        // Copy previous version bundle to root cache if available.
-        if let Some(prev) = manifest.previous_good_version.as_ref() {
-            let cand_bundle = self.runtime.model_cache.join("candidates").join(prev);
-            let root_model = self.runtime.model_cache.join("model.onnx");
-            let root_manifest = self.runtime.model_cache.join("manifest.json");
-            if cand_bundle.join("model.onnx").exists() && cand_bundle.join("manifest.json").exists()
-            {
-                if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-                    tracing::warn!(?e, "failed to copy rollback bundle file to root cache");
-                }
-                if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-                    tracing::warn!(?e, "failed to copy rollback bundle file to root cache");
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -845,6 +1041,15 @@ mod tests {
     use super::*;
     use crate::laya::builtin_onnx_model_bytes;
     use std::path::PathBuf;
+
+    fn seed_candidate_bundle(model_cache: &std::path::Path, version: &str) {
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{}").unwrap();
+    }
 
     #[test]
     fn temperature_fit_probability_clamps_saturated_logits() {
@@ -922,11 +1127,13 @@ mod tests {
     fn promote_normalizes_whitespace_version() {
         let normalized = normalize_version("  v-trimmed  ");
         assert_eq!(normalized, "v-trimmed");
+        let tmp = tempfile::tempdir().unwrap();
+        seed_candidate_bundle(tmp.path(), "v-trimmed");
         let mut manifest = ActiveManifest::default();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
             laya_train: PathBuf::from("laya-train"),
-            model_cache: PathBuf::from(".cache/laya"),
+            model_cache: tmp.path().to_path_buf(),
         }));
         t.promote(&mut manifest, &normalized, 0.9).unwrap();
         // The provider trims the manifest identity, so active_version must be
@@ -1019,6 +1226,43 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(tmp_dir.path().join("candidates/v0.0.0/manifest.json"))
                 .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["calibration_tier"], "ProxyInternal");
+    }
+
+    #[test]
+    fn disjoint_calibration_split_keeps_train_and_calibration_rows_disjoint() {
+        let rows: Vec<([f32; 6], bool)> =
+            (0..8).map(|i| ([i as f32 / 10.0; 6], i % 2 == 0)).collect();
+        let (train, cal) = split_disjoint_calibration(&rows, "v1.0.0");
+        assert_eq!(train.len(), 6);
+        assert_eq!(cal.len(), 2);
+        let train_keys: std::collections::HashSet<_> =
+            train.iter().map(calibration_row_key).collect();
+        let cal_keys: std::collections::HashSet<_> = cal.iter().map(calibration_row_key).collect();
+        assert!(
+            train_keys.is_disjoint(&cal_keys),
+            "calibration rows must not overlap training rows"
+        );
+        let (train_again, cal_again) = split_disjoint_calibration(&rows, "v1.0.0");
+        assert_eq!(train, train_again);
+        assert_eq!(cal, cal_again);
+    }
+
+    #[tokio::test]
+    async fn zero_data_proxy_candidate_stays_proxy_internal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v10.0.0".to_string()).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v10.0.0/manifest.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(manifest["calibration_tier"], "ProxyInternal");
@@ -1192,11 +1436,13 @@ mod tests {
 
     #[test]
     fn promote_requires_real_quality_score() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_candidate_bundle(tmp.path(), "v1");
         let mut manifest = ActiveManifest::default();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
             laya_train: PathBuf::from("laya-train"),
-            model_cache: PathBuf::from(".cache/laya"),
+            model_cache: tmp.path().to_path_buf(),
         }));
         assert!(t.promote(&mut manifest, &"v1".to_string(), 0.8).is_ok());
         assert_eq!(manifest.active_version.as_ref().unwrap(), "v1");
@@ -1208,6 +1454,8 @@ mod tests {
 
     #[test]
     fn rollback_preserves_previous() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_candidate_bundle(tmp.path(), "prev");
         let mut manifest = ActiveManifest {
             active_version: Some("good".to_string()),
             previous_good_version: Some("prev".to_string()),
@@ -1216,10 +1464,85 @@ mod tests {
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
             laya_train: PathBuf::from("laya-train"),
-            model_cache: PathBuf::from(".cache/laya"),
+            model_cache: tmp.path().to_path_buf(),
         }));
         t.rollback(&mut manifest).unwrap();
         assert_eq!(manifest.active_version.as_ref().unwrap(), "prev");
+    }
+
+    #[test]
+    fn promote_and_rollback_reject_missing_candidate_bundle_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: tmp.path().to_path_buf(),
+        }));
+
+        let mut promote_manifest = ActiveManifest {
+            active_version: Some("active".to_string()),
+            previous_good_version: Some("prev".to_string()),
+            candidate_version: Some("missing".to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let promote_before = promote_manifest.clone();
+        let promote_err = t
+            .promote(&mut promote_manifest, &"missing".to_string(), 0.9)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            promote_err.contains("candidate bundle directory"),
+            "{promote_err}"
+        );
+        assert!(promote_err.contains("missing"), "{promote_err}");
+        assert_eq!(
+            promote_manifest.active_version,
+            promote_before.active_version
+        );
+        assert_eq!(
+            promote_manifest.previous_good_version,
+            promote_before.previous_good_version
+        );
+        assert_eq!(
+            promote_manifest.candidate_version,
+            promote_before.candidate_version
+        );
+        assert_eq!(
+            promote_manifest.shadow_version,
+            promote_before.shadow_version
+        );
+
+        let mut rollback_manifest = ActiveManifest {
+            active_version: Some("broken".to_string()),
+            previous_good_version: Some("missing".to_string()),
+            candidate_version: Some("cand".to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let rollback_before = rollback_manifest.clone();
+        let rollback_err = t.rollback(&mut rollback_manifest).unwrap_err().to_string();
+        assert!(
+            rollback_err.contains("candidate bundle directory"),
+            "{rollback_err}"
+        );
+        assert!(rollback_err.contains("missing"), "{rollback_err}");
+        assert_eq!(
+            rollback_manifest.active_version,
+            rollback_before.active_version
+        );
+        assert_eq!(
+            rollback_manifest.previous_good_version,
+            rollback_before.previous_good_version
+        );
+        assert_eq!(
+            rollback_manifest.candidate_version,
+            rollback_before.candidate_version
+        );
+        assert_eq!(
+            rollback_manifest.shadow_version,
+            rollback_before.shadow_version
+        );
     }
 
     #[test]
@@ -1307,10 +1630,11 @@ mod tests {
         };
         let judgments = provider.judge_duplicates(&mem, &[cand]).await.unwrap();
         assert!(!judgments.is_empty());
-        assert!(judgments.iter().any(|j| j
-            .reason
-            .as_ref()
-            .is_some_and(|r| r.contains("laya-onnx-model-logit"))));
+        assert!(judgments.iter().any(|j| {
+            j.reason
+                .as_ref()
+                .is_some_and(|r| r.contains("laya-onnx-model-logit"))
+        }));
     }
 
     #[test]
@@ -1716,5 +2040,197 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
                 .unwrap();
         assert_eq!(calibration["source"], "builtin_proxy_fixture");
+    }
+
+    #[test]
+    fn promote_fails_closed_on_root_cache_copy_failure_and_keeps_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let version = "v-copy-fail";
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::create_dir_all(model_cache.join("model.onnx")).unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("prev".to_string()),
+            previous_good_version: Some("older".to_string()),
+            candidate_version: Some(version.to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t
+            .promote(&mut manifest, &version.to_string(), 0.9)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to copy model.onnx"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+    }
+
+    #[test]
+    fn rollback_fails_closed_on_root_cache_copy_failure_and_keeps_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let prev = "v-prev-good";
+        let cand_bundle = model_cache.join("candidates").join(prev);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::create_dir_all(model_cache.join("model.onnx")).unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("broken".to_string()),
+            previous_good_version: Some(prev.to_string()),
+            candidate_version: Some("cand".to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t.rollback(&mut manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to copy model.onnx"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+    }
+
+    #[test]
+    fn promote_rejects_incomplete_candidate_bundle_without_modifying_root_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let version = "v-incomplete";
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"new-onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{\"new\":true}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{\"new\":true}").unwrap();
+        // tokenizer.json intentionally missing
+
+        std::fs::create_dir_all(&model_cache).unwrap();
+        std::fs::write(model_cache.join("model.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model_cache.join("manifest.json"), b"{\"old\":true}").unwrap();
+        std::fs::write(model_cache.join("calibration.json"), b"{\"old\":true}").unwrap();
+        std::fs::write(model_cache.join("tokenizer.json"), b"{\"old\":true}").unwrap();
+
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("prev".to_string()),
+            previous_good_version: Some("older".to_string()),
+            candidate_version: Some(version.to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t
+            .promote(&mut manifest, &version.to_string(), 0.9)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing required artifact tokenizer.json"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+        assert_eq!(
+            std::fs::read(model_cache.join("model.onnx")).unwrap(),
+            b"old-onnx"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("manifest.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("calibration.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("tokenizer.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+    }
+
+    #[test]
+    fn promote_failure_on_later_artifact_leaves_existing_root_cache_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let version = "v-late-fail";
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"new-onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{\"new\":true}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{\"new\":true}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{\"new\":true}").unwrap();
+
+        std::fs::create_dir_all(&model_cache).unwrap();
+        std::fs::write(model_cache.join("model.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model_cache.join("manifest.json"), b"{\"old\":true}").unwrap();
+        std::fs::create_dir_all(model_cache.join("calibration.json")).unwrap(); // force failure on later artifact
+        std::fs::write(model_cache.join("tokenizer.json"), b"{\"old\":true}").unwrap();
+
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("prev".to_string()),
+            previous_good_version: Some("older".to_string()),
+            candidate_version: Some(version.to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t
+            .promote(&mut manifest, &version.to_string(), 0.9)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to copy calibration.json"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+        assert_eq!(
+            std::fs::read(model_cache.join("model.onnx")).unwrap(),
+            b"old-onnx"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("manifest.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+        assert!(model_cache.join("calibration.json").is_dir());
+        assert_eq!(
+            std::fs::read(model_cache.join("tokenizer.json")).unwrap(),
+            b"{\"old\":true}"
+        );
     }
 }

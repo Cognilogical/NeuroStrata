@@ -159,39 +159,69 @@ pub async fn build_dedup_dataset(
         out_files.sort();
 
         for path in &obs_files {
-            match std::fs::read_to_string(path) {
-                Ok(content) => {
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if let Ok(obs) = serde_json::from_str::<DecisionObservation>(line) {
-                            observations.push(obs);
-                        }
-                    }
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to read observations file '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            let mut parse_errors = 0usize;
+            for (idx, line) in content.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to read observations file");
+                match serde_json::from_str::<DecisionObservation>(line) {
+                    Ok(obs) => observations.push(obs),
+                    Err(e) => {
+                        parse_errors += 1;
+                        tracing::warn!(
+                            path = %path.display(),
+                            line_number = idx + 1,
+                            error = %e,
+                            parse_errors,
+                            "failed to parse observation JSONL line"
+                        );
+                        return Err(anyhow::anyhow!(
+                            "failed to parse observations file '{}' at line {}: {}",
+                            path.display(),
+                            idx + 1,
+                            e
+                        ));
+                    }
                 }
             }
         }
 
         for path in &out_files {
-            match std::fs::read_to_string(path) {
-                Ok(content) => {
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if let Ok(out) = serde_json::from_str::<LearningOutcome>(line) {
-                            outcomes.push(out);
-                        }
-                    }
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("failed to read outcomes file '{}': {}", path.display(), e)
+            })?;
+            let mut parse_errors = 0usize;
+            for (idx, line) in content.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to read outcomes file");
+                match serde_json::from_str::<LearningOutcome>(line) {
+                    Ok(out) => outcomes.push(out),
+                    Err(e) => {
+                        parse_errors += 1;
+                        tracing::warn!(
+                            path = %path.display(),
+                            line_number = idx + 1,
+                            error = %e,
+                            parse_errors,
+                            "failed to parse outcome JSONL line"
+                        );
+                        return Err(anyhow::anyhow!(
+                            "failed to parse outcomes file '{}' at line {}: {}",
+                            path.display(),
+                            idx + 1,
+                            e
+                        ));
+                    }
                 }
             }
         }
@@ -507,6 +537,20 @@ mod tests {
         assert_eq!(report.train_rows, 0);
         assert_eq!(report.gold_calib_rows, 0);
         assert_eq!(report.gold_eval_rows, 0);
+    }
+
+    #[test]
+    fn build_dedup_dataset_errors_on_unreadable_observations_file() {
+        use futures::executor::block_on;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join("observations.jsonl")).unwrap();
+        let err = block_on(build_dedup_dataset(&root, &dir.path().join("out"))).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read observations file"),
+            "{err}"
+        );
     }
 
     #[test]
