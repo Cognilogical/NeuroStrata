@@ -467,19 +467,103 @@ fn safe_candidate_bundle_dir(model_cache: &Path, version: &str) -> Result<std::p
 }
 
 fn copy_bundle_to_root_cache(cand_bundle: &Path, root_cache: &Path) -> Result<()> {
-    for name in [
+    const BUNDLE_FILES: [&str; 4] = [
         "model.onnx",
         "manifest.json",
         "calibration.json",
         "tokenizer.json",
-    ] {
+    ];
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    if !cand_bundle.exists() {
+        return Ok(());
+    }
+
+    for name in BUNDLE_FILES {
         let src = cand_bundle.join(name);
-        if src.exists() {
-            let dst = root_cache.join(name);
-            std::fs::copy(&src, &dst)
-                .map_err(|e| anyhow!("failed to copy {} to root cache: {}", name, e))?;
+        if !src.is_file() {
+            return Err(anyhow!(
+                "candidate bundle {} missing required artifact {}",
+                cand_bundle.display(),
+                name
+            ));
         }
     }
+
+    std::fs::create_dir_all(root_cache)?;
+    for name in BUNDLE_FILES {
+        let dst = root_cache.join(name);
+        if dst.is_dir() {
+            return Err(anyhow!(
+                "failed to copy {name} to root cache: destination is a directory"
+            ));
+        }
+    }
+
+    let pid = std::process::id();
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut staged: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for name in BUNDLE_FILES {
+        let src = cand_bundle.join(name);
+        let stage = root_cache.join(format!(".{name}.stage.{pid}.{seq}"));
+        match std::fs::copy(&src, &stage) {
+            Ok(_) => staged.push((name.to_string(), stage)),
+            Err(e) => {
+                for (_, p) in &staged {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_file(&stage);
+                return Err(anyhow!("failed to copy {name} to root cache: {e}"));
+            }
+        }
+    }
+
+    let mut backups: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new(); // (name, dst, bak)
+    let mut installed: Vec<std::path::PathBuf> = Vec::new();
+    for (name, stage) in &staged {
+        let dst = root_cache.join(name);
+        let bak = root_cache.join(format!(".{name}.bak.{pid}.{seq}"));
+        if dst.exists() {
+            if let Err(e) = std::fs::rename(&dst, &bak) {
+                for p in &installed {
+                    let _ = std::fs::remove_file(p);
+                }
+                for (_, d, b) in backups.iter().rev() {
+                    let _ = std::fs::rename(b, d);
+                }
+                for (_, s) in &staged {
+                    let _ = std::fs::remove_file(s);
+                }
+                return Err(anyhow!("failed to copy {name} to root cache: {e}"));
+            }
+            backups.push((name.clone(), dst.clone(), bak));
+        }
+        if let Err(e) = std::fs::rename(stage, &dst) {
+            let _ = std::fs::remove_file(stage);
+            for p in &installed {
+                let _ = std::fs::remove_file(p);
+            }
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            for (_, d, b) in backups.iter().rev() {
+                let _ = std::fs::rename(b, d);
+            }
+            for (_, s) in &staged {
+                let _ = std::fs::remove_file(s);
+            }
+            return Err(anyhow!("failed to copy {name} to root cache: {e}"));
+        }
+        installed.push(dst);
+    }
+
+    for (_, _, bak) in &backups {
+        let _ = std::fs::remove_file(bak);
+    }
+    for (_, stage) in &staged {
+        let _ = std::fs::remove_file(stage);
+    }
+
     Ok(())
 }
 
@@ -1873,6 +1957,9 @@ mod tests {
         let cand_bundle = model_cache.join("candidates").join(version);
         std::fs::create_dir_all(&cand_bundle).unwrap();
         std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{}").unwrap();
         std::fs::create_dir_all(model_cache.join("model.onnx")).unwrap();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
@@ -1908,6 +1995,9 @@ mod tests {
         let cand_bundle = model_cache.join("candidates").join(prev);
         std::fs::create_dir_all(&cand_bundle).unwrap();
         std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{}").unwrap();
         std::fs::create_dir_all(model_cache.join("model.onnx")).unwrap();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
@@ -1931,5 +2021,123 @@ mod tests {
         assert_eq!(manifest.previous_good_version, before.previous_good_version);
         assert_eq!(manifest.candidate_version, before.candidate_version);
         assert_eq!(manifest.shadow_version, before.shadow_version);
+    }
+
+    #[test]
+    fn promote_rejects_incomplete_candidate_bundle_without_modifying_root_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let version = "v-incomplete";
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"new-onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{\"new\":true}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{\"new\":true}").unwrap();
+        // tokenizer.json intentionally missing
+
+        std::fs::create_dir_all(&model_cache).unwrap();
+        std::fs::write(model_cache.join("model.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model_cache.join("manifest.json"), b"{\"old\":true}").unwrap();
+        std::fs::write(model_cache.join("calibration.json"), b"{\"old\":true}").unwrap();
+        std::fs::write(model_cache.join("tokenizer.json"), b"{\"old\":true}").unwrap();
+
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("prev".to_string()),
+            previous_good_version: Some("older".to_string()),
+            candidate_version: Some(version.to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t
+            .promote(&mut manifest, &version.to_string(), 0.9)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing required artifact tokenizer.json"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+        assert_eq!(
+            std::fs::read(model_cache.join("model.onnx")).unwrap(),
+            b"old-onnx"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("manifest.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("calibration.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("tokenizer.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+    }
+
+    #[test]
+    fn promote_failure_on_later_artifact_leaves_existing_root_cache_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let version = "v-late-fail";
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"new-onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{\"new\":true}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{\"new\":true}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{\"new\":true}").unwrap();
+
+        std::fs::create_dir_all(&model_cache).unwrap();
+        std::fs::write(model_cache.join("model.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model_cache.join("manifest.json"), b"{\"old\":true}").unwrap();
+        std::fs::create_dir_all(model_cache.join("calibration.json")).unwrap(); // force failure on later artifact
+        std::fs::write(model_cache.join("tokenizer.json"), b"{\"old\":true}").unwrap();
+
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("prev".to_string()),
+            previous_good_version: Some("older".to_string()),
+            candidate_version: Some(version.to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t
+            .promote(&mut manifest, &version.to_string(), 0.9)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to copy calibration.json"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+        assert_eq!(
+            std::fs::read(model_cache.join("model.onnx")).unwrap(),
+            b"old-onnx"
+        );
+        assert_eq!(
+            std::fs::read(model_cache.join("manifest.json")).unwrap(),
+            b"{\"old\":true}"
+        );
+        assert!(model_cache.join("calibration.json").is_dir());
+        assert_eq!(
+            std::fs::read(model_cache.join("tokenizer.json")).unwrap(),
+            b"{\"old\":true}"
+        );
     }
 }

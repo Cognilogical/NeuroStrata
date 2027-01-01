@@ -623,15 +623,12 @@ mod tests {
             .expect("ingested/qualified rows are skipped by normalization and must not block AC4");
         // Removing either skip arm would let normalization rewrite the
         // skipped rows' declared target to the materialized row id.
-        for (id, user_id) in [
-            ("ingested-bare-doc", "auto-ingestor"),
-            ("ns::src/main.rs", "alice"),
-        ] {
+        for id in ["ingested-bare-doc", "ns::src/main.rs"] {
             let metadata = mock.metadata_of("ns", id).expect("seeded row");
             assert_eq!(
                 metadata["related_to"][0],
                 serde_json::json!("src/real.rs"),
-                "row {id} ({user_id}) must not be rewritten by normalization"
+                "row {id} must not be rewritten by normalization"
             );
         }
     }
