@@ -150,7 +150,7 @@ No Python product dependency introduced; Python tests run only where Python avai
 ## 10. Risks / Mitigations
 
 - **Nous hook signature drift:** confirm against live `VALID_HOOKS`/docs during implementation; feature-detect, version-pin notes.
-- **Node missing on host:** explicit detection/message; fail-closed for guard.
+- **Node missing on host:** explicit detection/message; the guard fails closed only with `strictMode: true`, and warns otherwise.
 - **Bridge overhead:** stateless per-hook spawn acceptable for v1; sidecar only if measured need.
 - **Hook-channel limits:** some context injection may be constrained; degrade per capability matrix.
 - **Name collision confusion:** docs explicitly say “Official Nous Hermes (hermesagent.com)”.

@@ -540,6 +540,20 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
         self.assertIs(strict, False)
         self.assertIn("could not read strictMode", buf.getvalue())
         self.assertIn("config store down", buf.getvalue())
+        self.assertIn("strict mode is off", buf.getvalue())
+
+    def test_strict_mode_read_failure_keeps_an_explicit_context_value(self):
+        class Ctx:
+            config = {"strictMode": True}
+
+            def get_config(self, key, default=None):
+                raise RuntimeError("config store down")
+        buf = io.StringIO()
+        with patch("sys.stderr", buf):
+            strict = nous_hermes_shim._config_strict_mode(Ctx(), None)
+        self.assertIs(strict, True)
+        self.assertIn("could not read strictMode", buf.getvalue())
+        self.assertIn("strict mode is on", buf.getvalue())
 
     def test_register_hook_failure_logs_to_stderr(self):
         bad_ctx = MagicMock()
