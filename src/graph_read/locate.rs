@@ -630,7 +630,10 @@ pub async fn execute_locate(
         request.principal.as_deref(),
     );
 
-    let all_rows = store.list(&namespace, None, None).await.unwrap_or_default();
+    let all_rows = store
+        .list(&namespace, None, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to list namespace '{namespace}': {e}"))?;
 
     let visible_rows: Vec<SearchResult> = all_rows
         .into_iter()

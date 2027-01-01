@@ -625,3 +625,9 @@ The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurost
 ## Verification Note — AC4 Target Classification Alignment
 
 The diagnostic call sites in `src/main.rs` now call `classify_normalizable_namespace_targets`, matching `post_ingest_normalize::normalize_namespace_targets` so CLI diagnostics classify only declaration rows normalization is allowed to rewrite while building `KnownIds` from all rows. No CLI subcommand name or flag changed.
+
+## Verification Note — Real-Time Mesh Forwarding & Learning Hardening
+
+- **`synaptic-mesh up`, `join-token`, and `peers`:** Forward to the running daemon's `POST /mesh/realtime` route by default so nodes attach to the live `LadybugStore` and `ThalamicBus`; `--foreground` runs locally without forwarding, and `--nats-url` requires building with `--features nats-mesh`.
+- **`learn train`, `promote`/`rollback`, and `learn reset --purge-observations`:** `learn train` honors the persisted pause state (`status.json`), uses disjoint calibration splits, refuses zero-data synthetic promotion, and mirrors the 4-file serving bundle (`model.onnx`, `manifest.json`, `calibration.json`, `tokenizer.json`) into the root cache before mutating `active_manifest.json` (both `promote` and `rollback` fail closed on copy errors without changing the manifest). Dataset builds propagate unreadable file errors and fail closed on malformed JSONL lines. `learn reset --purge-observations --confirm-purge` propagates directory deletion errors before zeroing counters or reporting success.
+- **`realization_status` CLI help:** Documents the valid enum values (`unknown|unimplemented|partial|implemented|external_only`).

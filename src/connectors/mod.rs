@@ -541,6 +541,10 @@ impl DataConnector for InMemoryPoolConnector {
         })?;
         let prior_records = all_records.clone();
         let current_source_sha = InMemoryPoolConnector::compute_source_sha256(all_records);
+        // F6: capture the legacy digest of the same pre-mutation records the
+        // current-encoding digest describes; hashing after the append would
+        // report the post-effect state as "prior".
+        let prior_source_sha256_legacy = hash_records_sha256_legacy(all_records.as_slice());
         if let Some(expected) = &req.expected_source_sha256
             && !source_digest_matches(expected, all_records.as_slice())
         {
@@ -583,7 +587,7 @@ impl DataConnector for InMemoryPoolConnector {
             idempotency_key: req.idempotency_key.clone(),
             applied: true,
             prior_source_sha256: current_source_sha,
-            prior_source_sha256_legacy: hash_records_sha256_legacy(all_records),
+            prior_source_sha256_legacy,
             new_source_sha256: new_source_sha,
             details: format!("{} applied", req.operation),
         };
@@ -915,6 +919,9 @@ impl DataConnector for JsonFilePoolConnector {
         let path = self.resolve_path(pointer_uri)?;
         let mut all_records = JsonFilePoolConnector::read_json_file(&path)?;
         let current_source_sha = JsonFilePoolConnector::compute_sha(&all_records);
+        // F6: capture the legacy digest of the same pre-mutation records the
+        // current-encoding digest describes, before any write reaches disk.
+        let prior_source_sha256_legacy = hash_records_sha256_legacy(&all_records);
         if let Some(expected) = &req.expected_source_sha256
             && !source_digest_matches(expected, all_records.as_slice())
         {
@@ -955,7 +962,7 @@ impl DataConnector for JsonFilePoolConnector {
             idempotency_key: req.idempotency_key.clone(),
             applied: true,
             prior_source_sha256: current_source_sha,
-            prior_source_sha256_legacy: hash_records_sha256_legacy(&all_records),
+            prior_source_sha256_legacy,
             new_source_sha256: new_source_sha,
             details: format!("{} applied to {}", req.operation, path.display()),
         };

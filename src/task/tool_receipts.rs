@@ -378,10 +378,9 @@ pub fn mesh_exportable_rows(rows: &[Value], shareable_types: &[&str]) -> Vec<Val
 /// Derive the honest receipt status from a tool's REAL returned text. This is
 /// only ever called AFTER the handler returns — never at dispatch time — so an
 /// unsupported/empty/failed outcome cannot be recorded as `success`.
+/// UNSUPPORTED is checked FIRST (before isError) because an unsupported
+/// operation is a valid control-flow outcome, not a failure.
 pub fn derive_status(result_text: &str, is_error: bool) -> ReceiptStatus {
-    if is_error {
-        return ReceiptStatus::Failed;
-    }
     let lower = result_text.to_ascii_lowercase();
     if lower.contains("\"unsupported\":true")
         || lower.contains("\"status\":\"unsupported\"")
@@ -389,15 +388,19 @@ pub fn derive_status(result_text: &str, is_error: bool) -> ReceiptStatus {
     {
         return ReceiptStatus::Unsupported;
     }
+    if let Ok(v) = serde_json::from_str::<Value>(result_text)
+        && (v.get("unsupported").and_then(Value::as_bool) == Some(true)
+            || v.get("status").and_then(Value::as_str) == Some("unsupported"))
+    {
+        return ReceiptStatus::Unsupported;
+    }
+    if is_error {
+        return ReceiptStatus::Failed;
+    }
+    // A failed lookup still carries an empty result array (`query_failure_response`
+    // emits `{status:"failed", memories:[]}`). Failure outranks emptiness:
+    // counting it as genuine coverage would inflate coverage/diversity.
     if let Ok(v) = serde_json::from_str::<Value>(result_text) {
-        if v.get("unsupported").and_then(Value::as_bool) == Some(true)
-            || v.get("status").and_then(Value::as_str) == Some("unsupported")
-        {
-            return ReceiptStatus::Unsupported;
-        }
-        // A failed lookup still carries an empty result array (`query_failure_response`
-        // emits `{status:"failed", memories:[]}`). Failure outranks emptiness:
-        // counting it as genuine coverage would inflate coverage/diversity.
         if v.get("status").and_then(Value::as_str) == Some("failed")
             || v.get("error")
                 .and_then(Value::as_str)
@@ -1086,8 +1089,8 @@ mod tests {
         std::fs::write(&path, r#"{"namespace":"ns","queries":[],"events":[]}"#).unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
-            .write(true)
             .truncate(false)
+            .write(true)
             .open(path.with_file_name("session_queries.json.lock"))
             .unwrap();
         lock.lock_exclusive().unwrap();

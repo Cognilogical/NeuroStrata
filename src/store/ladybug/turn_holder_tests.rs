@@ -846,11 +846,6 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
         "a blocking bridge onto the mesh runtime",
     ),
     (
-        "src/synaptic_mesh/cli.rs",
-        "tokio::spawn(async move {",
-        "the mesh reactor loop",
-    ),
-    (
         "src/synaptic_mesh/mesh_service.rs",
         "s.spawn(|| {",
         "a scoped thread joining one federated mesh request",

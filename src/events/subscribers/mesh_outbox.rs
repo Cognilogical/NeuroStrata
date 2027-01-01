@@ -314,13 +314,20 @@ impl MemorySubscriber for MeshOutbox {
         Ok(())
     }
 
-    fn refresh_mesh_binding(&self, binding: crate::events::MeshCapture, outbox_dir: &Path) {
-        if let Err(err) = self.rebind(outbox_dir, binding.epoch, binding.mesh_id) {
-            tracing::warn!(
-                "mesh outbox rebind to {} failed: {err}; captures stay on the previous binding",
-                outbox_dir.display()
-            );
-        }
+    fn refresh_mesh_binding(
+        &self,
+        binding: crate::events::MeshCapture,
+        outbox_dir: &Path,
+    ) -> Result<(), String> {
+        self.rebind(outbox_dir, binding.epoch, binding.mesh_id)
+            .map_err(|err| {
+                let msg = format!(
+                    "mesh outbox rebind to {} failed: {err}",
+                    outbox_dir.display()
+                );
+                tracing::warn!("{msg}; captures stay on the previous binding");
+                msg
+            })
     }
 }
 

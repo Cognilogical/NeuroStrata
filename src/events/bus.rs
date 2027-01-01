@@ -950,17 +950,27 @@ impl ThalamicBus {
         *self.mesh_binding.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
     }
 
+    #[cfg(test)]
+    pub fn mesh_binding(&self) -> Option<MeshCapture> {
+        *self.mesh_binding.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Rebind the live mesh subscriber after the project switches mesh or
     /// bumps its epoch. The daemon's drain loop calls this from the same
     /// pointer resolution it already performs each tick, so a mesh switch
     /// takes effect for the NEXT capture instead of only after a restart.
-    pub fn refresh_mesh_subscriber(&self, capture: MeshCapture, outbox_dir: &std::path::Path) {
+    pub fn refresh_mesh_subscriber(
+        &self,
+        capture: MeshCapture,
+        outbox_dir: &std::path::Path,
+    ) -> Result<(), String> {
         let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
         for sub in subs.iter() {
             if EventClass::class_of_subscriber(sub.name()) == Some(EventClass::Mesh) {
-                sub.refresh_mesh_binding(capture, outbox_dir);
+                sub.refresh_mesh_binding(capture, outbox_dir)?;
             }
         }
+        Ok(())
     }
 
     fn refuse_recursion(&self) {

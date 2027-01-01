@@ -131,7 +131,7 @@ describe('nous-hermes canonical bridge contract', () => {
       if (rpc?.params?.name === 'neurostrata_guard_validate') {
         return textRpc({
           verdict: {
-            bucket: 'DeterministicAllow',
+            bucket: 'SandboxPassHighFidelity',
             reasons: [],
             constraints: []
           }

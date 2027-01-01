@@ -549,15 +549,17 @@ fn path_is_governed_by_any(node_path: &str, governed_targets: &BTreeSet<String>)
 
 /// Evaluate a single built-in or custom insight at `as_of` (`None` = live active state),
 /// returning `(value, top_offenders)`.
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_insight_value(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
+    principal: &str,
     insight_name: &str,
     custom_def: Option<&InsightDefinition>,
     visible_rows: &[SearchResult],
     prefix_forms: &[String],
     as_of: Option<i64>,
-) -> (f64, Vec<String>) {
+) -> Result<(f64, Vec<String>), String> {
     let valid_rows: Vec<&SearchResult> = visible_rows
         .iter()
         .filter(|r| row_is_valid_at(&r.payload.metadata, as_of))
@@ -601,7 +603,7 @@ async fn evaluate_insight_value(
             } else {
                 ((governed_structural as f64) / (total_structural as f64)) * 100.0
             };
-            (pct.clamp(0.0, 100.0), ungoverned_offenders)
+            Ok((pct.clamp(0.0, 100.0), ungoverned_offenders))
         }
         "deferred_edge_debt" => {
             let mut debt_count = 0usize;
@@ -627,7 +629,7 @@ async fn evaluate_insight_value(
                     }
                 }
             }
-            (debt_count as f64, offenders)
+            Ok((debt_count as f64, offenders))
         }
         "ungoverned_hotspot_count" => {
             // Identify paths/symbols associated with failed attempt memories.
@@ -707,7 +709,7 @@ async fn evaluate_insight_value(
                     }
                 }
             }
-            (hotspot_count as f64, offenders)
+            Ok((hotspot_count as f64, offenders))
         }
         "task_knowledge_yield" => {
             let mut extracted_count = 0usize;
@@ -781,13 +783,22 @@ async fn evaluate_insight_value(
             } else {
                 (extracted_count as f64) / (done_tasks as f64)
             };
-            (yield_ratio, offenders)
+            Ok((yield_ratio, offenders))
         }
         _ => {
             let Some(def) = custom_def else {
-                return (0.0, Vec::new());
+                return Ok((0.0, Vec::new()));
             };
-            evaluate_custom_insight(store, namespace, def, &valid_rows, prefix_forms, as_of).await
+            evaluate_custom_insight(
+                store,
+                namespace,
+                principal,
+                def,
+                &valid_rows,
+                prefix_forms,
+                as_of,
+            )
+            .await
         }
     }
 }
@@ -795,11 +806,12 @@ async fn evaluate_insight_value(
 async fn evaluate_custom_insight(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
+    principal: &str,
     def: &InsightDefinition,
     valid_rows: &[&SearchResult],
     prefix_forms: &[String],
     as_of: Option<i64>,
-) -> (f64, Vec<String>) {
+) -> Result<(f64, Vec<String>), String> {
     match def.query_kind {
         InsightQueryKind::Lexical => {
             let mut matched_ids: BTreeSet<String> = BTreeSet::new();
@@ -818,7 +830,7 @@ async fn evaluate_custom_insight(
                         include_tasks: false,
                         include_archived: false,
                         domains: &[],
-                        principal: "admin",
+                        principal,
                         fuzzy_max_distance: 0,
                     })
                     .await
@@ -875,7 +887,7 @@ async fn evaluate_custom_insight(
                 }
             }
 
-            (matched_ids.len() as f64, offenders)
+            Ok((matched_ids.len() as f64, offenders))
         }
         InsightQueryKind::AstCalls => {
             let needle = def.query.trim().to_ascii_lowercase();
@@ -934,13 +946,13 @@ async fn evaluate_custom_insight(
                     }
                 }
             }
-            (count as f64, offenders)
+            Ok((count as f64, offenders))
         }
         InsightQueryKind::Sparql => {
             let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
                 .downcast_ref::<crate::store::LadybugStore>()
             else {
-                return (0.0, Vec::new());
+                return Err("custom SPARQL insights require LadybugStore backend".to_string());
             };
             let config = crate::rdf::sparql::SparqlConfig {
                 timeout_ms: 250,
@@ -953,19 +965,19 @@ async fn evaluate_custom_insight(
             } else {
                 def.query.clone()
             };
-            let Ok((json_str, count, _, _)) = crate::rdf::sparql::execute_sparql_query_with_config(
+            let (json_str, count, _, _) = crate::rdf::sparql::execute_sparql_query_as(
                 ls,
                 namespace,
                 &query_str,
                 QueryResultsFormat::Json,
-                as_of.is_some(),
-                false,
+                crate::rdf::sparql::SparqlReadScope {
+                    include_retired: as_of.is_some(),
+                    include_archived: false,
+                    principal,
+                },
                 config,
             )
-            .await
-            else {
-                return (0.0, Vec::new());
-            };
+            .await?;
             if let Ok(parsed) = serde_json::from_str::<Value>(&json_str)
                 && let Some(bindings) = parsed
                     .get("results")
@@ -979,9 +991,9 @@ async fn evaluate_custom_insight(
                 && let Ok(num) = val_str.parse::<f64>()
                 && num.is_finite()
             {
-                return (num, Vec::new());
+                return Ok((num, Vec::new()));
             }
-            (count as f64, Vec::new())
+            Ok((count as f64, Vec::new()))
         }
     }
 }
@@ -996,6 +1008,7 @@ struct SeriesRequest<'a> {
     custom_def: Option<&'a InsightDefinition>,
     visible_rows: &'a [SearchResult],
     prefix_forms: &'a [String],
+    principal: &'a str,
     from_ts: Option<i64>,
     to_ts: Option<i64>,
     backfill_points: Option<usize>,
@@ -1005,7 +1018,7 @@ async fn build_series_report(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     request: &SeriesRequest<'_>,
-) -> InsightSeriesReport {
+) -> Result<InsightSeriesReport, String> {
     let SeriesRequest {
         name,
         title,
@@ -1013,6 +1026,7 @@ async fn build_series_report(
         custom_def,
         visible_rows,
         prefix_forms,
+        principal,
         from_ts,
         to_ts,
         backfill_points,
@@ -1020,13 +1034,14 @@ async fn build_series_report(
     let (current_value, top_offenders) = evaluate_insight_value(
         store,
         namespace,
+        principal,
         name,
         custom_def,
         visible_rows,
         prefix_forms,
         None,
     )
-    .await;
+    .await?;
     let now_ts = Utc::now().timestamp();
 
     let mut points_by_ts: BTreeMap<i64, InsightPoint> = BTreeMap::new();
@@ -1084,13 +1099,14 @@ async fn build_series_report(
                     let (val, _) = evaluate_insight_value(
                         store,
                         namespace,
+                        principal,
                         name,
                         custom_def,
                         visible_rows,
                         prefix_forms,
                         Some(step_ts),
                     )
-                    .await;
+                    .await?;
                     entry.insert(InsightPoint {
                         ts: step_ts,
                         generation: None,
@@ -1127,7 +1143,7 @@ async fn build_series_report(
         agg.ewma = current_value;
     }
 
-    InsightSeriesReport {
+    Ok(InsightSeriesReport {
         name: name.to_string(),
         title: title.to_string(),
         builtin,
@@ -1136,7 +1152,7 @@ async fn build_series_report(
         rolling_summary: agg.to_json_summary(),
         points,
         top_offenders,
-    }
+    })
 }
 
 /// Automatically sample all 4 built-in insights and any custom `InsightDefinition`s
@@ -1153,7 +1169,13 @@ pub async fn sample_insights_after_ingest(
         return;
     };
 
-    let all_rows = store.list(namespace, None, None).await.unwrap_or_default();
+    let all_rows = match store.list(namespace, None, None).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("sample_insights_after_ingest: failed to list rows: {e}");
+            return;
+        }
+    };
     let visible_rows: Vec<SearchResult> = all_rows
         .into_iter()
         .filter(|r| !crate::registry::is_registry_row(&r.payload.metadata))
@@ -1167,8 +1189,24 @@ pub async fn sample_insights_after_ingest(
     let now_ts = Utc::now().timestamp();
 
     for (slug, _) in BUILTIN_INSIGHTS {
-        let (val, _) =
-            evaluate_insight_value(store, namespace, slug, None, &visible_rows, &[], None).await;
+        let (val, _) = match evaluate_insight_value(
+            store,
+            namespace,
+            "admin",
+            slug,
+            None,
+            &visible_rows,
+            &[],
+            None,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("sample_insights_after_ingest: insight '{slug}' failed: {e}");
+                continue;
+            }
+        };
         ls.metrics.record(
             namespace,
             MetricKind::ArchitecturalInsight,
@@ -1189,16 +1227,27 @@ pub async fn sample_insights_after_ingest(
             Ok(forms) => forms,
             Err(_) => continue,
         };
-        let (val, _) = evaluate_insight_value(
+        let (val, _) = match evaluate_insight_value(
             store,
             namespace,
+            "admin",
             &def.name,
             Some(def),
             &visible_rows,
             &prefix_forms,
             None,
         )
-        .await;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    "sample_insights_after_ingest: custom insight '{}' failed: {e}",
+                    def.name
+                );
+                continue;
+            }
+        };
         ls.metrics.record(
             namespace,
             MetricKind::ArchitecturalInsight,
@@ -1226,13 +1275,18 @@ pub async fn execute_insights(
     );
 
     let load_visible_rows = || async {
-        let all_rows = store.list(&namespace, None, None).await.unwrap_or_default();
-        all_rows
-            .into_iter()
-            .filter(|r| !crate::registry::is_registry_row(&r.payload.metadata))
-            .filter(|r| r.payload.memory_type != "action_receipt")
-            .filter(|r| can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata))
-            .collect::<Vec<SearchResult>>()
+        let all_rows = store
+            .list(&namespace, None, None)
+            .await
+            .map_err(|e| format!("failed to list rows for insights: {e}"))?;
+        Ok::<Vec<SearchResult>, String>(
+            all_rows
+                .into_iter()
+                .filter(|r| !crate::registry::is_registry_row(&r.payload.metadata))
+                .filter(|r| r.payload.memory_type != "action_receipt")
+                .filter(|r| can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata))
+                .collect::<Vec<SearchResult>>(),
+        )
     };
 
     match action.as_str() {
@@ -1259,6 +1313,11 @@ pub async fn execute_insights(
                 path_prefix: request.path_prefix.clone(),
                 created_at: Utc::now().timestamp(),
             };
+            if matches!(def.query_kind, InsightQueryKind::Sparql) {
+                crate::rdf::sparql::parser_with_prefixes()
+                    .parse_query(def.query.trim())
+                    .map_err(|e| format!("invalid SPARQL for custom insight: {e}"))?;
+            }
             // Resolve before saving so an unresolvable absolute prefix fails
             // closed on `define` rather than persisting an unusable insight.
             let prefix_forms = resolve_insight_prefix_forms(
@@ -1267,17 +1326,18 @@ pub async fn execute_insights(
                 registry_root.as_deref(),
             )?;
             let saved = save_custom_insight(store, &namespace, def).await?;
-            let visible_rows = load_visible_rows().await;
+            let visible_rows = load_visible_rows().await?;
             let (val, _) = evaluate_insight_value(
                 store,
                 &namespace,
+                &principal,
                 &saved.name,
                 Some(&saved),
                 &visible_rows,
                 &prefix_forms,
                 None,
             )
-            .await;
+            .await?;
             if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
                 .downcast_ref::<crate::store::LadybugStore>()
             {
@@ -1301,12 +1361,13 @@ pub async fn execute_insights(
                     custom_def: Some(&saved),
                     visible_rows: &visible_rows,
                     prefix_forms: &prefix_forms,
+                    principal: &principal,
                     from_ts: request.from_ts,
                     to_ts: request.to_ts,
                     backfill_points: request.backfill_points,
                 },
             )
-            .await;
+            .await?;
             Ok(InsightsResponse {
                 namespace,
                 action,
@@ -1333,7 +1394,7 @@ pub async fn execute_insights(
             let registry_root = crate::registry::cached_project_root(store, &namespace)
                 .await
                 .map_err(|e| e.to_string())?;
-            let visible_rows = load_visible_rows().await;
+            let visible_rows = load_visible_rows().await?;
             let custom_defs = load_custom_insights(store, &namespace).await;
             let filter_name = request
                 .name
@@ -1359,12 +1420,13 @@ pub async fn execute_insights(
                         custom_def: None,
                         visible_rows: &visible_rows,
                         prefix_forms: &no_prefix_forms,
+                        principal: &principal,
                         from_ts: request.from_ts,
                         to_ts: request.to_ts,
                         backfill_points: request.backfill_points,
                     },
                 )
-                .await;
+                .await?;
                 series.push(report);
             }
 
@@ -1389,12 +1451,13 @@ pub async fn execute_insights(
                         custom_def: Some(def),
                         visible_rows: &visible_rows,
                         prefix_forms: &prefix_forms,
+                        principal: &principal,
                         from_ts: request.from_ts,
                         to_ts: request.to_ts,
                         backfill_points: request.backfill_points,
                     },
                 )
-                .await;
+                .await?;
                 series.push(report);
             }
 
@@ -2110,5 +2173,206 @@ mod tests {
             .await
             .expect_err("remove must refuse when the registry row cannot be read");
         assert!(err.contains("failed to read registry row"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn define_rejects_invalid_sparql() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsInvalidSparqlNs";
+        store.init(ns).await.unwrap();
+
+        let req = InsightsRequest {
+            namespace: ns.to_string(),
+            action: "define".to_string(),
+            name: Some("broken-sparql".to_string()),
+            title: Some("Broken SPARQL".to_string()),
+            query_kind: Some(InsightQueryKind::Sparql),
+            query: Some("SELECT ?s WHERE { this is not sparql".to_string()),
+            path_prefix: None,
+            project_root: None,
+            from_ts: None,
+            to_ts: None,
+            backfill_points: None,
+            principal: Some("admin".to_string()),
+        };
+        let err = execute_insights(&store, &req, Some("admin"))
+            .await
+            .expect_err("invalid SPARQL must be rejected on define");
+        assert!(
+            err.contains("invalid SPARQL for custom insight"),
+            "unexpected error: {err}"
+        );
+        // Nothing was persisted for the rejected definition.
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(
+            loaded.is_empty(),
+            "invalid insight must not be saved: {loaded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_sparql_insight_respects_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsSparqlPrincipalNs";
+        store.init(ns).await.unwrap();
+        let rid = crate::registry::registry_row_id(ns);
+        let def = InsightDefinition {
+            name: "visible-facts".to_string(),
+            title: "Visible Facts".to_string(),
+            query_kind: InsightQueryKind::Sparql,
+            query: "SELECT (COUNT(*) AS ?value) WHERE { ?s ?p ?o }".to_string(),
+            path_prefix: None,
+            created_at: 100,
+        };
+        store
+            .upsert(
+                ns,
+                &rid,
+                vec![0.0; 384],
+                MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"domains": []},
+                        "visibility": "private",
+                        "insight_definitions": [def]
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "alice-fact",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "alice private fact".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "eligible": "private",
+                        "visible_to": ["alice"]
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let req = InsightsRequest {
+            namespace: ns.to_string(),
+            action: "series".to_string(),
+            name: Some("visible-facts".to_string()),
+            title: None,
+            query_kind: None,
+            query: None,
+            path_prefix: None,
+            project_root: None,
+            from_ts: None,
+            to_ts: None,
+            backfill_points: None,
+            principal: Some("admin".to_string()),
+        };
+
+        let as_admin = execute_insights(&store, &req, Some("admin"))
+            .await
+            .expect("admin series");
+        let admin_val = as_admin.series[0].current_value;
+        assert!(
+            admin_val > 0.0,
+            "admin must see the owner-restricted row: {admin_val}"
+        );
+
+        let as_bob = execute_insights(&store, &req, Some("bob"))
+            .await
+            .expect("bob series");
+        let bob_val = as_bob.series[0].current_value;
+        assert!(
+            bob_val < admin_val,
+            "a non-admin principal must see fewer rows in SPARQL insights: admin={admin_val} bob={bob_val}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sample_insights_after_ingest_does_not_record_on_list_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw = Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let store: Arc<dyn VectorStore> = raw.clone();
+        let ns = "InsightsSampleListErrNs";
+        store.init(ns).await.unwrap();
+        let key = (
+            ns.to_string(),
+            MetricKind::ArchitecturalInsight,
+            "governance_coverage_pct".to_string(),
+        );
+        assert!(
+            raw.metrics.aggregate(&key).is_none(),
+            "precondition: no metric recorded yet"
+        );
+        // Drop the table backing list so the namespace listing errors.
+        raw.with_conn(|conn| {
+            for table in [
+                "RELATES_TO",
+                "CONTAINS",
+                "GOVERNS",
+                "EXTRACTED_FROM",
+                "DEPENDS_ON",
+                "Memory",
+            ] {
+                conn.query(&format!("DROP TABLE {table};"))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("drop Memory table");
+        sample_insights_after_ingest(&store, ns, Some(1)).await;
+        assert!(
+            raw.metrics.aggregate(&key).is_none(),
+            "no synthetic insight value may be recorded when list fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_error_propagates_not_synthetic_coverage() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.fail_list(
+            "InsightsListErrNs",
+            "",
+            crate::guard::testkit::ListFailure::Busy,
+            1,
+        );
+        let store: Arc<dyn VectorStore> = mock;
+        let req = InsightsRequest {
+            namespace: "InsightsListErrNs".to_string(),
+            action: "snapshot".to_string(),
+            name: None,
+            title: None,
+            query_kind: None,
+            query: None,
+            path_prefix: None,
+            project_root: None,
+            from_ts: None,
+            to_ts: None,
+            backfill_points: None,
+            principal: Some("admin".to_string()),
+        };
+        let err = execute_insights(&store, &req, Some("admin"))
+            .await
+            .expect_err("list error must propagate instead of synthetic coverage");
+        assert!(
+            err.contains("failed to list rows for insights"),
+            "unexpected error: {err}"
+        );
     }
 }

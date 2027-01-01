@@ -817,7 +817,7 @@ pub async fn on_task_completed(
     .await
 }
 
-// ── Hook: kinetic apply (after commit, un-reverted, linked task completed) ────
+// ── Hook: kinetic apply (after commit, un-reverted, with reachable kinetic outcomes) ────
 
 pub async fn on_action_applied(
     store: &LadybugStore,
@@ -834,16 +834,30 @@ pub async fn on_action_applied(
         ActionApplyOutcome::Rejected { .. } => return report, // no hook on rejected/dry runs
     };
     report.receipt_id = receipt_id.clone();
+    report.linked_completed_task = receipt.task_deltas.iter().any(|d| d.after_status == "done");
     if is_receipt_reverted(receipt) {
         return report; // positive only while un-reverted
     }
-    report.linked_completed_task = receipt
+
+    // Check for REACHABLE kinetic action outcomes:
+    // - TransitionTask effects (task status changes to open|in_progress|blocked)
+    // - Row deltas (memory upserts/supersedes from UpsertMemory/SupersedeMemory)
+    // - Twin deltas (digital twin state changes from SetTwinState)
+    // - Edge deltas (graph edges from LinkEdge)
+    // NOTE: TransitionTask can NEVER set status to "done" (Lock 2 owns done via
+    // neurostrata_task_complete), so the old after_status == "done" check was unreachable.
+    let has_kinetic_outcome = receipt
         .task_deltas
         .iter()
-        .any(|d| d.after_status == Status::Done.as_str());
-    if !report.linked_completed_task {
+        .any(|d| matches!(d.after_status.as_str(), "open" | "in_progress" | "blocked"))
+        || !receipt.row_deltas.is_empty()
+        || !receipt.twin_deltas.is_empty()
+        || !receipt.edge_deltas.is_empty();
+
+    if !has_kinetic_outcome {
         return report;
     }
+
     let rows = match store.list(namespace, None, None).await {
         Ok(r) => r,
         Err(e) => {
@@ -1320,6 +1334,100 @@ mod tests {
         };
         let rep = on_action_applied(ls, "ns-e", &outcome, &root).await;
         assert_eq!(rep.positive_reflections, 0);
+    }
+
+    #[tokio::test]
+    async fn real_apply_action_emits_positive_reflection() {
+        let dir = tmp_dir("apply-real-action");
+        let store = LadybugStore::for_testing(&dir, 4).expect("store");
+        let ns = "ns-e";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "act-record-rule",
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "Action: record-rule".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: j!({
+                        "action_type": {
+                            "slug": "record-rule",
+                            "title": "Record Rule",
+                            "description": "records a rule",
+                            "required_role": "editor",
+                            "parameters": {
+                                "tag": { "param_type": "string", "required": true }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "upsert_memory",
+                                    "memory_type": "rule",
+                                    "content_template": "Recorded rule {{tag}}",
+                                    "metadata_template": {
+                                        "domain": "ops",
+                                        "source": { "kind": "action", "ref": "record-rule" }
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let emb = embedder().await;
+        let invocation = crate::rdf::action::ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "record-rule".to_string(),
+            security: crate::rdf::action::ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            params: std::collections::BTreeMap::from([("tag".to_string(), j!("steady"))]),
+        };
+        let outcome = crate::rdf::action::apply_action(&store, &invocation, emb.as_ref())
+            .await
+            .expect("real apply_action commits");
+        let (receipt_id, created_id) = match &outcome {
+            ActionApplyOutcome::Applied {
+                receipt_id,
+                receipt,
+            } => (
+                receipt_id.clone(),
+                receipt
+                    .created_ids
+                    .first()
+                    .cloned()
+                    .expect("created rule id"),
+            ),
+            ActionApplyOutcome::Rejected { failures } => panic!("apply rejected: {failures:?}"),
+        };
+
+        let (_, created) = store
+            .get(ns, &created_id)
+            .await
+            .unwrap()
+            .expect("created rule row");
+        assert_eq!(
+            created.metadata["outcome_stats"]["successes"], 1,
+            "real apply_action must emit a positive reflection for its created row"
+        );
+
+        // The hook is idempotent per receipt when invoked again.
+        let root = tmp_dir("apply-real-root");
+        let report = on_action_applied(&store, ns, &outcome, &root).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.receipt_id, receipt_id);
+        assert!(!report.linked_completed_task, "no task was completed");
+        assert_eq!(report.positive_reflections, 0);
     }
 
     #[tokio::test]

@@ -322,7 +322,10 @@ pub async fn hydrate_object_view(
             .filter(|r| is_active_payload(&r.payload, now_ts))
             .map(|r| (r.id, r.payload))
             .collect();
-        let edges = store.list_edges(namespace).await.unwrap_or_default();
+        let edges = store
+            .list_edges(namespace)
+            .await
+            .map_err(|e| format!("failed to list edges for namespace '{namespace}': {e}"))?;
         (rows, edges)
     };
 

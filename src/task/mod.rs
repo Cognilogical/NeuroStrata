@@ -15026,24 +15026,34 @@ pub async fn handle_task_complete(
     });
     let receipt_retention_verified = {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
-        let binding =
-            crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
-        r.record(crate::receipts::store::Receipt {
-            session_id: session_for_receipt.clone(),
-            task_id: binding.task_id.clone(),
-            event_id: event_id.clone(),
-            outcome: "completed".to_string(),
-            exposed_ids: vec![format!("{}:{}", namespace, id)],
-            worktree: binding.worktree,
-            head_sha: binding.head_sha,
-            dirty_tree_hash: binding.dirty_tree_hash,
-        });
-        let retention_ok = crate::retention::gate::verify_task_receipt_retention(
-            &r,
-            &session_for_receipt,
-            &id,
-            &event_id,
-        );
+        let prior_receipt = r.get(&session_for_receipt, &id, &event_id).cloned();
+        let retention_ok = if let Some(_prior) = prior_receipt {
+            crate::retention::gate::verify_task_receipt_retention(
+                &r,
+                &session_for_receipt,
+                &id,
+                &event_id,
+            )
+        } else {
+            let binding =
+                crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
+            r.record(crate::receipts::store::Receipt {
+                session_id: session_for_receipt.clone(),
+                task_id: binding.task_id.clone(),
+                event_id: event_id.clone(),
+                outcome: "completed".to_string(),
+                exposed_ids: vec![format!("{}:{}", namespace, id)],
+                worktree: binding.worktree,
+                head_sha: binding.head_sha,
+                dirty_tree_hash: binding.dirty_tree_hash,
+            });
+            crate::retention::gate::verify_task_receipt_retention(
+                &r,
+                &session_for_receipt,
+                &id,
+                &event_id,
+            )
+        };
         if !retention_ok {
             tracing::warn!("AC5 receipt retention check failed for task {}", id);
         }
@@ -54392,6 +54402,40 @@ mod tests {
         assert_eq!(
             task["claim"]["history"][0]["ended"]["reason"], "released",
             "{task}"
+        );
+    }
+
+    #[test]
+    fn completion_receipt_retention_prefers_prior_receipt_over_same_call_insert() {
+        use crate::receipts::store::{Receipt, ReceiptStore};
+        let mut store = ReceiptStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        // Prior receipt exists for same key, but its bound worktree state no longer matches.
+        store.record(Receipt {
+            session_id: "ses".into(),
+            task_id: "task-1".into(),
+            event_id: "complete-task-1".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec!["MyProj:task-1".into()],
+            worktree: dir.path().display().to_string(),
+            head_sha: "old-head".into(),
+            dirty_tree_hash: "old-dirty".into(),
+        });
+
+        let prior = store.get("ses", "task-1", "complete-task-1").cloned();
+        let verified = if prior.is_some() {
+            crate::retention::gate::verify_task_receipt_retention(
+                &store,
+                "ses",
+                "task-1",
+                "complete-task-1",
+            )
+        } else {
+            panic!("expected prior receipt");
+        };
+        assert!(
+            !verified,
+            "retention must check the earlier receipt's worktree state, not a fresh same-call insertion"
         );
     }
 }

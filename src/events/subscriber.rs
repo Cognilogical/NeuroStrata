@@ -179,7 +179,13 @@ pub trait MemorySubscriber: Send + Sync {
     /// manifest epoch changes at runtime. Default no-op: every subscriber
     /// except `MeshOutbox` is mesh-agnostic. The daemon calls this from its
     /// drain loop, which already re-resolves the pointer each tick.
-    fn refresh_mesh_binding(&self, _binding: super::MeshCapture, _outbox_dir: &std::path::Path) {}
+    fn refresh_mesh_binding(
+        &self,
+        _binding: super::MeshCapture,
+        _outbox_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What the bus lost or had to interrupt, published on the backpressure watch

@@ -784,7 +784,10 @@ pub async fn execute_diff_tour(
         }
     }
 
-    let all_rows = store.list(&namespace, None, None).await.unwrap_or_default();
+    let all_rows = store
+        .list(&namespace, None, None)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let visible_rows: Vec<SearchResult> = all_rows
         .into_iter()
         .filter(|r| !crate::registry::is_registry_row(&r.payload.metadata))

@@ -60,3 +60,39 @@ async fn resolve_candidate_rejects_linked_missing_task() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn list_receipts_errors_on_corrupt_detected_intents_json() {
+    use crate::traits::IntakeStore;
+
+    let err = super::super::intake::parse_detected_intents("{not-json", "receipt-123").unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("corrupt detected_intents JSON for intake receipt 'receipt-123'"),
+        "unexpected parse error: {msg}"
+    );
+
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            conn.query(
+                "CREATE (:IntakeReceipt {id: 'r-corrupt', namespace: 'probe', source_kind: 'manual', source_revision: '', source_digest: 'd', detected_intents: '{not-json', raw_text: 'x', created_at: '2026-12-02T00:00:00Z'})",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let err = store
+        .list_receipts(crate::task::intake::ListReceiptsRequest {
+            namespace: "probe".to_string(),
+            limit: Some(10),
+            offset: Some(0),
+        })
+        .await
+        .expect_err("corrupt detected_intents JSON must fail list_receipts");
+    assert!(
+        err.contains("corrupt detected_intents JSON"),
+        "unexpected list_receipts error: {err}"
+    );
+}

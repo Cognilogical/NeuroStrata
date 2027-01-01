@@ -17,7 +17,8 @@ pub mod frame;
 pub mod import;
 pub mod manifest;
 pub mod mesh_service;
-#[cfg(feature = "nats-mesh")]
+// Declared unconditionally; the file carries its own inner
+// `#![cfg(feature = "nats-mesh")]` so it parses into every dep-info set.
 pub mod nats;
 pub mod outbox;
 pub mod p2p;
@@ -33,7 +34,15 @@ pub mod worker;
 #[cfg(test)]
 mod acceptance;
 
-pub use cli::{MeshContext, SynapticMeshCommands, handle_synaptic_mesh_command};
+// The daemon entrypoints are public surface for downstream crates, but this
+// is a bin crate, so the re-export is never "used" in-crate.
+#[allow(unused_imports)]
+pub use cli::{
+    ActiveMeshNode, MeshContext, SynapticMeshCommands, daemon_mesh_join_token,
+    daemon_mesh_join_token_at, daemon_mesh_peers_status, daemon_mesh_up_at,
+    forget_active_mesh_node, handle_synaptic_mesh_command, spawn_on_mesh_runtime,
+    start_daemon_mesh_up,
+};
 pub use mesh_service::{
     MeshService, conventional_base_root, handle_mesh_tool_call, resolve_node_id,
 };

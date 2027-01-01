@@ -2,15 +2,15 @@
 //!
 //! Executes versioned ASK/SELECT competency questions over a bounded,
 //! default-graph-only N-Quads fixture, optionally materializing a certified
-//! OWL 2 RL closure, and emits a deterministic strict JSON receipt.
+//! RDFS or OWL 2 RL closure, and emits a deterministic strict JSON receipt.
 //!
 //! Semantics are deliberately scoped: the evaluator reuses the production
 //! non-federated evaluator (`evaluator_with_custom_functions`) with an EMPTY
 //! metadata map and a fixed timestamp, so the registered custom functions are
 //! inert and no live namespace state or HTTP SERVICE handler can leak in.
-//! `ReasoningProfile::Rdfs` is metadata-only in the production materializer
-//! (the closure is the full OWL 2 RL closure in both profiles); receipts record
-//! this explicitly via `rule_selection`.
+//! `ReasoningProfile::Rdfs` computes RDFS closure only (no OWL axioms);
+//! `ReasoningProfile::OwlRl` computes the full OWL 2 RL closure with
+//! disjointness auditing; receipts record the profile via `rule_selection`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

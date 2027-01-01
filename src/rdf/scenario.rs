@@ -1066,7 +1066,8 @@ pub async fn stage_scenario_twin(
             merge,
             source.as_deref().or(Some("scenario")),
             now_ts,
-        );
+        )
+        .map_err(|e| e.to_string())?;
 
     if let Some(ref sid) = schema_id
         && let Some(meta_obj) = next_payload.metadata.as_object_mut()
@@ -1532,7 +1533,14 @@ pub async fn apply_action_in_scenario(
                         *merge,
                         Some(&source_tag),
                         now_ts,
-                    );
+                    )
+                    .map_err(|e| {
+                        ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
+                            code: "twin_mutation_invalid".to_string(),
+                            target: effect_target.clone(),
+                            message: e.to_string(),
+                        }])
+                    })?;
                 all_twin_deltas.extend(deltas);
                 staged_upserts_patch.insert(row_id.clone(), next_payload.clone());
                 targets.insert(twin_param.clone(), (row_id.clone(), next_payload));
@@ -2620,7 +2628,8 @@ mod tests {
             true,
             Some("live_sensor"),
             1005,
-        );
+        )
+        .expect("stage_twin_mutation");
         store
             .upsert(ns, "pump-1", vec![0.1; 4], concurrent_payload)
             .await
@@ -2822,7 +2831,8 @@ mod tests {
             true,
             Some("live_sensor"),
             1005,
-        );
+        )
+        .expect("stage_twin_mutation");
         store
             .upsert(ns, "pump-1", vec![0.1; 4], concurrent_payload)
             .await

@@ -1465,16 +1465,17 @@ pub async fn evaluate_action(
     // For targetless actions (or when the action_type definition row carries an explicit visible_to ACL),
     // verify the caller satisfies required_role on the action_type definition row itself.
     let now_ts = chrono::Utc::now().timestamp();
-    if let Ok(action_rows) = store
+    let action_rows = store
         .list(&invocation.namespace, None, Some("action_type"))
         .await
-        && let Some(def_row) = action_rows.into_iter().rev().find(|r| {
-            is_active_payload(&r.payload, now_ts)
-                && ActionTypeDefinition::from_payload(&r.payload)
-                    .map(|d| d.slug == definition.slug)
-                    .unwrap_or(false)
-        })
-    {
+        .map_err(|e| ActionError::Storage(e.to_string()))?;
+    let def_row = action_rows.into_iter().rev().find(|r| {
+        is_active_payload(&r.payload, now_ts)
+            && ActionTypeDefinition::from_payload(&r.payload)
+                .map(|d| d.slug == definition.slug)
+                .unwrap_or(false)
+    });
+    if let Some(def_row) = def_row {
         let has_explicit_acl =
             !crate::rebac::extract_acl_with_roles(&def_row.payload.metadata).is_empty();
         if (targets.is_empty() || has_explicit_acl)
@@ -1494,6 +1495,15 @@ pub async fn evaluate_action(
                 ),
             });
         }
+    } else if targets.is_empty() {
+        submission_failures.push(ActionSubmissionFailure {
+            code: "action_type_inactive".to_string(),
+            target: definition.slug.clone(),
+            message: format!(
+                "active action_type definition row for '{}' is required for targetless action authorization",
+                definition.slug
+            ),
+        });
     }
 
     // 2. Evaluate submission_criteria (SPARQL ASK + TwinVarPrecondition)
@@ -2235,7 +2245,14 @@ pub async fn stage_action(
                         *merge,
                         Some(&source_tag),
                         now_ts,
-                    );
+                    )
+                    .map_err(|e| {
+                        ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
+                            code: "twin_mutation_invalid".to_string(),
+                            target: effect_target.clone(),
+                            message: e.to_string(),
+                        }])
+                    })?;
 
                 let hash_suffix = &deterministic_effect_hash(
                     &eval.namespace,
@@ -4436,6 +4453,72 @@ mod tests {
     use crate::traits::{MemoryPayload, VectorStore};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn targetless_action_missing_active_action_type_row_is_rejected_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::ladybug::LadybugStore::new(dir.path().join("db"), 4).unwrap();
+        let ns = "act-targetless";
+        store.init(ns).await.unwrap();
+
+        let payload = MemoryPayload {
+            content: "Action: noop-targetless".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "action_type".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "action_type": {
+                    "slug": "noop-targetless",
+                    "title": "Noop",
+                    "description": "targetless",
+                    "required_role": "editor",
+                    "parameters": { "reason": { "param_type": "string", "required": true } },
+                    "submission_criteria": [],
+                    "effects": [{
+                        "op": "upsert_memory",
+                        "memory_type": "fact",
+                        "content_template": "ok {{reason}}",
+                        "metadata_template": {}
+                    }]
+                }
+            }),
+        };
+        // Insert active row and refresh so ontology knows the action type.
+        store
+            .upsert(ns, "act-noop", vec![0.1; 4], payload.clone())
+            .await
+            .unwrap();
+        store.refresh_ontology(ns).await;
+        // Remove the active action_type row (overwrite as non-action_type) without refreshing ontology cache.
+        let mut gone = payload;
+        gone.memory_type = "fact".to_string();
+        gone.metadata = json!({});
+        store
+            .upsert(ns, "act-noop", vec![0.1; 4], gone)
+            .await
+            .unwrap();
+
+        let mut p = BTreeMap::new();
+        p.insert("reason".to_string(), json!("hi"));
+        let invocation = ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "noop-targetless".to_string(),
+            params: p,
+            security: ActionSecurityContext {
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+                session_id: None,
+            },
+        };
+        let eval = evaluate_action(&store, &invocation).await.unwrap();
+        assert!(
+            eval.submission_failures
+                .iter()
+                .any(|f| f.code == "action_type_inactive")
+        );
+    }
 
     #[test]
     fn action_type_serde_round_trip_preserves_all_five_effects() {

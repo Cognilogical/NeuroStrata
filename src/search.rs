@@ -331,10 +331,11 @@ pub fn append_search_contract_line(
     graph_expanded_ids: Vec<String>,
 ) -> String {
     let contract = SearchMemoryContract::from_arguments(arguments, graph_expanded_ids);
-    report.push_str(&format!(
-        "\n\nsearch_contract: {}",
-        serde_json::to_string(&contract).unwrap_or_default()
-    ));
+    let contract_json = serde_json::to_string(&contract).unwrap_or_else(|e| {
+        serde_json::json!({"error": format!("search_contract_serialization_failed: {e}")})
+            .to_string()
+    });
+    report.push_str(&format!("\n\nsearch_contract: {}", contract_json));
     report
 }
 
@@ -362,6 +363,7 @@ pub fn append_scan_incomplete_line(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default, clippy::unnecessary_sort_by)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -518,7 +520,7 @@ mod tests {
             path_prefix: Some("src/".to_string()),
             exclude_stale: true,
             include_code_ast: true,
-            ..SearchFilters::default()
+            ..Default::default()
         };
         let meta = json!({"source_currency":"current"});
         assert!(passes_filters("fact", &meta, "src/x.rs", &f));
@@ -540,7 +542,7 @@ mod tests {
         // code_ast type_allowed respects include_code_ast
         let f3 = SearchFilters {
             include_code_ast: false,
-            ..SearchFilters::default()
+            ..Default::default()
         };
         assert!(!passes_filters("code_ast", &json!({}), "src/x.rs", &f3));
     }

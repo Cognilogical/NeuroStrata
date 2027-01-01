@@ -196,7 +196,71 @@ impl WorkflowConnector for GitWorkflowConnector {
         // committed_diff_range): a clean/committed checkout — CI, a merged
         // PR, the strict task gate — must not report an empty changed set.
         if let Some(range) = committed_diff_range(root) {
-            paths.extend(committed_changed_paths(root, &range).unwrap_or_default());
+            match committed_changed_paths(root, &range) {
+                Some(committed) => {
+                    paths.extend(committed);
+                }
+                None => {
+                    tracing::error!(
+                        "WorkflowConnector::changed_paths: committed_changed_paths failed for range '{}' at '{}'; attempting conservative fallback",
+                        range,
+                        root.display()
+                    );
+                    // Conservative fallback/re-check: prefer diff-tree on HEAD,
+                    // then show --name-only. Better to over-include than silently
+                    // report an empty committed change set.
+                    let fallback = run_git(
+                        root,
+                        &[
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "--no-renames",
+                            "-z",
+                            "HEAD",
+                        ],
+                    )
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .split('\0')
+                            .map(normalize_path)
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .or_else(|| {
+                        run_git(
+                            root,
+                            &[
+                                "show",
+                                "--name-only",
+                                "--format=",
+                                "--no-renames",
+                                "-z",
+                                "HEAD",
+                            ],
+                        )
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .split('\0')
+                                .map(normalize_path)
+                                .filter(|p| !p.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    if let Some(fb) = fallback {
+                        paths.extend(fb);
+                    } else {
+                        tracing::error!(
+                            "WorkflowConnector::changed_paths: conservative fallback also failed for '{}' (range '{}'); committed change set may be incomplete",
+                            root.display(),
+                            range
+                        );
+                    }
+                }
+            }
         }
         if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"])
             && out.status.success()

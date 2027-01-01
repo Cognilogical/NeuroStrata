@@ -1,0 +1,13 @@
+diff --git a/src/synaptic_mesh/reactor.rs b/src/synaptic_mesh/reactor.rs
+index 00000000..00000000 100644
+--- a/src/synaptic_mesh/reactor.rs
++++ b/src/synaptic_mesh/reactor.rs
+@@ -572,7 +572,7 @@ impl MeshReactor {
+         store
+             .put_record(
+                 &frame.namespace,
+-                &format!("mesh-twin-{twin_id}"),
++                &format!("__mutated__-{twin_id}"),
+                 vector,
+                 payload,
+             )
