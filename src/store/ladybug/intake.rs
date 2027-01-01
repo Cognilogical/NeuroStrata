@@ -587,7 +587,7 @@ impl crate::traits::IntakeStore for LadybugStore {
     }
 }
 
-fn parse_detected_intents(
+pub(super) fn parse_detected_intents(
     detected_intents_str: &str,
     receipt_id: &str,
 ) -> anyhow::Result<Vec<crate::task::intake::DetectedIntent>> {
@@ -601,17 +601,5 @@ fn parse_detected_intents(
                 e
             )
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_detected_intents;
-
-    #[test]
-    fn list_receipts_errors_on_corrupt_detected_intents_json() {
-        let err = parse_detected_intents("{not-json", "receipt-123").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("corrupt detected_intents JSON for intake receipt 'receipt-123'"));
     }
 }

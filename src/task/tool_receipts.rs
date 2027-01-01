@@ -29,6 +29,7 @@ pub const MAX_RETURNED_IDS: usize = 32;
 
 /// Exact R6 receipt field set. Tests pin this so an accidental raw field or a
 /// missing attribution field cannot drift in silently.
+#[allow(dead_code)]
 pub const RECEIPT_FIELD_NAMES: &[&str] = &[
     "event_id",
     "ts",
@@ -361,6 +362,7 @@ pub fn bump_tool_invocation(doc: &mut Value, tool: &str) {
 /// Model the SynapticMesh export filter over candidate rows. Only rows whose
 /// `memory_type` is in the shareable allowlist can leave the machine; receipts
 /// carry no `memory_type`, so zero receipt rows are ever exported.
+#[allow(dead_code)]
 pub fn mesh_exportable_rows(rows: &[Value], shareable_types: &[&str]) -> Vec<Value> {
     rows.iter()
         .filter(|row| {
@@ -1087,6 +1089,7 @@ mod tests {
         std::fs::write(&path, r#"{"namespace":"ns","queries":[],"events":[]}"#).unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(path.with_file_name("session_queries.json.lock"))
             .unwrap();
