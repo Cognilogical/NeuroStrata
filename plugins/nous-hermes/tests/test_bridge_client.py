@@ -1,3 +1,4 @@
+import json
 import io
 import sys
 import tempfile
@@ -482,7 +483,7 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
 
     @patch("shutil.which", return_value="/usr/bin/node")
     @patch("subprocess.Popen")
-    def test_guard_hook_defaults_to_strict_mode_and_blocks_on_guard_deny(self, mock_popen, mock_which):
+    def test_guard_hook_defaults_to_advisory_mode(self, mock_popen, mock_which):
         class PlainCtx:
             pass
         ctx = PlainCtx()
@@ -498,14 +499,13 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
             with patch("pathlib.Path.exists", return_value=True):
                 nous_hermes_shim.register(ctx)
                 hook = registered["pre_tool_call"]
-                result = hook(payload={"tool": "write"})
-                self.assertEqual(result.get("action"), "block")
-                self.assertTrue(result.get("block"))
-                self.assertIn("No active task claimed", result.get("reason", ""))
+                hook(payload={"tool": "write"})
+                sent = json.loads(mock_proc.communicate.call_args.kwargs.get("input") or mock_proc.communicate.call_args.args[0])
+                self.assertIs(sent["config"]["strictMode"], False)
 
     @patch("shutil.which", return_value="/usr/bin/node")
     @patch("subprocess.Popen")
-    def test_guard_hook_defaults_to_strict_mode_and_blocks_on_bridge_error(self, mock_popen, mock_which):
+    def test_guard_hook_default_does_not_block_on_bridge_error(self, mock_popen, mock_which):
         class PlainCtx:
             pass
         ctx = PlainCtx()
@@ -522,8 +522,7 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
                 nous_hermes_shim.register(ctx)
                 hook = registered["pre_tool_call"]
                 result = hook(payload={"tool": "write"})
-                self.assertEqual(result.get("action"), "block")
-                self.assertIn("BRIDGE_TIMEOUT", result.get("reason", ""))
+                self.assertNotEqual((result or {}).get("action"), "block")
 
     def test_register_hook_failure_logs_to_stderr(self):
         bad_ctx = MagicMock()

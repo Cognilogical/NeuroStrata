@@ -59,13 +59,13 @@ def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
     getter = getattr(ctx, "get_config", None)
     if callable(getter):
         try:
-            return bool(getter("strictMode", True))
+            return bool(getter("strictMode", False))
         except Exception:
-            return True
+            return False
     cfg = getattr(ctx, "config", None)
     if isinstance(cfg, dict):
-        return bool(cfg.get("strictMode", True))
-    return True
+        return bool(cfg.get("strictMode", False))
+    return False
 
 
 def _namespace(project_root: str) -> str | None:

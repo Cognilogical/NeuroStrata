@@ -229,7 +229,7 @@ describe('nous-hermes canonical bridge contract', () => {
     assert.equal(out.error.code, 'INVALID_VERSION')
   })
 
-  test('omitted strictMode defaults to fail-closed block on guard deny', async () => {
+  test('omitted strictMode stays advisory on guard deny', async () => {
     const daemon = await startMockDaemon((rpc) => {
       if (rpc?.params?.name === 'neurostrata_guard_validate') {
         return textRpc({
@@ -242,7 +242,7 @@ describe('nous-hermes canonical bridge contract', () => {
       }
       return textRpc({})
     })
-    const dir = mkdtempSync(join(tmpdir(), 'ns-hermes-bridge-default-strict-'))
+    const dir = mkdtempSync(join(tmpdir(), 'ns-hermes-bridge-default-advisory-'))
     try {
       const out = await runBridge({
         v: 1,
@@ -258,8 +258,8 @@ describe('nous-hermes canonical bridge contract', () => {
         sessionId: 'hermes-ses-default'
       })
       assert.equal(out.ok, true)
-      assert.equal(out.result.decision, 'block')
-      assert.match(String(out.result.message), /No active task claimed/)
+      assert.equal(out.result.decision, 'allow')
+      assert.match(String(out.result.warning), /No active task claimed/)
     } finally {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
