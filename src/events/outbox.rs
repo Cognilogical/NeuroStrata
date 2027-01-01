@@ -1523,6 +1523,27 @@ fn sync_dir(dir: &Path) {
 /// (on Unix) foreign-owned paths; a non-NotFound metadata error aborts
 /// rather than being skipped, since creation would follow an unverified path.
 #[cfg(unix)]
+fn is_trusted_macos_system_symlink_ancestor(
+    ancestor: &Path,
+    path: &Path,
+    uid: u32,
+    link_target: &Path,
+) -> bool {
+    if ancestor == path || uid != 0 {
+        return false;
+    }
+    match ancestor.to_str() {
+        Some("/var") => {
+            link_target == Path::new("private/var") || link_target == Path::new("/private/var")
+        }
+        Some("/tmp") => {
+            link_target == Path::new("private/tmp") || link_target == Path::new("/private/tmp")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
     // Checking only the leaf is not enough: `create_dir_all` and
@@ -1532,10 +1553,28 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ));
+                // macOS roots /var and /tmp are themselves root-owned OS
+                // symlinks (to private/var and private/tmp), so an outbox
+                // beneath them would be refused for a redirect the operator
+                // did not plant (neurostrata-29b7). The allowlist is exact:
+                // only those two paths, only root-owned, only the known
+                // targets, and never the leaf itself; anything else -- or an
+                // unreadable link -- is refused exactly as before.
+                let trusted = cfg!(target_os = "macos")
+                    && std::fs::read_link(ancestor).is_ok_and(|target| {
+                        is_trusted_macos_system_symlink_ancestor(
+                            ancestor,
+                            path,
+                            meta.uid(),
+                            &target,
+                        )
+                    });
+                if !trusted {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing symlinked outbox ancestor {}", ancestor.display()),
+                    ));
+                }
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this
@@ -1823,6 +1862,136 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// neurostrata-29b7: the macOS system-symlink allowlist is exact. Only
+    /// root-owned `/var` and `/tmp` pointing at their known `private/*`
+    /// targets pass, and only as an ancestor -- never the leaf, never
+    /// another uid, never another path or target.
+    #[cfg(unix)]
+    #[test]
+    fn trusted_macos_system_symlink_ancestor_allowlist_is_exact() {
+        // Allowed: each system root with either target spelling, root-owned,
+        // and strictly above the outbox path.
+        for (ancestor, target) in [
+            ("/var", "private/var"),
+            ("/var", "/private/var"),
+            ("/tmp", "private/tmp"),
+            ("/tmp", "/private/tmp"),
+        ] {
+            let ancestor = Path::new(ancestor);
+            let path = ancestor.join("outbox");
+            assert!(
+                is_trusted_macos_system_symlink_ancestor(ancestor, &path, 0, Path::new(target)),
+                "{ancestor:?} -> {target:?} must be trusted for uid 0"
+            );
+        }
+        // A non-root owner is never trusted, even on the right path+target.
+        assert!(
+            !is_trusted_macos_system_symlink_ancestor(
+                Path::new("/var"),
+                Path::new("/var/outbox"),
+                501,
+                Path::new("private/var")
+            ),
+            "uid 501 must never be trusted"
+        );
+        // The leaf itself is never exempt, even on the right path+target.
+        assert!(
+            !is_trusted_macos_system_symlink_ancestor(
+                Path::new("/var"),
+                Path::new("/var"),
+                0,
+                Path::new("private/var")
+            ),
+            "ancestor == path must never be trusted"
+        );
+        // A wrong target is never trusted, even on the right path.
+        for (ancestor, target) in [
+            ("/var", "/tmp/evil"),
+            ("/tmp", "/tmp/evil"),
+            ("/var", "private/varx"),
+        ] {
+            assert!(
+                !is_trusted_macos_system_symlink_ancestor(
+                    Path::new(ancestor),
+                    Path::new(ancestor).join("outbox").as_path(),
+                    0,
+                    Path::new(target)
+                ),
+                "{ancestor:?} -> {target:?} must never be trusted"
+            );
+        }
+        // Any other root-owned path is never trusted, even with a plausible
+        // target: other system roots and paths beneath the trusted ones.
+        for (ancestor, target) in [
+            ("/etc", "private/etc"),
+            ("/Users", "private/Users"),
+            ("/var/folders/evil", "private/var"),
+        ] {
+            assert!(
+                !is_trusted_macos_system_symlink_ancestor(
+                    Path::new(ancestor),
+                    Path::new(ancestor).join("outbox").as_path(),
+                    0,
+                    Path::new(target)
+                ),
+                "{ancestor:?} must never be trusted"
+            );
+        }
+    }
+
+    /// neurostrata-29b7: a user-planted symlink is still refused -- both as an
+    /// ancestor of the outbox and as the outbox leaf itself -- on every
+    /// platform, including macOS, where only the two system roots are exempt.
+    #[cfg(unix)]
+    #[test]
+    fn validate_outbox_path_rejects_user_symlink_ancestor_and_leaf() {
+        let dir = scratch("symlink-ancestor-leaf");
+        // Ancestor: the outbox nested beneath a user-owned symlinked dir.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let nested = link.join("nested").join("outbox");
+        for expect_dir in [false, true] {
+            let err = validate_outbox_path(&nested, expect_dir)
+                .expect_err("a user symlinked ancestor must be refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expect_dir={expect_dir}: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("refusing symlinked outbox ancestor"),
+                "expect_dir={expect_dir}: {err}"
+            );
+        }
+        // Leaf: the outbox path itself is a user-owned symlink. The ancestors
+        // walk meets the leaf first, so the matching expect_dir refuses there.
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"x").unwrap();
+        let leaf = dir.join("leaf");
+        std::os::unix::fs::symlink(&target, &leaf).unwrap();
+        let err =
+            validate_outbox_path(&leaf, false).expect_err("a user symlinked leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string()
+                .contains("refusing symlinked outbox ancestor"),
+            "{err}"
+        );
+        let leaf_dir = dir.join("leaf-dir");
+        std::os::unix::fs::symlink(&real, &leaf_dir).unwrap();
+        let err = validate_outbox_path(&leaf_dir, true)
+            .expect_err("a user symlinked dir leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string()
+                .contains("refusing symlinked outbox ancestor"),
+            "{err}"
+        );
     }
 
     /// Two independently opened handles over the same directory must not

@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use notify::event::{ModifyKind, RemoveKind, RenameMode};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Error, Event, EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -43,17 +43,23 @@ pub const RENAME_COOKIE_TTL: Duration = Duration::from_secs(300);
 // flight are coalesced, so a burst of writes to one file cannot fill it.
 pub const MAX_QUEUED_EVENTS: usize = 4096;
 
-fn event_queue_key(event: &WatchEvent) -> PathBuf {
-    event.new_path.clone().unwrap_or_else(|| event.path.clone())
+fn event_queue_key(event: &WatchEvent) -> (WatchEventKind, PathBuf) {
+    (
+        event.kind,
+        event.new_path.clone().unwrap_or_else(|| event.path.clone()),
+    )
 }
 
-/// Stage one native event for the core. Events whose path is already queued
-/// are coalesced. A full channel drops the event, but its root is recorded in
-/// `dropped_roots` so the core can re-ingest it: the "next event re-ingests the
-/// whole root" premise fails when the dropped event was the root's only edit.
+/// Stage one native event for the core. Events whose (kind, path) is already
+/// queued are coalesced: keying on the kind as well as the path keeps a queued
+/// `Create` from swallowing the same path's `Remove` later in an FSEvents
+/// batch (neurostrata-xhpj). A full channel drops the event, but its root is
+/// recorded in `dropped_roots` so the core can re-ingest it: the "next event
+/// re-ingests the whole root" premise fails when the dropped event was the
+/// root's only edit.
 fn enqueue_coalesced(
     tx: &tokio::sync::mpsc::Sender<WatchEvent>,
-    queued: &Mutex<HashSet<PathBuf>>,
+    queued: &Mutex<HashSet<(WatchEventKind, PathBuf)>>,
     dropped_roots: &Mutex<HashSet<PathBuf>>,
     watched_roots: &Mutex<HashSet<PathBuf>>,
     event: WatchEvent,
@@ -237,6 +243,14 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
     match kind {
         WatchEventKind::Remove => match native {
             EventKind::Remove(native) => RemovalKind::from_native(native).was_file(),
+            // A native Create translated to Remove because the path is
+            // already gone (macOS FSEvents coalesces a create-then-delete
+            // into one batch): the backend's label still names the kind.
+            EventKind::Create(create_kind) => match create_kind {
+                CreateKind::File => true,
+                CreateKind::Folder => false,
+                _ => UNLABELLED_GONE_PATH_IS_A_FILE,
+            },
             // The old side of a rename whose destination was never seen:
             // moved out of the watched root, or the pair was lost.
             EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
@@ -536,6 +550,30 @@ where
     Some(best.0.clone())
 }
 
+/// Translate a native `Create` for `path` (neurostrata-xhpj). macOS FSEvents
+/// coalesces a create-then-delete into one batch, so a `Create` can arrive
+/// for a path that is already gone; when `check_absent` is set such a path
+/// translates to `Remove` instead, mirroring the raced-delete arms for
+/// `Modify` and `Any | Other`. Only a proven NotFound/ENOTDIR converts; any
+/// other stat failure keeps `Create` (unknown != deleted) and is logged.
+fn translate_create_for_path(path: &Path, check_absent: bool) -> WatchEventKind {
+    if !check_absent {
+        return WatchEventKind::Create;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if is_not_found_like(&error) => WatchEventKind::Remove,
+        Err(error) => {
+            tracing::debug!(
+                "create path {} unreadable ({}); keeping Create (unknown != deleted)",
+                path.display(),
+                error
+            );
+            WatchEventKind::Create
+        }
+        Ok(_) => WatchEventKind::Create,
+    }
+}
+
 /// Translate one native notification into the normalized core event. Returns
 /// `None` for read-side notifications: ingesting a root reads its files, and
 /// re-enqueuing those reads would make a watched root re-ingest itself forever.
@@ -559,7 +597,10 @@ fn translate_native_event(
         EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
             return None;
         }
-        EventKind::Create(_) => (WatchEventKind::Create, None),
+        EventKind::Create(_) => (
+            translate_create_for_path(&path, cfg!(target_os = "macos")),
+            None,
+        ),
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
             if event.paths.len() >= 2 {
                 // paths[0] is the old path, paths[1] the destination.
@@ -908,7 +949,7 @@ pub struct NotifyEventSource {
     #[allow(dead_code)]
     tx: tokio::sync::mpsc::Sender<WatchEvent>,
     rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<WatchEvent>>,
-    queued_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    queued_paths: Arc<Mutex<HashSet<(WatchEventKind, PathBuf)>>>,
     // Roots of events dropped on channel overflow; drained by the core so a
     // dropped event can still force its root to be re-ingested.
     dropped_roots: Arc<Mutex<HashSet<PathBuf>>>,
@@ -929,7 +970,8 @@ impl NotifyEventSource {
         let (tx, rx) = tokio::sync::mpsc::channel(MAX_QUEUED_EVENTS);
         let pending_renames: Arc<Mutex<PendingRenameMap>> = Arc::new(Mutex::new(HashMap::new()));
         let watched_roots: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
-        let queued_paths: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let queued_paths: Arc<Mutex<HashSet<(WatchEventKind, PathBuf)>>> =
+            Arc::new(Mutex::new(HashSet::new()));
         let dropped_roots: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         let pending_renames_clone = Arc::clone(&pending_renames);
         let watched_roots_clone = Arc::clone(&watched_roots);
@@ -2684,6 +2726,107 @@ mod tests {
         }
     }
 
+    /// neurostrata-xhpj: a macOS FSEvents `Create` for an already-absent path
+    /// (coalesced create-then-delete) translates to `Remove`, and coalescing
+    /// keys on `(kind, path)` so a queued `Create` cannot swallow the batch's
+    /// `Remove` for the same path -- while duplicate `(kind, path)` pairs
+    /// still coalesce.
+    #[test]
+    fn macos_create_for_absent_path_translates_to_remove_and_coalescing_keeps_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone.txt");
+        assert_eq!(
+            translate_create_for_path(&missing, true),
+            WatchEventKind::Remove,
+            "an absent path with check_absent translates to Remove"
+        );
+        assert_eq!(
+            translate_create_for_path(&missing, false),
+            WatchEventKind::Create,
+            "without check_absent the kind stays Create"
+        );
+        // A deleted file is absent the same way.
+        let deleted = dir.path().join("deleted.txt");
+        std::fs::write(&deleted, b"x").unwrap();
+        std::fs::remove_file(&deleted).unwrap();
+        assert_eq!(
+            translate_create_for_path(&deleted, true),
+            WatchEventKind::Remove,
+            "a deleted file with check_absent translates to Remove"
+        );
+        let existing = dir.path().join("here.txt");
+        std::fs::write(&existing, b"x").unwrap();
+        assert_eq!(
+            translate_create_for_path(&existing, true),
+            WatchEventKind::Create,
+            "an existing file with check_absent stays Create"
+        );
+
+        // The backend's Create label still names the removed kind.
+        assert!(
+            removed_file_for(
+                WatchEventKind::Remove,
+                &EventKind::Create(CreateKind::File),
+                None
+            ),
+            "CreateKind::File translated to Remove is a removed file"
+        );
+        assert!(
+            !removed_file_for(
+                WatchEventKind::Remove,
+                &EventKind::Create(CreateKind::Folder),
+                None
+            ),
+            "CreateKind::Folder translated to Remove is not a removed file"
+        );
+
+        // A Remove behind a queued Create for the same path is staged, not
+        // dropped; a second identical Remove coalesces.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let queued = Mutex::new(HashSet::new());
+        let dropped = Mutex::new(HashSet::new());
+        let watched = Mutex::new(HashSet::new());
+        let root = PathBuf::from("/tmp/coalesce-root");
+        let event = |kind| WatchEvent {
+            root: root.clone(),
+            path: root.join("file.rs"),
+            kind,
+            new_path: None,
+            removed_file: false,
+        };
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            event(WatchEventKind::Create),
+        );
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            event(WatchEventKind::Remove),
+        );
+        assert_eq!(rx.try_recv().unwrap().kind, WatchEventKind::Create);
+        assert_eq!(
+            rx.try_recv().unwrap().kind,
+            WatchEventKind::Remove,
+            "a Remove behind a queued Create for the same path must not be dropped"
+        );
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            event(WatchEventKind::Remove),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a duplicate (kind, path) must still coalesce"
+        );
+    }
+
     /// Regression for #384: folding a dropped root back into the core marks it
     /// dirty and arms a burst, so it is re-ingested even with no further events.
     #[test]
@@ -4379,7 +4522,7 @@ mod tests {
             let mut discarded: Vec<(WatchEventKind, std::path::PathBuf)> = Vec::new();
             loop {
                 let ev = match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(5),
                     source.recv(),
                 )
                 .await

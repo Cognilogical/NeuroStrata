@@ -2184,6 +2184,45 @@ test_ci_caches_are_pinned_and_scoped() {
     [ "$release_macos_wrapper_line" -lt "$release_build_line" ] \
         || { echo "release.yml build job must disable RUSTC_WRAPPER in the macOS-conditional step before cargo build (wrapper line $release_macos_wrapper_line, build line $release_build_line)" >&2; return 1; }
 
+    # PR CI no longer runs macOS; release.yml is the sole place darwin-arm64
+    # is verified. The macos-15 leg must run the gating release binary suite
+    # after the wrapper is disabled, with no continue-on-error escape hatch,
+    # and must upload the macOS receipt.
+    local release_macos_test_line release_macos_test_continue release_macos_receipt_line
+    release_macos_test_line=$(printf '%s\n' "$release_build_job" | awk '
+        /^      - / {
+            if (in_step && has_if_macos && has_cargo_test && has_bin) { print step_line; found=1; exit }
+            in_step=1; has_if_macos=0; has_cargo_test=0; has_bin=0; step_line=NR
+        }
+        in_step && /^[[:space:]]*if:.*startsWith\(matrix\.os/ && /macos/ { has_if_macos=1 }
+        in_step && /cargo test/ { has_cargo_test=1 }
+        in_step && /--bin neurostrata-mcp/ { has_bin=1 }
+        END { if (!found && in_step && has_if_macos && has_cargo_test && has_bin) print step_line }
+    ' | head -1)
+    [ -n "$release_macos_test_line" ] \
+        || { echo "release.yml build job must contain a macOS-conditional step whose run executes cargo test with --bin neurostrata-mcp" >&2; return 1; }
+    [ "$release_macos_test_line" -gt "$release_macos_wrapper_line" ] \
+        || { echo "release.yml build job must run the macOS gating tests after disabling RUSTC_WRAPPER (test line $release_macos_test_line, wrapper line $release_macos_wrapper_line)" >&2; return 1; }
+    release_macos_test_continue=$(printf '%s\n' "$release_build_job" | awk -v start="$release_macos_test_line" '
+        NR < start { next }
+        NR > start && /^      - / { exit }
+        /continue-on-error:[[:space:]]*true/ { print NR; exit }
+    ' | head -1)
+    [ -z "$release_macos_test_continue" ] \
+        || { echo "release.yml macOS gating test step must not carry continue-on-error: true (line $release_macos_test_continue)" >&2; return 1; }
+    release_macos_receipt_line=$(printf '%s\n' "$release_build_job" | awk '
+        /^      - / {
+            if (in_step && has_if_macos && has_upload && has_receipt) { print step_line; found=1; exit }
+            in_step=1; has_if_macos=0; has_upload=0; has_receipt=0; step_line=NR
+        }
+        in_step && /^[[:space:]]*if:.*startsWith\(matrix\.os/ && /macos/ { has_if_macos=1 }
+        in_step && /uses:[[:space:]]*actions\/upload-artifact@/ { has_upload=1 }
+        in_step && /test-receipt-macos\.txt/ { has_receipt=1 }
+        END { if (!found && in_step && has_if_macos && has_upload && has_receipt) print step_line }
+    ' | head -1)
+    [ -n "$release_macos_receipt_line" ] \
+        || { echo "release.yml build job must contain a macOS-conditional step that uploads test-receipt-macos.txt via actions/upload-artifact" >&2; return 1; }
+
     return 0
 }
 
