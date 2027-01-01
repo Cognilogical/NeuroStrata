@@ -3119,9 +3119,13 @@ export function parseGuardValidate(text) {
     const rule_ids = Array.isArray(body.rule_ids_triggered)
         ? body.rule_ids_triggered.map((id) => String(id))
         : [];
-    const rejecting = bucket === 'DeterministicReject' || bucket === 'SandboxReject';
+    const passBuckets = new Set([
+        'SandboxPassHighFidelity',
+        'SandboxPassLowFidelity',
+        'ApprovedFailOpen'
+    ]);
     return {
-        verdict: rejecting ? 'reject' : 'pass',
+        verdict: passBuckets.has(bucket) ? 'pass' : 'reject',
         bucket,
         reasons,
         constraints,

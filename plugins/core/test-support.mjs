@@ -239,7 +239,7 @@ function createMockDaemonServer({
                 {
                   type: 'text',
                   text: JSON.stringify({
-                    verdict: { bucket: 'Pass' },
+                    verdict: { bucket: 'SandboxPassHighFidelity' },
                     rule_ids_triggered: []
                   })
                 }
