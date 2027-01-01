@@ -1692,3 +1692,378 @@ Stale: root pin `0.3` was recorded here.
         "a stale duplicate action table must not satisfy the gate"
     );
 }
+
+const ISSUE_1068_SPEC: &str =
+    "docs/superpowers/specs/2026-12-29-issue-1068-dependabot-consolidation-spec.md";
+
+#[test]
+fn issue_1068_group_a_compatible_cargo_updates_are_locked() {
+    let lock = cargo_lock();
+    let single_version_targets = [
+        ("fastembed", "7.8.2"),
+        ("tracing", "0.1.45"),
+        ("tracing-subscriber", "0.3.24"),
+        ("chrono", "0.4.46"),
+        ("tree-sitter", "0.27.3"),
+        ("libc", "0.2.192"),
+        ("tar", "0.4.47"),
+        ("notify", "9.0.1"),
+    ];
+    for (name, target) in single_version_targets {
+        let versions = locked_versions(&lock, name);
+        assert_eq!(
+            versions, [target],
+            "Cargo.lock resolves {name} at {versions:?}; issue #1068 Group A requires {name} at exactly {target} with no duplicate version"
+        );
+    }
+
+    let mut rand = locked_versions(&lock, "rand");
+    rand.sort();
+    assert_eq!(
+        rand,
+        ["0.10.5", "0.8.8", "0.9.5"],
+        "issue #1068 Group A moves only rand 0.10.4 -> 0.10.5; 0.8.8 and 0.9.5 must remain"
+    );
+
+    let mut thiserror = locked_versions(&lock, "thiserror");
+    thiserror.sort();
+    assert_eq!(
+        thiserror,
+        ["1.0.69", "2.0.24"],
+        "issue #1068 Group A moves only the thiserror 2.x line to 2.0.24; 1.0.69 must remain"
+    );
+
+    let mut thiserror_impl = locked_versions(&lock, "thiserror-impl");
+    thiserror_impl.sort();
+    assert_eq!(
+        thiserror_impl,
+        ["1.0.69", "2.0.24"],
+        "issue #1068 Group A resolves thiserror-impl 2.0.24 alongside thiserror 2.0.24; 1.0.69 must remain"
+    );
+}
+
+#[test]
+fn issue_1068_group_b_rudof_family_is_at_0_3_53() {
+    let lock = cargo_lock();
+    for name in [
+        "rudof_rdf",
+        "rudof_iri",
+        "shacl",
+        "shex_ast",
+        "shex_validation",
+        "mie",
+        "prefixmap",
+        "rbe",
+        "rudof_config",
+        "rudof_typing",
+        "rudof_viz",
+        "shape_path",
+        "rudof_rdf_sink",
+        "sparql_service",
+    ] {
+        let versions = locked_versions(&lock, name);
+        assert_eq!(
+            versions, ["0.3.53"],
+            "Cargo.lock resolves {name} at {versions:?}; issue #1068 Group B requires all five direct and nine transitive rudof-family crates at exactly 0.3.53"
+        );
+    }
+}
+
+#[test]
+fn issue_1068_group_d_plugin_node_types_are_at_26_6_12() {
+    for directory in ["plugins/claude", "plugins/kiro", "plugins/openclaw"] {
+        let lock_raw = read_relative(&format!("{directory}/package-lock.json"));
+        let lock: serde_json::Value = serde_json::from_str(&lock_raw)
+            .unwrap_or_else(|error| panic!("parse {directory}/package-lock.json: {error}"));
+        let packages = lock
+            .get("packages")
+            .and_then(|value| value.as_object())
+            .unwrap_or_else(|| panic!("{directory}/package-lock.json has no packages object"));
+
+        let node_types = packages
+            .get("node_modules/@types/node")
+            .and_then(|entry| entry.get("version"))
+            .and_then(|version| version.as_str())
+            .unwrap_or_else(|| {
+                panic!("{directory}/package-lock.json has no node_modules/@types/node version")
+            });
+        assert_eq!(
+            node_types, "26.6.12",
+            "{directory}/package-lock.json locks @types/node {node_types}; issue #1068 Group D requires 26.6.12"
+        );
+
+        let typescript = packages
+            .get("node_modules/typescript")
+            .and_then(|entry| entry.get("version"))
+            .and_then(|version| version.as_str())
+            .unwrap_or_else(|| {
+                panic!("{directory}/package-lock.json has no node_modules/typescript version")
+            });
+        assert_eq!(
+            typescript, "6.0.3",
+            "{directory}/package-lock.json locks TypeScript {typescript}; issue #1068 keeps TypeScript 6.0.3"
+        );
+
+        let manifest_raw = read_relative(&format!("{directory}/package.json"));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_raw)
+            .unwrap_or_else(|error| panic!("parse {directory}/package.json: {error}"));
+        let requirement = manifest
+            .get("devDependencies")
+            .and_then(|dependencies| dependencies.get("@types/node"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_else(|| {
+                panic!("{directory}/package.json has no devDependencies @types/node requirement")
+            });
+        assert_eq!(
+            requirement, "^26.6.6",
+            "{directory}/package.json declares @types/node {requirement}; issue #1068 Group D is lockfile-only and keeps ^26.6.6"
+        );
+    }
+}
+
+#[test]
+fn issue_1068_guarded_upgrades_stay_deferred() {
+    let lock = cargo_lock();
+    let guards = [
+        ("zstd", "0.14.4"),
+        ("zstd-safe", "8.3.0"),
+        ("zstd-sys", "2.1.3+zstd.1.5.7"),
+        ("openssl", "0.10.82"),
+        ("openssl-sys", "0.9.118"),
+        ("openssl-src", "300.6.1+3.6.3"),
+        ("lbug", "0.24.1"),
+        ("tokio", "1.54.1"),
+    ];
+    for (name, expected) in guards {
+        let versions = locked_versions(&lock, name);
+        assert_eq!(
+            versions, [expected],
+            "Cargo.lock resolves {name} at {versions:?}; issue #1068 keeps {name} at exactly {expected} (zstd/lbug match, OpenSSL 3.6 line, and #1031 tokio untouched)"
+        );
+    }
+}
+
+#[test]
+fn issue_1068_disposition_record_names_all_groups() {
+    assert!(
+        committed_files().iter().any(|path| path == ISSUE_1068_SPEC),
+        "decision record {ISSUE_1068_SPEC} is missing from HEAD; issue #1068 requires a committed dated record"
+    );
+    let document = read_relative(ISSUE_1068_SPEC);
+
+    for group in ["Group A", "Group B", "Group C", "Group D"] {
+        assert!(
+            document
+                .lines()
+                .any(|line| line.starts_with("## ") && line.contains(group)),
+            "decision record {ISSUE_1068_SPEC} has no section heading for {group}"
+        );
+    }
+    for section in [
+        "TypeScript 7.x divergence",
+        "Already-current crates",
+        "Excluded: #1031 tokio",
+        "Guard invariants",
+        "Acceptance criteria",
+        "Failure witnesses",
+        "Follow-up tracks",
+        "Branch, commit, and PR conventions",
+        "Eval and test evidence requirements",
+        "Final execution record",
+    ] {
+        assert!(
+            document
+                .lines()
+                .any(|line| line.starts_with("## ") && line.contains(section)),
+            "decision record {ISSUE_1068_SPEC} has no section heading for {section:?}"
+        );
+    }
+
+    let tables = markdown_tables(&document);
+    let summary_row = |label: &str| -> Option<String> {
+        tables.iter().flatten().find_map(|row| {
+            let cells = table_cells(row);
+            cells
+                .get(1)
+                .is_some_and(|cell| cell.as_str() == label)
+                .then(|| cells.join(" | "))
+        })
+    };
+    let summaries: [(&str, &[&str]); 6] = [
+        ("Group A", &["**Landed**", "**Deferred**", "zstd", "0.14.6"]),
+        ("Group B", &["**Landed**", "0.3.53"]),
+        ("Group C", &["**Deferred**", "openssl", "0.10.83"]),
+        ("Group D", &["**Landed**", "@types/node", "26.6.12"]),
+        (
+            "TypeScript 7.x divergence",
+            &["**Accepted**", "~6.0.3", "6.0.3"],
+        ),
+        ("#1031 tokio", &["**Excluded**", "1.54.2", "1.54.1"]),
+    ];
+    for (label, facts) in summaries {
+        let row = summary_row(label).unwrap_or_else(|| {
+            panic!("decision record {ISSUE_1068_SPEC} has no summary table row for {label}")
+        });
+        for fact in facts.iter().copied() {
+            assert!(
+                row.contains(fact),
+                "summary row for {label} in {ISSUE_1068_SPEC} does not record {fact:?}"
+            );
+        }
+    }
+
+    let pending_cargo: [(&str, &str); 17] = [
+        ("fastembed", "7.8.2"),
+        ("tracing", "0.1.45"),
+        ("tracing-subscriber", "0.3.24"),
+        ("chrono", "0.4.46"),
+        ("tree-sitter", "0.27.3"),
+        ("libc", "0.2.192"),
+        ("tar", "0.4.47"),
+        ("zstd", "0.14.6"),
+        ("notify", "9.0.1"),
+        ("rand", "0.10.5"),
+        ("thiserror", "2.0.24"),
+        ("rudof_rdf", "0.3.53"),
+        ("rudof_iri", "0.3.53"),
+        ("shacl", "0.3.53"),
+        ("shex_ast", "0.3.53"),
+        ("shex_validation", "0.3.53"),
+        ("openssl", "0.10.83"),
+    ];
+    for (name, version) in pending_cargo {
+        let paired = tables.iter().flatten().any(|row| {
+            let cells = table_cells(row);
+            cells.iter().any(|cell| cell == name) && cells.iter().any(|cell| cell == version)
+        });
+        assert!(
+            paired,
+            "no decision table in {ISSUE_1068_SPEC} pairs pending crate {name} with target {version}"
+        );
+    }
+
+    let ontobug_manifest: toml::Value = toml::from_str(&read_relative("crates/ontobug/Cargo.toml"))
+        .expect("parse crates/ontobug/Cargo.toml");
+    let ontobug_dependencies = ontobug_manifest
+        .get("dependencies")
+        .and_then(|value| value.as_table())
+        .expect("crates/ontobug/Cargo.toml has a [dependencies] table");
+    for (name, requirement) in [
+        ("rudof_rdf", "0.3.21"),
+        ("rudof_iri", "0.3.21"),
+        ("shacl", "0.3.42"),
+        ("shex_ast", "0.3.21"),
+        ("shex_validation", "0.3.21"),
+    ] {
+        let manifest_requirement = match ontobug_dependencies.get(name) {
+            Some(toml::Value::String(value)) => value.clone(),
+            Some(toml::Value::Table(table)) => table
+                .get("version")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("crates/ontobug/Cargo.toml {name} has no version"))
+                .to_owned(),
+            other => panic!("crates/ontobug/Cargo.toml has unexpected {name} entry: {other:?}"),
+        };
+        assert_eq!(
+            manifest_requirement, requirement,
+            "crates/ontobug/Cargo.toml requires {name} {manifest_requirement}; the decision record must record {requirement}"
+        );
+        let paired = tables.iter().flatten().any(|row| {
+            let cells = table_cells(row);
+            cells.iter().any(|cell| cell == name)
+                && cells.iter().any(|cell| cell == "crates/ontobug/Cargo.toml")
+                && cells.iter().any(|cell| cell == requirement)
+                && cells.iter().any(|cell| cell == "0.3.53")
+        });
+        assert!(
+            paired,
+            "no decision table in {ISSUE_1068_SPEC} pairs {name} with manifest crates/ontobug/Cargo.toml requirement {requirement} and target 0.3.53"
+        );
+    }
+
+    for plugin in ["plugins/claude", "plugins/kiro", "plugins/openclaw"] {
+        let paired = tables.iter().flatten().any(|row| {
+            let cells = table_cells(row);
+            cells.iter().any(|cell| cell == plugin)
+                && cells.iter().any(|cell| cell == "@types/node")
+                && cells.iter().any(|cell| cell == "^26.6.6")
+                && cells.iter().any(|cell| cell == "26.6.12")
+        });
+        assert!(
+            paired,
+            "no decision table in {ISSUE_1068_SPEC} pairs {plugin} with @types/node ^26.6.6 -> 26.6.12"
+        );
+    }
+
+    let already_current: [(&str, &str); 9] = [
+        ("clap", "4.6.10"),
+        ("serde", "1.0.230"),
+        ("serde_json", "1.0.157"),
+        ("anyhow", "1.0.105"),
+        ("toml", "1.2.3+spec-1.1.0"),
+        ("uuid", "1.29.3"),
+        ("ignore", "0.4.35"),
+        ("regex", "1.13.2"),
+        ("reasonable", "0.5.0-a2"),
+    ];
+    for (name, version) in already_current {
+        let paired = tables.iter().flatten().any(|row| {
+            let cells = table_cells(row);
+            cells.iter().any(|cell| cell == name)
+                && cells.iter().any(|cell| cell == version)
+                && cells.iter().any(|cell| cell == "**No action**")
+        });
+        assert!(
+            paired,
+            "no decision table in {ISSUE_1068_SPEC} records {name} {version} as already-current with no action"
+        );
+    }
+
+    for guard in [
+        "zstd 0.14.4",
+        "zstd-safe 8.3.0",
+        "zstd-sys 2.1.3+zstd.1.5.7",
+        "openssl 0.10.82",
+        "openssl-sys 0.9.118",
+        "openssl-src 300.6.1+3.6.3",
+        "lbug 0.24.1",
+        "tokio 1.54.1",
+    ] {
+        assert!(
+            document.contains(guard),
+            "decision record {ISSUE_1068_SPEC} is missing guard invariant {guard:?}"
+        );
+    }
+    for explanation in [
+        "zstd-safe ^8.5.0",
+        "zstd-sys ^2.2.1",
+        "zstd 1.6.0",
+        "scripts/check-zstd-match.py",
+        "openssl-src 3.6.3",
+        "OpenSSL 4.1",
+        "OpenSSL 4.1 cross-platform evaluation",
+        "next `lbug` upgrade",
+    ] {
+        assert!(
+            document.contains(explanation),
+            "decision record {ISSUE_1068_SPEC} is missing required explanation {explanation:?}"
+        );
+    }
+
+    for test_name in [
+        "issue_1068_group_a_compatible_cargo_updates_are_locked",
+        "issue_1068_group_b_rudof_family_is_at_0_3_53",
+        "issue_1068_group_d_plugin_node_types_are_at_26_6_12",
+        "issue_1068_guarded_upgrades_stay_deferred",
+        "issue_1068_disposition_record_names_all_groups",
+    ] {
+        assert!(
+            document.contains(test_name),
+            "decision record {ISSUE_1068_SPEC} does not name eval test {test_name}"
+        );
+    }
+    assert!(
+        document.contains("dependency-issue-1068"),
+        "decision record {ISSUE_1068_SPEC} does not name the dependency-issue-1068 eval suite"
+    );
+}

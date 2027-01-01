@@ -1045,6 +1045,21 @@
         "ignored": 0
       }
     },
+    "dependency-issue-1068": {
+      "commands": [
+        "cargo test --locked --test dependency_tracked_upgrades issue_1068_ -- --test-threads=1"
+      ],
+      "tests": [
+        "issue_1068_group_a_compatible_cargo_updates_are_locked",
+        "issue_1068_group_b_rudof_family_is_at_0_3_53",
+        "issue_1068_group_d_plugin_node_types_are_at_26_6_12",
+        "issue_1068_guarded_upgrades_stay_deferred",
+        "issue_1068_disposition_record_names_all_groups"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
     "vector-store-split": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::migration::alias_publication::a_staging_marker_appearing_after_alias_resolution_keeps_the_scoped_id -- --exact --test-threads=1",
