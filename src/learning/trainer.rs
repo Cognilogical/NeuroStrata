@@ -475,8 +475,11 @@ fn copy_bundle_to_root_cache(cand_bundle: &Path, root_cache: &Path) -> Result<()
     ];
     static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    if !cand_bundle.exists() {
-        return Ok(());
+    if !cand_bundle.is_dir() {
+        return Err(anyhow!(
+            "candidate bundle directory {} does not exist",
+            cand_bundle.display()
+        ));
     }
 
     for name in BUNDLE_FILES {
@@ -1039,6 +1042,15 @@ mod tests {
     use crate::laya::builtin_onnx_model_bytes;
     use std::path::PathBuf;
 
+    fn seed_candidate_bundle(model_cache: &std::path::Path, version: &str) {
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(cand_bundle.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("calibration.json"), b"{}").unwrap();
+        std::fs::write(cand_bundle.join("tokenizer.json"), b"{}").unwrap();
+    }
+
     #[test]
     fn temperature_fit_probability_clamps_saturated_logits() {
         // A saturated logit would hand the fitter an exact 0/1 target; pin the
@@ -1115,11 +1127,13 @@ mod tests {
     fn promote_normalizes_whitespace_version() {
         let normalized = normalize_version("  v-trimmed  ");
         assert_eq!(normalized, "v-trimmed");
+        let tmp = tempfile::tempdir().unwrap();
+        seed_candidate_bundle(tmp.path(), "v-trimmed");
         let mut manifest = ActiveManifest::default();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
             laya_train: PathBuf::from("laya-train"),
-            model_cache: PathBuf::from(".cache/laya"),
+            model_cache: tmp.path().to_path_buf(),
         }));
         t.promote(&mut manifest, &normalized, 0.9).unwrap();
         // The provider trims the manifest identity, so active_version must be
@@ -1422,11 +1436,13 @@ mod tests {
 
     #[test]
     fn promote_requires_real_quality_score() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_candidate_bundle(tmp.path(), "v1");
         let mut manifest = ActiveManifest::default();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
             laya_train: PathBuf::from("laya-train"),
-            model_cache: PathBuf::from(".cache/laya"),
+            model_cache: tmp.path().to_path_buf(),
         }));
         assert!(t.promote(&mut manifest, &"v1".to_string(), 0.8).is_ok());
         assert_eq!(manifest.active_version.as_ref().unwrap(), "v1");
@@ -1438,6 +1454,8 @@ mod tests {
 
     #[test]
     fn rollback_preserves_previous() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_candidate_bundle(tmp.path(), "prev");
         let mut manifest = ActiveManifest {
             active_version: Some("good".to_string()),
             previous_good_version: Some("prev".to_string()),
@@ -1446,10 +1464,85 @@ mod tests {
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
             laya_train: PathBuf::from("laya-train"),
-            model_cache: PathBuf::from(".cache/laya"),
+            model_cache: tmp.path().to_path_buf(),
         }));
         t.rollback(&mut manifest).unwrap();
         assert_eq!(manifest.active_version.as_ref().unwrap(), "prev");
+    }
+
+    #[test]
+    fn promote_and_rollback_reject_missing_candidate_bundle_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: tmp.path().to_path_buf(),
+        }));
+
+        let mut promote_manifest = ActiveManifest {
+            active_version: Some("active".to_string()),
+            previous_good_version: Some("prev".to_string()),
+            candidate_version: Some("missing".to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let promote_before = promote_manifest.clone();
+        let promote_err = t
+            .promote(&mut promote_manifest, &"missing".to_string(), 0.9)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            promote_err.contains("candidate bundle directory"),
+            "{promote_err}"
+        );
+        assert!(promote_err.contains("missing"), "{promote_err}");
+        assert_eq!(
+            promote_manifest.active_version,
+            promote_before.active_version
+        );
+        assert_eq!(
+            promote_manifest.previous_good_version,
+            promote_before.previous_good_version
+        );
+        assert_eq!(
+            promote_manifest.candidate_version,
+            promote_before.candidate_version
+        );
+        assert_eq!(
+            promote_manifest.shadow_version,
+            promote_before.shadow_version
+        );
+
+        let mut rollback_manifest = ActiveManifest {
+            active_version: Some("broken".to_string()),
+            previous_good_version: Some("missing".to_string()),
+            candidate_version: Some("cand".to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let rollback_before = rollback_manifest.clone();
+        let rollback_err = t.rollback(&mut rollback_manifest).unwrap_err().to_string();
+        assert!(
+            rollback_err.contains("candidate bundle directory"),
+            "{rollback_err}"
+        );
+        assert!(rollback_err.contains("missing"), "{rollback_err}");
+        assert_eq!(
+            rollback_manifest.active_version,
+            rollback_before.active_version
+        );
+        assert_eq!(
+            rollback_manifest.previous_good_version,
+            rollback_before.previous_good_version
+        );
+        assert_eq!(
+            rollback_manifest.candidate_version,
+            rollback_before.candidate_version
+        );
+        assert_eq!(
+            rollback_manifest.shadow_version,
+            rollback_before.shadow_version
+        );
     }
 
     #[test]

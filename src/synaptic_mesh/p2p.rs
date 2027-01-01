@@ -68,6 +68,7 @@ enum WireMessage {
     },
     LeaseCommitAck {
         request_id: u64,
+        verdict: LeaseVerdict,
     },
     CatchupRequest {
         request_id: u64,
@@ -97,6 +98,20 @@ pub struct P2pMeshTransport {
 }
 
 impl P2pMeshTransport {
+    fn pick_stronger(prev: Option<TaskLease>, cand: TaskLease) -> Option<TaskLease> {
+        Some(match prev {
+            None => cand,
+            Some(prev) => {
+                if (cand.lamport_ts, &cand.holder_node_id) < (prev.lamport_ts, &prev.holder_node_id)
+                {
+                    cand
+                } else {
+                    prev
+                }
+            }
+        })
+    }
+
     /// Bind a local TCP listener on `bind_addr` and spawn the inbound accept loop.
     pub async fn bind(
         bind_addr: &str,
@@ -351,8 +366,11 @@ impl P2pMeshTransport {
                         lease,
                         now_ms,
                     } => {
-                        let _ = self.arbitrate_lease_local(&lease, now_ms)?;
-                        let reply = WireMessage::LeaseCommitAck { request_id };
+                        let verdict = self.arbitrate_lease_local(&lease, now_ms)?;
+                        let reply = WireMessage::LeaseCommitAck {
+                            request_id,
+                            verdict,
+                        };
                         self.write_rpc_packet(stream, &reply).await?;
                     }
                     WireMessage::CatchupRequest { request_id, hello } => {
@@ -505,7 +523,7 @@ impl P2pMeshTransport {
         peer_addr: &str,
         lease: &TaskLease,
         now_ms: i64,
-    ) -> Result<(), MeshTransportError> {
+    ) -> Result<LeaseVerdict, MeshTransportError> {
         let request_id = self.request_id_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let request = WireMessage::LeaseCommit {
             request_id,
@@ -515,7 +533,10 @@ impl P2pMeshTransport {
         let mut stream = connect_rpc_stream(peer_addr).await?;
         self.write_rpc_packet(&mut stream, &request).await?;
         match self.read_rpc_packet(&mut stream).await? {
-            WireMessage::LeaseCommitAck { request_id: rid } if rid == request_id => Ok(()),
+            WireMessage::LeaseCommitAck {
+                request_id: rid,
+                verdict,
+            } if rid == request_id => Ok(verdict),
             _ => Err(MeshTransportError::Io(format!(
                 "unexpected mesh wire reply to lease commit {request_id} from {peer_addr}"
             ))),
@@ -726,36 +747,42 @@ impl MeshTransport for P2pMeshTransport {
                 MeshTransportError::Io(format!("lease arbitration RPC to {addr} failed: {e}"))
             })?;
             if let LeaseVerdict::HeldByPeer(held) = verdict {
-                strongest_held = Some(match strongest_held {
-                    None => held,
-                    Some(prev) => {
-                        if (held.lamport_ts, &held.holder_node_id)
-                            < (prev.lamport_ts, &prev.holder_node_id)
-                        {
-                            held
-                        } else {
-                            prev
-                        }
-                    }
-                });
+                strongest_held = Self::pick_stronger(strongest_held, held);
             }
         }
 
         // Phase 2 (Commit): commit the winning lease everywhere.
         let winning = strongest_held.as_ref().unwrap_or(lease).clone();
-        for addr in &peers {
-            self.lease_commit_rpc(addr, &winning, now_ms)
-                .await
-                .map_err(|e| {
-                    MeshTransportError::Io(format!("lease commit RPC to {addr} failed: {e}"))
-                })?;
+        let mut commit_held: Option<TaskLease> = strongest_held.clone();
+        for (committed_peers, addr) in peers.iter().enumerate() {
+            match self.lease_commit_rpc(addr, &winning, now_ms).await {
+                Err(e) => {
+                    return Err(MeshTransportError::Io(format!(
+                        "lease commit RPC to {addr} failed after committing {committed_peers}/{} peer(s): {e}",
+                        peers.len()
+                    )));
+                }
+                Ok(LeaseVerdict::HeldByPeer(held)) => {
+                    commit_held = Self::pick_stronger(commit_held, held);
+                }
+                Ok(LeaseVerdict::Acquired(_)) => {}
+            }
         }
-        let _ = self.arbitrate_lease_local(&winning, now_ms)?;
+        if let LeaseVerdict::HeldByPeer(held) = self.arbitrate_lease_local(&winning, now_ms)? {
+            commit_held = Self::pick_stronger(commit_held, held);
+        }
 
-        match strongest_held {
-            Some(held) => Ok(LeaseVerdict::HeldByPeer(held)),
-            None => Ok(LeaseVerdict::Acquired(lease.clone())),
+        if let Some(held) = commit_held {
+            if strongest_held.as_ref() != Some(&held) {
+                for addr in &peers {
+                    let _ = self.lease_commit_rpc(addr, &held, now_ms).await;
+                }
+                let _ = self.arbitrate_lease_local(&held, now_ms)?;
+                return Ok(LeaseVerdict::HeldByPeer(held));
+            }
+            return Ok(LeaseVerdict::HeldByPeer(held));
         }
+        Ok(LeaseVerdict::Acquired(lease.clone()))
     }
 
     fn status(&self) -> TransportStatus {
@@ -1095,6 +1122,149 @@ mod tests {
                 .cloned()
                 .expect("node must hold winning lease");
             assert_eq!(held, lease_strong);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_p2p_lease_claims_agree_on_single_winner() {
+        // Subcase 1 (deterministic race): pre-install stronger lease_1 on peer node_b.
+        let psk = [0x42u8; 32];
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let outbox_a = Arc::new(Outbox::open(&tmp_a.path().join("a.outbox")).unwrap());
+        let outbox_b = Arc::new(Outbox::open(&tmp_b.path().join("b.outbox")).unwrap());
+        let node_a = P2pMeshTransport::bind("127.0.0.1:0", "m-race".into(), 1, psk, outbox_a)
+            .await
+            .unwrap();
+        let node_b = P2pMeshTransport::bind("127.0.0.1:0", "m-race".into(), 1, psk, outbox_b)
+            .await
+            .unwrap();
+        let b_addr = node_b.local_addr().to_string();
+
+        let now_ms = 1_500_000i64;
+        let lease_1 = TaskLease {
+            task_id: "task-race".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        let lease_2 = TaskLease {
+            task_id: "task-race".into(),
+            holder_node_id: "did:key:z6MkZZZ".into(),
+            session_id: "ses-2".into(),
+            lamport_ts: 2,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+
+        node_b
+            .leases
+            .lock()
+            .unwrap()
+            .insert(lease_1.task_id.clone(), lease_1.clone());
+
+        let verdict = node_a
+            .lease_commit_rpc(&b_addr, &lease_2, now_ms)
+            .await
+            .unwrap();
+        assert!(
+            matches!(verdict, LeaseVerdict::HeldByPeer(ref held) if held == &lease_1),
+            "commit must report stronger existing holder, got {verdict:?}"
+        );
+
+        // Subcase 2 (live concurrency): two concurrent claims share peer node_c.
+        let psk2 = [0x43u8; 32];
+        let tmp_a2 = tempfile::tempdir().unwrap();
+        let tmp_b2 = tempfile::tempdir().unwrap();
+        let tmp_c2 = tempfile::tempdir().unwrap();
+        let outbox_a2 = Arc::new(Outbox::open(&tmp_a2.path().join("a.outbox")).unwrap());
+        let outbox_b2 = Arc::new(Outbox::open(&tmp_b2.path().join("b.outbox")).unwrap());
+        let outbox_c2 = Arc::new(Outbox::open(&tmp_c2.path().join("c.outbox")).unwrap());
+        let node_a2 = P2pMeshTransport::bind("127.0.0.1:0", "m-live".into(), 1, psk2, outbox_a2)
+            .await
+            .unwrap();
+        let node_b2 = P2pMeshTransport::bind("127.0.0.1:0", "m-live".into(), 1, psk2, outbox_b2)
+            .await
+            .unwrap();
+        let node_c2 = P2pMeshTransport::bind("127.0.0.1:0", "m-live".into(), 1, psk2, outbox_c2)
+            .await
+            .unwrap();
+
+        node_a2
+            .connect_peer(&node_c2.local_addr().to_string())
+            .await
+            .unwrap();
+        node_b2
+            .connect_peer(&node_c2.local_addr().to_string())
+            .await
+            .unwrap();
+        node_a2
+            .connect_peer(&node_b2.local_addr().to_string())
+            .await
+            .unwrap();
+        node_b2
+            .connect_peer(&node_a2.local_addr().to_string())
+            .await
+            .unwrap();
+        node_c2
+            .connect_peer(&node_a2.local_addr().to_string())
+            .await
+            .unwrap();
+        node_c2
+            .connect_peer(&node_b2.local_addr().to_string())
+            .await
+            .unwrap();
+
+        let lease_1_live = TaskLease {
+            task_id: "task-live".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        let lease_2_live = TaskLease {
+            task_id: "task-live".into(),
+            holder_node_id: "did:key:z6MkZZZ".into(),
+            session_id: "ses-2".into(),
+            lamport_ts: 2,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+
+        let (r1, r2) = tokio::join!(
+            node_a2.acquire_or_renew_lease(&lease_1_live, now_ms),
+            node_b2.acquire_or_renew_lease(&lease_2_live, now_ms)
+        );
+        let v1 = r1.unwrap();
+        let v2 = r2.unwrap();
+        assert!(
+            !(matches!(v1, LeaseVerdict::Acquired(_)) && matches!(v2, LeaseVerdict::Acquired(_))),
+            "both claimants must not acquire: v1={v1:?} v2={v2:?}"
+        );
+        match (&v1, &v2) {
+            (LeaseVerdict::HeldByPeer(held), LeaseVerdict::Acquired(_))
+            | (LeaseVerdict::Acquired(_), LeaseVerdict::HeldByPeer(held)) => {
+                assert_eq!(held, &lease_1_live);
+            }
+            (LeaseVerdict::HeldByPeer(h1), LeaseVerdict::HeldByPeer(h2)) => {
+                assert_eq!(h1, &lease_1_live);
+                assert_eq!(h2, &lease_1_live);
+            }
+            _ => panic!("unexpected verdicts: v1={v1:?} v2={v2:?}"),
+        }
+
+        for (name, node) in [("a", &node_a2), ("b", &node_b2), ("c", &node_c2)] {
+            let held = node
+                .leases
+                .lock()
+                .unwrap()
+                .get("task-live")
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} must hold lease"));
+            assert_eq!(held, lease_1_live, "{name} converged on wrong lease");
         }
     }
 }
