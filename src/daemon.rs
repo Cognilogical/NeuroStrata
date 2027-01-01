@@ -2951,7 +2951,9 @@ async fn handle_http_sparql(
                     query_str,
                     namespace,
                     host.as_deref(),
-                    None,
+                    headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
                     &config,
                     ladybug,
                 )
@@ -3089,6 +3091,7 @@ async fn handle_http_action(
 
 async fn handle_http_data_connector(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> (
     axum::http::StatusCode,
@@ -3115,9 +3118,14 @@ async fn handle_http_data_connector(
             serde_json::json!({ "ok": false, "error": detail }).to_string(),
         );
     }
-    let body =
-        crate::server::handle_data_connector(&req, state.vector_store.clone(), state.bus.clone())
-            .await;
+    let authenticated = request_authenticated_principal(&headers);
+    let body = crate::server::handle_data_connector_with_auth(
+        &req,
+        &authenticated,
+        state.vector_store.clone(),
+        state.bus.clone(),
+    )
+    .await;
     (
         axum::http::StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -3131,6 +3139,7 @@ async fn handle_http_data_connector(
 /// configured allowlist BEFORE any filesystem access (Task 2 re-file / J6).
 async fn handle_http_vault_sync(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> Result<
     ([(axum::http::header::HeaderName, &'static str); 1], String),
@@ -3151,8 +3160,10 @@ async fn handle_http_vault_sync(
     if let Some(output_dir) = req.get("output_dir").and_then(|v| v.as_str()) {
         let _ = caller_path_refusal(&state, output_dir)?;
     }
-    let body = crate::vault_ld::vault_sync::handle_vault_sync(
+    let authenticated = request_authenticated_principal(&headers);
+    let body = crate::vault_ld::vault_sync::handle_vault_sync_with_auth(
         &req,
+        &authenticated,
         state.vector_store.clone(),
         state.embedder.clone(),
         Some(state.startup_root.clone()),
@@ -3348,6 +3359,19 @@ async fn handle_http_learning_control(
     clippy::cloned_ref_to_slice_refs
 )]
 mod tests {
+    #[test]
+    fn handle_http_sparql_forwards_authorization_header_value() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer federated-token".parse().unwrap(),
+        );
+        let forwarded = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(forwarded, Some("Bearer federated-token"));
+    }
+
     /// #748: recovery loop must stay armed after a clean pass so a completion
     /// whose emit fails later is replayed without a daemon restart.
     #[tokio::test(flavor = "multi_thread")]
