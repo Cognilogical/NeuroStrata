@@ -159,7 +159,7 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
   test('agent_end invokes Stop hook and working-set turn boundary cleanly', async () => {
     const daemon = await startMockDaemon((rpc) => {
       if (rpc?.params?.name === 'neurostrata_guard_validate') {
-        return textRpc({ verdict: { bucket: 'DeterministicAllow' } })
+        return textRpc({ verdict: { bucket: 'SandboxPassHighFidelity' } })
       }
       return textRpc({ ok: true })
     })
