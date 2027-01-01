@@ -12,9 +12,11 @@
 //!   `(lamport_ts, holder_node_id)`.
 //! - Phase 2 (Commit) requires a matching active prepare on every
 //!   participant. The first `HeldByPeer` / `Contended` / `NotPrepared` / RPC
-//!   failure aborts every already-committed participant (restoring its
-//!   previous lease) plus every not-yet-contacted participant's prepare, and
-//!   fails closed.
+//!   failure aborts every already-committed participant (popping only the
+//!   failing proposal's own stack entries), every not-yet-contacted
+//!   participant's prepare, and best-effort aborts the failing participant
+//!   itself, and fails closed (a still-unreachable failing peer falls back to
+//!   TTL expiry and later reconcile).
 //!
 //! Beside plain [`MeshFrame`] traffic the encrypted stream carries a tagged
 //! RPC envelope ([`WireMessage`]): lease arbitration and catch-up now run a
@@ -60,9 +62,12 @@ const CATCHUP_CHUNK_BYTES: usize = MAX_MESH_FRAME_BYTES - 2048;
 
 /// How long a prepare reservation survives without its commit (rollback by
 /// expiry; the committer's abort path is the primary cleanup).
-const LEASE_PREPARE_TTL_MS: i64 = 15_000;
+const LEASE_PREPARE_TTL_MS: i64 = 2_000;
 /// How many times a `Contended` 2PC attempt retries before failing closed.
-const MAX_LEASE_CONTENTION_RETRIES: usize = 12;
+const MAX_LEASE_CONTENTION_RETRIES: usize = 24;
+/// Cap on the per-task committed-lease rollback stack (oldest entries drain
+/// first so the stack stays bounded under repeated renewals).
+const MAX_COMMIT_HISTORY_PER_TASK: usize = 32;
 /// Linear backoff base between contention retries (`BASE * (attempt + 1)`).
 const LEASE_CONTENTION_RETRY_BASE_MS: u64 = 10;
 
@@ -130,13 +135,14 @@ enum LeaseCommitVerdict {
     NotPrepared,
 }
 
-/// Committed lease plus the proposal that installed it and the unexpired
-/// lease it displaced (flat `Option<TaskLease>`, restored on abort).
+/// One committed-lease stack entry: the lease plus the proposal that
+/// installed it. Aborts pop only entries carrying the aborting proposal id,
+/// so a nested reconcile commit never steals the outer proposal's rollback
+/// ownership.
 #[derive(Debug, Clone)]
-struct CommittedLease {
+struct CommittedEntry {
     lease: TaskLease,
     proposal_id: Option<String>,
-    previous_lease: Option<TaskLease>,
 }
 
 /// Phase-1 reservation: only the named proposal may commit it, and only
@@ -148,11 +154,17 @@ struct PreparedLease {
     expires_at_ms: i64,
 }
 
-/// Lease state: committed holders plus outstanding prepare reservations.
+/// Lease state: committed rollback stacks plus outstanding prepare reservations.
 #[derive(Debug, Default)]
 struct LeaseTable {
-    committed: BTreeMap<String, CommittedLease>,
+    committed: BTreeMap<String, Vec<CommittedEntry>>,
     prepared: BTreeMap<String, PreparedLease>,
+    last_noop_commit: BTreeMap<String, (String, TaskLease)>,
+}
+
+/// Active (top-of-stack) committed entry for a task, if the stack is non-empty.
+fn active_committed<'a>(table: &'a LeaseTable, task_id: &str) -> Option<&'a CommittedEntry> {
+    table.committed.get(task_id).and_then(|stack| stack.last())
 }
 
 /// One 2PC participant: this node or a registered peer endpoint.
@@ -531,7 +543,7 @@ impl P2pMeshTransport {
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
         Self::evict_expired_prepares(&mut table, now_ms);
-        if let Some(existing) = table.committed.get(&lease.task_id) {
+        if let Some(existing) = active_committed(&table, &lease.task_id) {
             if existing.lease.expires_at_ms > now_ms
                 && existing.lease.holder_node_id != lease.holder_node_id
             {
@@ -557,8 +569,9 @@ impl P2pMeshTransport {
 
     /// Phase-2 local decision. Commits only under a matching active prepare;
     /// a different holder's unexpired committed lease is never displaced, and
-    /// a same-holder renewal that moves the `(expires_at_ms, lamport_ts)`
-    /// frontier backwards leaves the existing lease untouched.
+    /// a same-holder renewal that does not move the `(expires_at_ms,
+    /// lamport_ts)` frontier forward leaves the stack untouched (preserving
+    /// the existing `proposal_id` and rollback history).
     fn commit_lease_local(
         &self,
         proposal_id: &str,
@@ -570,7 +583,7 @@ impl P2pMeshTransport {
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
         Self::evict_expired_prepares(&mut table, now_ms);
-        if let Some(existing) = table.committed.get(&lease.task_id) {
+        if let Some(existing) = active_committed(&table, &lease.task_id) {
             if existing.lease.expires_at_ms > now_ms
                 && existing.lease.holder_node_id != lease.holder_node_id
             {
@@ -592,35 +605,82 @@ impl P2pMeshTransport {
             Some(prepared) => {
                 return Ok(LeaseCommitVerdict::Contended(prepared.lease.clone()));
             }
-            None => return Ok(LeaseCommitVerdict::NotPrepared),
-        }
-        if let Some(existing) = table.committed.get(&lease.task_id) {
-            if existing.lease.expires_at_ms > now_ms
-                && existing.lease.holder_node_id == lease.holder_node_id
-                && (existing.lease.expires_at_ms, existing.lease.lamport_ts)
-                    > (lease.expires_at_ms, lease.lamport_ts)
-            {
-                return Ok(LeaseCommitVerdict::Committed(existing.lease.clone()));
+            None => {
+                if let Some(stack) = table.committed.get(&lease.task_id) {
+                    if stack
+                        .iter()
+                        .any(|e| e.proposal_id.as_deref() == Some(proposal_id) && e.lease == *lease)
+                    {
+                        let active = stack
+                            .last()
+                            .map(|e| e.lease.clone())
+                            .unwrap_or_else(|| lease.clone());
+                        return Ok(LeaseCommitVerdict::Committed(active));
+                    }
+                }
+                if table
+                    .last_noop_commit
+                    .get(&lease.task_id)
+                    .is_some_and(|(pid, l)| pid == proposal_id && l == lease)
+                {
+                    if let Some(existing) = active_committed(&table, &lease.task_id) {
+                        if existing.lease.expires_at_ms > now_ms
+                            && existing.lease.holder_node_id == lease.holder_node_id
+                            && (existing.lease.expires_at_ms, existing.lease.lamport_ts)
+                                >= (lease.expires_at_ms, lease.lamport_ts)
+                        {
+                            return Ok(LeaseCommitVerdict::Committed(existing.lease.clone()));
+                        }
+                    }
+                }
+                return Ok(LeaseCommitVerdict::NotPrepared);
             }
         }
-        let previous_lease = table
-            .committed
-            .get(&lease.task_id)
-            .filter(|c| c.lease.expires_at_ms > now_ms)
-            .map(|c| c.lease.clone());
+        if let Some(existing) = active_committed(&table, &lease.task_id) {
+            if existing.lease.expires_at_ms > now_ms
+                && existing.lease.holder_node_id == lease.holder_node_id
+            {
+                if (existing.lease.expires_at_ms, existing.lease.lamport_ts)
+                    >= (lease.expires_at_ms, lease.lamport_ts)
+                {
+                    let held = existing.lease.clone();
+                    table.last_noop_commit.insert(
+                        lease.task_id.clone(),
+                        (proposal_id.to_string(), lease.clone()),
+                    );
+                    return Ok(LeaseCommitVerdict::Committed(held));
+                }
+                let stack = table
+                    .committed
+                    .get_mut(&lease.task_id)
+                    .expect("active committed implies stack exists");
+                stack.retain(|e| e.lease.expires_at_ms > now_ms);
+                stack.push(CommittedEntry {
+                    lease: lease.clone(),
+                    proposal_id: Some(proposal_id.to_string()),
+                });
+                if stack.len() > MAX_COMMIT_HISTORY_PER_TASK {
+                    let drop_n = stack.len() - MAX_COMMIT_HISTORY_PER_TASK;
+                    stack.drain(0..drop_n);
+                }
+                table.last_noop_commit.remove(&lease.task_id);
+                return Ok(LeaseCommitVerdict::Committed(lease.clone()));
+            }
+        }
         table.committed.insert(
             lease.task_id.clone(),
-            CommittedLease {
+            vec![CommittedEntry {
                 lease: lease.clone(),
                 proposal_id: Some(proposal_id.to_string()),
-                previous_lease,
-            },
+            }],
         );
+        table.last_noop_commit.remove(&lease.task_id);
         Ok(LeaseCommitVerdict::Committed(lease.clone()))
     }
 
-    /// Abort path: drop this proposal's prepare reservation, and roll back a
-    /// commit this proposal installed (restoring the lease it displaced).
+    /// Abort path: drop this proposal's prepare reservation, and pop only
+    /// this proposal's entries from the committed rollback stack (nested
+    /// proposals keep their own ownership).
     fn abort_lease_local(
         &self,
         task_id: &str,
@@ -635,24 +695,18 @@ impl P2pMeshTransport {
                 table.prepared.remove(task_id);
             }
         }
-        if table
-            .committed
-            .get(task_id)
-            .and_then(|c| c.proposal_id.as_deref())
-            == Some(proposal_id)
-        {
-            if let Some(committed) = table.committed.remove(task_id) {
-                if let Some(prev) = committed.previous_lease {
-                    table.committed.insert(
-                        task_id.to_string(),
-                        CommittedLease {
-                            lease: prev,
-                            proposal_id: None,
-                            previous_lease: None,
-                        },
-                    );
-                }
+        if let Some(stack) = table.committed.get_mut(task_id) {
+            stack.retain(|e| e.proposal_id.as_deref() != Some(proposal_id));
+            if stack.is_empty() {
+                table.committed.remove(task_id);
             }
+        }
+        if table
+            .last_noop_commit
+            .get(task_id)
+            .is_some_and(|(pid, _)| pid == proposal_id)
+        {
+            table.last_noop_commit.remove(task_id);
         }
         Ok(())
     }
@@ -762,6 +816,31 @@ impl P2pMeshTransport {
         }
     }
 
+    /// True when `peer_addr` names this node's own listener through a
+    /// different spelling (literal self address, the same socket address, or
+    /// a `localhost:<port>` alias for a loopback/unspecified listener).
+    fn is_local_endpoint_alias(&self, peer_addr: &str) -> bool {
+        let trimmed = peer_addr.trim();
+        if trimmed == self.local_addr.to_string() {
+            return true;
+        }
+        if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+            return sa == self.local_addr
+                || (sa.port() == self.local_addr.port()
+                    && self.local_addr.ip().is_unspecified()
+                    && sa.ip().is_loopback());
+        }
+        if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+            if host.eq_ignore_ascii_case("localhost")
+                && port_str.parse::<u16>().ok() == Some(self.local_addr.port())
+                && (self.local_addr.ip().is_loopback() || self.local_addr.ip().is_unspecified())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Every node acquires Phase-1 prepare locks in this identical total
     /// order (deadlock-free): self plus deduplicated peers, sorted by address.
     fn sorted_lease_participants(&self) -> Result<Vec<Participant>, MeshTransportError> {
@@ -774,7 +853,7 @@ impl P2pMeshTransport {
         let mut ordered = BTreeSet::new();
         ordered.insert(self_addr.clone());
         for peer in peers {
-            if peer != self_addr {
+            if peer != self_addr && !self.is_local_endpoint_alias(&peer) {
                 ordered.insert(peer);
             }
         }
@@ -867,12 +946,20 @@ impl P2pMeshTransport {
                     return Ok(TwoPhaseAttempt::Contended(other));
                 }
                 Err(e) => {
-                    let abort_errors = self
+                    let mut abort_errors = self
                         .abort_participants(&prepared_so_far, &lease.task_id, &proposal_id)
                         .await;
+                    abort_errors.extend(
+                        self.abort_participants(
+                            std::slice::from_ref(participant),
+                            &lease.task_id,
+                            &proposal_id,
+                        )
+                        .await,
+                    );
                     if !abort_errors.is_empty() {
                         return Err(MeshTransportError::Io(format!(
-                            "lease prepare RPC to {} failed for task {}: {e}; rollback of {} prepared participant(s) failed: {}",
+                            "lease prepare RPC to {} failed for task {}: {e}; rollback/abort of {} prepared participant(s) + failing peer failed: {}",
                             participant.addr(),
                             lease.task_id,
                             prepared_so_far.len(),
@@ -964,12 +1051,13 @@ impl P2pMeshTransport {
                 }
                 Err(e) => {
                     // The failing peer may have committed before dropping the
-                    // ack, so it is excluded from the rollback set: aborting
-                    // it would spuriously fail the rollback on a dead peer.
-                    // Its own commit (if any) expires via TTL or is reconciled
-                    // by a later round; every other participant is rolled back.
+                    // ack, so it is rolled back best-effort too: its own
+                    // commit (if any) is aborted alongside every other
+                    // participant, and a still-unreachable peer falls back to
+                    // TTL expiry plus a later reconcile.
                     let mut rollback = committed_so_far.clone();
                     rollback.extend(participants[idx + 1..].iter().cloned());
+                    rollback.push(participant.clone());
                     let abort_errors = self
                         .abort_participants(&rollback, &lease.task_id, &proposal_id)
                         .await;
@@ -1009,8 +1097,12 @@ impl P2pMeshTransport {
         held: &TaskLease,
         now_ms: i64,
     ) -> Result<LeaseVerdict, MeshTransportError> {
+        let mut elapsed_ms: i64 = 0;
         for attempt in 0..=MAX_LEASE_CONTENTION_RETRIES {
-            match self.run_lease_two_phase(participants, held, now_ms).await? {
+            match self
+                .run_lease_two_phase(participants, held, now_ms.saturating_add(elapsed_ms))
+                .await?
+            {
                 TwoPhaseAttempt::Committed(committed) => {
                     return Ok(LeaseVerdict::HeldByPeer(committed));
                 }
@@ -1028,10 +1120,9 @@ impl P2pMeshTransport {
                             MAX_LEASE_CONTENTION_RETRIES + 1
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(
-                        LEASE_CONTENTION_RETRY_BASE_MS * (attempt as u64 + 1),
-                    ))
-                    .await;
+                    let delay_ms = LEASE_CONTENTION_RETRY_BASE_MS * (attempt as u64 + 1);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    elapsed_ms = elapsed_ms.saturating_add(delay_ms as i64);
                 }
             }
         }
@@ -1230,9 +1321,10 @@ impl MeshTransport for P2pMeshTransport {
         now_ms: i64,
     ) -> Result<LeaseVerdict, MeshTransportError> {
         let participants = self.sorted_lease_participants()?;
+        let mut elapsed_ms: i64 = 0;
         for attempt in 0..=MAX_LEASE_CONTENTION_RETRIES {
             match self
-                .run_lease_two_phase(&participants, lease, now_ms)
+                .run_lease_two_phase(&participants, lease, now_ms.saturating_add(elapsed_ms))
                 .await?
             {
                 TwoPhaseAttempt::Committed(committed) => {
@@ -1246,14 +1338,17 @@ impl MeshTransport for P2pMeshTransport {
                             MAX_LEASE_CONTENTION_RETRIES + 1
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(
-                        LEASE_CONTENTION_RETRY_BASE_MS * (attempt as u64 + 1),
-                    ))
-                    .await;
+                    let delay_ms = LEASE_CONTENTION_RETRY_BASE_MS * (attempt as u64 + 1);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    elapsed_ms = elapsed_ms.saturating_add(delay_ms as i64);
                 }
                 TwoPhaseAttempt::HeldByPeer(held) => {
                     return self
-                        .reconcile_held_lease(&participants, &held, now_ms)
+                        .reconcile_held_lease(
+                            &participants,
+                            &held,
+                            now_ms.saturating_add(elapsed_ms),
+                        )
                         .await;
                 }
             }
@@ -1270,7 +1365,7 @@ impl MeshTransport for P2pMeshTransport {
         let active_leases = self
             .lease_table
             .lock()
-            .map(|t| t.committed.len())
+            .map(|t| t.committed.values().filter(|s| !s.is_empty()).count())
             .unwrap_or(0);
         TransportStatus {
             peers_connected,
@@ -1309,11 +1404,10 @@ mod tests {
     fn insert_committed(node: &P2pMeshTransport, lease: &TaskLease) {
         node.lease_table.lock().unwrap().committed.insert(
             lease.task_id.clone(),
-            CommittedLease {
+            vec![CommittedEntry {
                 lease: lease.clone(),
                 proposal_id: None,
-                previous_lease: None,
-            },
+            }],
         );
     }
 
@@ -1323,6 +1417,7 @@ mod tests {
             .unwrap()
             .committed
             .get(task_id)
+            .and_then(|stack| stack.last())
             .map(|c| c.lease.clone())
     }
 
@@ -2120,5 +2215,538 @@ mod tests {
         // The failed claimant holds neither a commit nor a leftover prepare.
         assert_eq!(committed_lease(&node_a, "task-recon"), None);
         assert!(!has_prepare(&node_a, "task-recon"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_steal_commit_rollback_ownership_and_nested_renewals_rollback_cleanly(
+    ) {
+        let psk = [0xDDu8; 32];
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("stack.outbox")).unwrap());
+        let node_p = P2pMeshTransport::bind("127.0.0.1:0", "m-stack".into(), 1, psk, outbox)
+            .await
+            .unwrap();
+        let now_ms = 1_500_000i64;
+        let task_id = "task-stack".to_string();
+
+        // (a) P1 prepares+commits lease_a, then a second proposal P_rec
+        // prepares+commits the identical lease (reconcile path). Aborting P1
+        // must NOT steal P_rec's rollback ownership: the commit survives.
+        let lease_a = TaskLease {
+            task_id: task_id.clone(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        assert!(matches!(
+            node_p.prepare_lease_local("P1", &lease_a, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P1", &lease_a, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        assert!(matches!(
+            node_p.prepare_lease_local("P_rec", &lease_a, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        // Idempotent re-commit of the identical lease under the same proposal
+        // also succeeds (never NotPrepared); the equal-lease path leaves the
+        // stack untouched.
+        assert!(matches!(
+            node_p.commit_lease_local("P_rec", &lease_a, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P_rec", &lease_a, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        node_p.abort_lease_local(&task_id, "P_rec").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_id), Some(lease_a.clone()));
+        node_p.abort_lease_local(&task_id, "P1").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_id), None);
+
+        // (b) Nested same-holder renewals: P1 commits L1, P2 commits strictly
+        // stronger L2; aborting P2 pops only L2 (L1 restored), then aborting
+        // P1 empties the stack.
+        let task_id2 = "task-nested".to_string();
+        let l1 = TaskLease {
+            task_id: task_id2.clone(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        let l2 = TaskLease {
+            task_id: task_id2.clone(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 2,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_500_000,
+        };
+        assert!(matches!(
+            node_p.prepare_lease_local("P1", &l1, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P1", &l1, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        assert!(matches!(
+            node_p.prepare_lease_local("P2", &l2, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P2", &l2, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &l2
+        ));
+        node_p.abort_lease_local(&task_id2, "P2").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_id2), Some(l1.clone()));
+        node_p.abort_lease_local(&task_id2, "P1").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_id2), None);
+    }
+
+    #[tokio::test]
+    async fn local_listener_alias_does_not_fail_with_not_prepared() {
+        let psk = [0xEEu8; 32];
+        let tmp_a = tempfile::tempdir().unwrap();
+        let outbox_a = Arc::new(Outbox::open(&tmp_a.path().join("a.outbox")).unwrap());
+        let node_a = P2pMeshTransport::bind("127.0.0.1:0", "m-alias".into(), 1, psk, outbox_a)
+            .await
+            .unwrap();
+        let now_ms = 1_500_000i64;
+        let lease = TaskLease {
+            task_id: "task-alias".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        // A localhost:<port> spelling of our own listener is an alias, so the
+        // 2PC round must not dial it (which would fail with NotPrepared or a
+        // connect error).
+        node_a
+            .peer_addrs
+            .lock()
+            .unwrap()
+            .push(format!("localhost:{}", node_a.local_addr().port()));
+        assert!(matches!(
+            node_a.acquire_or_renew_lease(&lease, now_ms).await.unwrap(),
+            LeaseVerdict::Acquired(_)
+        ));
+
+        // Idempotent same-proposal commits never report NotPrepared.
+        let lease2 = TaskLease {
+            task_id: "task-alias-dup".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        assert!(matches!(
+            node_a.prepare_lease_local("dup-p", &lease2, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_a.commit_lease_local("dup-p", &lease2, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        assert!(matches!(
+            node_a.commit_lease_local("dup-p", &lease2, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+    }
+
+    /// Stateful encrypted mock peer that really commits into its own
+    /// `LeaseTable` on `LeaseCommit` but drops the connection WITHOUT sending
+    /// `LeaseCommitAck` (commit-then-ack-lost). Aborts really roll back. Binds
+    /// on 127.0.0.2 when possible so its address sorts strictly after every
+    /// 127.0.0.1 participant; otherwise retries 127.0.0.1 until it sorts
+    /// after `earlier`.
+    async fn spawn_commit_then_drop_mock(
+        psk: [u8; 32],
+        mesh_id: String,
+        earlier: &[String],
+        table: Arc<Mutex<LeaseTable>>,
+        commits_applied: Arc<AtomicUsize>,
+    ) -> String {
+        async fn encrypt_reply(
+            psk: &[u8; 32],
+            mesh_id: &str,
+            msg: &WireMessage,
+        ) -> Result<Vec<u8>, String> {
+            let plain = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+            let mut nonce = [0u8; GCM_NONCE_LEN];
+            openssl::rand::rand_bytes(&mut nonce).map_err(|e| e.to_string())?;
+            let mut tag = [0u8; GCM_TAG_LEN];
+            let ciphertext = encrypt_aead(
+                Cipher::aes_256_gcm(),
+                psk,
+                Some(&nonce),
+                mesh_id.as_bytes(),
+                &plain,
+                &mut tag,
+            )
+            .map_err(|e| e.to_string())?;
+            let payload_len = (GCM_NONCE_LEN + GCM_TAG_LEN + ciphertext.len()) as u32;
+            let mut packet = Vec::with_capacity(4 + payload_len as usize);
+            packet.extend_from_slice(&payload_len.to_be_bytes());
+            packet.extend_from_slice(&nonce);
+            packet.extend_from_slice(&tag);
+            packet.extend_from_slice(&ciphertext);
+            Ok(packet)
+        }
+
+        async fn serve(
+            mut stream: TcpStream,
+            psk: [u8; 32],
+            mesh_id: String,
+            table: Arc<Mutex<LeaseTable>>,
+            commits_applied: Arc<AtomicUsize>,
+        ) -> Result<(), String> {
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return Ok(());
+                }
+                let payload_len = u32::from_be_bytes(len_buf) as usize;
+                if payload_len > MAX_MESH_FRAME_BYTES + GCM_NONCE_LEN + GCM_TAG_LEN {
+                    return Ok(());
+                }
+                let mut body = vec![0u8; payload_len];
+                if stream.read_exact(&mut body).await.is_err() {
+                    return Ok(());
+                }
+                let nonce = body[..GCM_NONCE_LEN].to_vec();
+                let tag = body[GCM_NONCE_LEN..GCM_NONCE_LEN + GCM_TAG_LEN].to_vec();
+                let ciphertext = body[GCM_NONCE_LEN + GCM_TAG_LEN..].to_vec();
+                let plain = decrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &psk,
+                    Some(&nonce),
+                    mesh_id.as_bytes(),
+                    &ciphertext,
+                    &tag,
+                )
+                .map_err(|e| e.to_string())?;
+                let rpc: WireMessage = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+                match rpc {
+                    WireMessage::LeasePrepare {
+                        request_id,
+                        proposal_id,
+                        lease,
+                        now_ms,
+                    } => {
+                        let verdict = {
+                            let mut guard = table.lock().map_err(|e| e.to_string())?;
+                            let expired: Vec<String> = guard
+                                .prepared
+                                .iter()
+                                .filter(|(_, p)| p.expires_at_ms <= now_ms)
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for key in expired {
+                                guard.prepared.remove(&key);
+                            }
+                            if let Some(existing) = active_committed(&guard, &lease.task_id) {
+                                if existing.lease.expires_at_ms > now_ms
+                                    && existing.lease.holder_node_id != lease.holder_node_id
+                                {
+                                    LeasePrepareVerdict::HeldByPeer(existing.lease.clone())
+                                } else if let Some(prepared) = guard.prepared.get(&lease.task_id) {
+                                    if prepared.proposal_id != proposal_id
+                                        || prepared.lease != lease
+                                    {
+                                        LeasePrepareVerdict::Contended(prepared.lease.clone())
+                                    } else {
+                                        LeasePrepareVerdict::Prepared
+                                    }
+                                } else {
+                                    guard.prepared.insert(
+                                        lease.task_id.clone(),
+                                        PreparedLease {
+                                            proposal_id: proposal_id.clone(),
+                                            lease: lease.clone(),
+                                            expires_at_ms: now_ms
+                                                .saturating_add(LEASE_PREPARE_TTL_MS),
+                                        },
+                                    );
+                                    LeasePrepareVerdict::Prepared
+                                }
+                            } else if let Some(prepared) = guard.prepared.get(&lease.task_id) {
+                                if prepared.proposal_id != proposal_id || prepared.lease != lease {
+                                    LeasePrepareVerdict::Contended(prepared.lease.clone())
+                                } else {
+                                    LeasePrepareVerdict::Prepared
+                                }
+                            } else {
+                                guard.prepared.insert(
+                                    lease.task_id.clone(),
+                                    PreparedLease {
+                                        proposal_id: proposal_id.clone(),
+                                        lease: lease.clone(),
+                                        expires_at_ms: now_ms.saturating_add(LEASE_PREPARE_TTL_MS),
+                                    },
+                                );
+                                LeasePrepareVerdict::Prepared
+                            }
+                        };
+                        let reply = WireMessage::LeasePrepareAck {
+                            request_id,
+                            verdict,
+                        };
+                        let packet = encrypt_reply(&psk, &mesh_id, &reply).await?;
+                        stream.write_all(&packet).await.map_err(|e| e.to_string())?;
+                        stream.flush().await.map_err(|e| e.to_string())?;
+                    }
+                    WireMessage::LeaseCommit {
+                        proposal_id,
+                        lease,
+                        now_ms,
+                        ..
+                    } => {
+                        {
+                            let mut guard = table.lock().map_err(|e| e.to_string())?;
+                            let expired: Vec<String> = guard
+                                .prepared
+                                .iter()
+                                .filter(|(_, p)| p.expires_at_ms <= now_ms)
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for key in expired {
+                                guard.prepared.remove(&key);
+                            }
+                            let prepared_ok = matches!(
+                                guard.prepared.get(&lease.task_id),
+                                Some(p) if p.proposal_id == proposal_id && p.lease == lease
+                            );
+                            if prepared_ok {
+                                guard.prepared.remove(&lease.task_id);
+                                let stack =
+                                    guard.committed.entry(lease.task_id.clone()).or_default();
+                                stack.retain(|e| e.lease.expires_at_ms > now_ms);
+                                stack.push(CommittedEntry {
+                                    lease: lease.clone(),
+                                    proposal_id: Some(proposal_id.clone()),
+                                });
+                                commits_applied.fetch_add(1, Ordering::Relaxed);
+                                if stack.len() > MAX_COMMIT_HISTORY_PER_TASK {
+                                    let drop_n = stack.len() - MAX_COMMIT_HISTORY_PER_TASK;
+                                    stack.drain(0..drop_n);
+                                }
+                            }
+                        }
+                        // Commit-then-ack-lost: drop without answering.
+                        return Ok(());
+                    }
+                    WireMessage::LeaseAbort {
+                        request_id,
+                        task_id,
+                        proposal_id,
+                    } => {
+                        {
+                            let mut guard = table.lock().map_err(|e| e.to_string())?;
+                            if let Some(prepared) = guard.prepared.get(&task_id) {
+                                if prepared.proposal_id == proposal_id {
+                                    guard.prepared.remove(&task_id);
+                                }
+                            }
+                            if let Some(stack) = guard.committed.get_mut(&task_id) {
+                                stack.retain(|e| e.proposal_id.as_deref() != Some(&proposal_id));
+                                if stack.is_empty() {
+                                    guard.committed.remove(&task_id);
+                                }
+                            }
+                        }
+                        let reply = WireMessage::LeaseAbortAck { request_id };
+                        let packet = encrypt_reply(&psk, &mesh_id, &reply).await?;
+                        stream.write_all(&packet).await.map_err(|e| e.to_string())?;
+                        stream.flush().await.map_err(|e| e.to_string())?;
+                    }
+                    _ => return Ok(()),
+                }
+            }
+        }
+
+        let mut chosen = None;
+        if let Ok(listener) = TcpListener::bind("127.0.0.2:0").await {
+            let addr = listener.local_addr().unwrap().to_string();
+            if earlier.iter().all(|e| addr > *e) {
+                chosen = Some((listener, addr));
+            }
+        }
+        if chosen.is_none() {
+            for _ in 0..32 {
+                if let Ok(listener) = TcpListener::bind("127.0.0.1:0").await {
+                    let addr = listener.local_addr().unwrap().to_string();
+                    if earlier.iter().all(|e| addr > *e) {
+                        chosen = Some((listener, addr));
+                        break;
+                    }
+                }
+            }
+        }
+        let (listener, addr) = chosen.unwrap_or_else(|| {
+            panic!("cannot bind commit-then-drop mock peer sorting after {earlier:?}")
+        });
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let psk = psk;
+                let mesh_id = mesh_id.clone();
+                let table = table.clone();
+                let commits_applied = commits_applied.clone();
+                tokio::spawn(async move {
+                    let _ = serve(stream, psk, mesh_id, table, commits_applied).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn mid_commit_ack_lost_after_peer_commit_rolls_back_failing_peer() {
+        let psk = [0xBDu8; 32];
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let outbox_a = Arc::new(Outbox::open(&tmp_a.path().join("a.outbox")).unwrap());
+        let outbox_b = Arc::new(Outbox::open(&tmp_b.path().join("b.outbox")).unwrap());
+
+        let node_a = P2pMeshTransport::bind("127.0.0.1:0", "m-acklost".into(), 1, psk, outbox_a)
+            .await
+            .unwrap();
+        let node_b = P2pMeshTransport::bind("127.0.0.1:0", "m-acklost".into(), 1, psk, outbox_b)
+            .await
+            .unwrap();
+
+        let a_addr = node_a.local_addr().to_string();
+        let b_addr = node_b.local_addr().to_string();
+        let mock_table: Arc<Mutex<LeaseTable>> = Arc::new(Mutex::new(LeaseTable::default()));
+        let commits_applied = Arc::new(AtomicUsize::new(0));
+        let mock_addr = spawn_commit_then_drop_mock(
+            psk,
+            "m-acklost".into(),
+            &[a_addr.clone(), b_addr.clone()],
+            mock_table.clone(),
+            commits_applied.clone(),
+        )
+        .await;
+        assert!(
+            mock_addr > a_addr && mock_addr > b_addr,
+            "mock {mock_addr} must sort after real participants {a_addr}, {b_addr}"
+        );
+
+        node_a.connect_peer(&b_addr).await.unwrap();
+        node_a.connect_peer(&mock_addr).await.unwrap();
+
+        let now_ms = 1_500_000i64;
+        let lease = TaskLease {
+            task_id: "task-acklost".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+
+        let err = node_a
+            .acquire_or_renew_lease(&lease, now_ms)
+            .await
+            .expect_err("commit-then-ack-lost must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&mock_addr),
+            "error must name failing peer {mock_addr}: {msg}"
+        );
+        assert!(
+            msg.contains("rolled back"),
+            "error must report rollback: {msg}"
+        );
+
+        assert_eq!(
+            commits_applied.load(Ordering::Relaxed),
+            1,
+            "mock must have applied the commit before dropping the ack"
+        );
+        // Every participant — including the mock that committed before
+        // dropping the ack — rolls back via the best-effort abort.
+        for node in [&node_a, &node_b] {
+            assert_eq!(committed_lease(node, "task-acklost"), None);
+            assert!(!has_prepare(node, "task-acklost"));
+        }
+        let guard = mock_table.lock().unwrap();
+        assert!(
+            guard
+                .committed
+                .get("task-acklost")
+                .is_none_or(|s| s.is_empty()),
+            "mock must have empty committed stack"
+        );
+        assert!(
+            !guard.prepared.contains_key("task-acklost"),
+            "mock must have empty prepare"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_prepare_expires_within_contention_retry_budget() {
+        let psk = [0xBEu8; 32];
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let outbox_a = Arc::new(Outbox::open(&tmp_a.path().join("a.outbox")).unwrap());
+        let outbox_b = Arc::new(Outbox::open(&tmp_b.path().join("b.outbox")).unwrap());
+
+        let node_a = P2pMeshTransport::bind("127.0.0.1:0", "m-ttl".into(), 1, psk, outbox_a)
+            .await
+            .unwrap();
+        let node_b = P2pMeshTransport::bind("127.0.0.1:0", "m-ttl".into(), 1, psk, outbox_b)
+            .await
+            .unwrap();
+
+        node_a
+            .connect_peer(&node_b.local_addr().to_string())
+            .await
+            .unwrap();
+
+        let now_ms = 1_500_000i64;
+        // Orphaned prepare on node_b (never committed/aborted); it expires
+        // after LEASE_PREPARE_TTL_MS (2s), inside the 3s retry budget.
+        let other_lease = TaskLease {
+            task_id: "task-ttl".into(),
+            holder_node_id: "did:key:z6MkZZZ".into(),
+            session_id: "ses-rival".into(),
+            lamport_ts: 9,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        assert!(matches!(
+            node_b.prepare_lease_local("orphan-p", &other_lease, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+
+        let lease = TaskLease {
+            task_id: "task-ttl".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        assert!(matches!(
+            node_a.acquire_or_renew_lease(&lease, now_ms).await.unwrap(),
+            LeaseVerdict::Acquired(_)
+        ));
+        for node in [&node_a, &node_b] {
+            assert_eq!(committed_lease(node, "task-ttl"), Some(lease.clone()));
+            assert!(!has_prepare(node, "task-ttl"));
+        }
     }
 }

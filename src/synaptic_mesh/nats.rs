@@ -875,14 +875,13 @@ impl MeshTransport for NatsMeshTransport {
             ));
         };
 
-        // 2. Deterministic arbitration — the same predicate the P2P transport
-        //    applies per peer (see P2pMeshTransport::acquire_or_renew_lease).
+        // 2. Deterministic arbitration — non-displacing parity with
+        //    P2pMeshTransport::acquire_or_renew_lease: never displace a
+        //    different unexpired holder regardless of tiebreak.
         if let Some(existing) = &existing {
             let expired = existing.expires_at_ms <= now_ms;
             let same_holder = existing.holder_node_id == lease.holder_node_id;
-            let wins_tiebreak = (lease.lamport_ts, &lease.holder_node_id)
-                < (existing.lamport_ts, &existing.holder_node_id);
-            if !(expired || same_holder || wins_tiebreak) {
+            if !(expired || same_holder) {
                 let mut table = self
                     .leases
                     .lock()
@@ -1452,7 +1451,8 @@ mod tests {
             Ok(LeaseVerdict::HeldByPeer(held)) => assert_eq!(held, lease_a),
             other => panic!("expected HeldByPeer, got {other:?}"),
         }
-        // A deterministically stronger tiebreak wins the takeover CAS.
+        // A deterministically stronger tiebreak does NOT displace a live
+        // holder under non-displacing parity with the P2P transport.
         let lease_d = TaskLease {
             task_id: "task-lease-1".into(),
             holder_node_id: "did:key:zAAA".into(),
@@ -1461,10 +1461,10 @@ mod tests {
             ttl_ms: 60_000,
             expires_at_ms: 2_500_000,
         };
-        assert!(matches!(
-            transport.acquire_or_renew_lease(&lease_d, now).await,
-            Ok(LeaseVerdict::Acquired(_))
-        ));
+        match transport.acquire_or_renew_lease(&lease_d, now).await {
+            Ok(LeaseVerdict::HeldByPeer(held)) => assert_eq!(held, lease_a),
+            other => panic!("expected HeldByPeer, got {other:?}"),
+        }
         // An expired lease is fair game for any claimant.
         let lease_g = TaskLease {
             task_id: "task-lease-1".into(),
@@ -1484,7 +1484,7 @@ mod tests {
             let (seq, data) = guard
                 .get("$KV.NEUROMESH_LEASES.task-lease-1")
                 .expect("lease row exists");
-            assert!(*seq >= 4, "CAS must have advanced the stream sequence");
+            assert!(*seq >= 3, "CAS must have advanced the stream sequence");
             let row: TaskLease = serde_json::from_slice(data).unwrap();
             assert_eq!(row, lease_g);
         }
