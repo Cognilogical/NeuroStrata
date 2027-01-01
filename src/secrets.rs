@@ -377,13 +377,13 @@ impl SecretScanner {
             // newline, so ending the chunk at one keeps the whole candidate in
             // the next chunk regardless of its length.
             let mut used_newline = false;
-            if end < text.len() {
-                if let Some(nl) = text[start..end].rfind('\n') {
-                    let candidate = start + nl + 1;
-                    if candidate - start > MAX_SCAN_BYTES / 2 {
-                        end = candidate;
-                        used_newline = true;
-                    }
+            if end < text.len()
+                && let Some(nl) = text[start..end].rfind('\n')
+            {
+                let candidate = start + nl + 1;
+                if candidate - start > MAX_SCAN_BYTES / 2 {
+                    end = candidate;
+                    used_newline = true;
                 }
             }
             if let Some(r) = self.scan_inner(&text[start..end], location) {
@@ -442,10 +442,10 @@ impl SecretScanner {
         // value-side from key=value pairs.
         for mat in self.provider_re.find_iter(text) {
             let candidate = mat.as_str();
-            if let Some(cat) = self.validate_provider_form(candidate) {
-                if !is_placeholder(&candidate.to_ascii_lowercase()) {
-                    return Some((cat, mat.range()));
-                }
+            if let Some(cat) = self.validate_provider_form(candidate)
+                && !is_placeholder(&candidate.to_ascii_lowercase())
+            {
+                return Some((cat, mat.range()));
             }
         }
 
@@ -603,10 +603,10 @@ impl SecretScanner {
         for mat in self.jwt_re.find_iter(text) {
             let jwt_str = mat.as_str();
             // Validate it's actually a JWT by decoding segment 1.
-            if let Some(dots) = find_jwt_segments(jwt_str) {
-                if is_valid_jwt_header(dots.0) {
-                    return Some(("jwt", mat.range()));
-                }
+            if let Some(dots) = find_jwt_segments(jwt_str)
+                && is_valid_jwt_header(dots.0)
+            {
+                return Some(("jwt", mat.range()));
             }
         }
         None
@@ -625,10 +625,10 @@ impl SecretScanner {
                 if let Some(suffix_pattern) = form.suffix_re {
                     // Extract the part after the prefix.
                     let suffix = &candidate[form.prefix.len()..];
-                    if let Ok(re) = Regex::new(suffix_pattern) {
-                        if !re.is_match(suffix) {
-                            continue;
-                        }
+                    if let Ok(re) = Regex::new(suffix_pattern)
+                        && !re.is_match(suffix)
+                    {
+                        continue;
                     }
                 }
                 // Determine category from prefix.
@@ -679,7 +679,7 @@ fn meets_high_entropy(token: &str) -> bool {
     if !(has_digit && has_letter) {
         return false;
     }
-    shannon_entropy_bits_per_char(token).map_or(false, |h| h >= 4.2)
+    shannon_entropy_bits_per_char(token).is_some_and(|h| h >= 4.2)
 }
 
 /// Shannon entropy of `s` in bits per character.
@@ -817,7 +817,7 @@ fn find_jwt_segments(s: &str) -> Option<(&str, &str, &str)> {
 fn is_valid_jwt_header(segment: &str) -> bool {
     // base64url decode: replace URL chars, add padding.
     let mut s = segment.replace('-', "+").replace('_', "/");
-    while s.len() % 4 != 0 {
+    while !s.len().is_multiple_of(4) {
         s.push('=');
     }
     let decoded = match base64_decode(&s) {
@@ -1082,7 +1082,7 @@ mod tests {
         // sk- + base62, ~51 chars total
         let token = format!(
             "sk-{}",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".repeat(1)
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         );
         let r = SecretScanner::scan_str(&token, "content");
         // This is 4+62 = 66 chars, well over min_len=40
@@ -1788,7 +1788,7 @@ mod tests {
     /// Base64url-encode for test JWT headers (JWT uses base64url, not standard base64).
     fn base64_encode(input: &[u8]) -> String {
         const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
         for chunk in input.chunks(3) {
             let b0 = chunk[0] as u32;
             let b1 = chunk.get(1).map_or(0, |&b| b as u32);

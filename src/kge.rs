@@ -449,11 +449,7 @@ impl KgeModel {
                 distances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let idx = ((distances.len() as f32 - 1.0) * 0.95).round() as usize;
                 let p95 = distances[idx];
-                if p95 > 1e-6 {
-                    p95
-                } else {
-                    1.0
-                }
+                if p95 > 1e-6 { p95 } else { 1.0 }
             }
         };
 
@@ -671,21 +667,20 @@ pub fn train_for_scope(
                 .or_else(|| e.get("type"))
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str) {
-                if collected.contains(&s) && collected.contains(&t) {
-                    if let Ok(et) = rel.parse::<EdgeType>() {
-                        if matches!(
-                            et,
-                            EdgeType::Governs
-                                | EdgeType::Contains
-                                | EdgeType::RelatesTo
-                                | EdgeType::DependsOn
-                                | EdgeType::ExtractedFrom
-                        ) {
-                            edges.push((s.clone(), et, t.clone()));
-                        }
-                    }
-                }
+            if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str)
+                && collected.contains(&s)
+                && collected.contains(&t)
+                && let Ok(et) = rel.parse::<EdgeType>()
+                && matches!(
+                    et,
+                    EdgeType::Governs
+                        | EdgeType::Contains
+                        | EdgeType::RelatesTo
+                        | EdgeType::DependsOn
+                        | EdgeType::ExtractedFrom
+                )
+            {
+                edges.push((s.clone(), et, t.clone()));
             }
         }
         // Ensure all edge endpoints are in entity_ids
@@ -740,25 +735,25 @@ pub fn train_for_scope(
 
     // Also mirror to <db_path_parent>/kge/<scope>/ (spec §5.9) when NEUROSTRATA_KGE_DIR is not overridden,
     // so the background daemon (whose cwd may differ from the project directory) loads the trained artifact.
-    if std::env::var("NEUROSTRATA_KGE_DIR").is_err() {
-        if let Ok(cfg) = crate::config::Config::from_default_path() {
-            let (db_model_path, db_meta_path) =
-                artifact_paths(std::path::Path::new(&cfg.db_path), &scope);
-            if db_model_path != model_path {
-                if let Err(e) = model.save(
-                    &db_model_path,
-                    &db_meta_path,
-                    epochs,
-                    edges.len(),
-                    model.final_loss,
-                    Some(effective_weight),
-                ) {
-                    tracing::warn!(
-                        "Failed to mirror KGE model artifact to {}: {e}",
-                        db_model_path.display()
-                    );
-                }
-            }
+    if std::env::var("NEUROSTRATA_KGE_DIR").is_err()
+        && let Ok(cfg) = crate::config::Config::from_default_path()
+    {
+        let (db_model_path, db_meta_path) =
+            artifact_paths(std::path::Path::new(&cfg.db_path), &scope);
+        if db_model_path != model_path
+            && let Err(e) = model.save(
+                &db_model_path,
+                &db_meta_path,
+                epochs,
+                edges.len(),
+                model.final_loss,
+                Some(effective_weight),
+            )
+        {
+            tracing::warn!(
+                "Failed to mirror KGE model artifact to {}: {e}",
+                db_model_path.display()
+            );
         }
     }
 
@@ -814,10 +809,11 @@ pub fn artifact_paths(
 pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel> {
     // Layout 1: `<db_parent>/kge/<scope>/`.
     let (model_path, meta_path) = artifact_paths(db_path, scope);
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
 
     // Layout 2: `.NeuroStrata/kge/<scope>/` under cwd, or NEUROSTRATA_KGE_DIR.
@@ -831,10 +827,11 @@ pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel
         });
     let model_path = kge_dir.join(scope).join("model.bin");
     let meta_path = kge_dir.join(scope).join("meta.json");
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
     None
 }
@@ -844,6 +841,9 @@ mod tests {
     use super::*;
 
     // Basic structure presence — prevents hidden-stub regression.
+    // The point of the test is that the constants have these values; the
+    // assertions are constant by design.
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn kge_constants_defined() {
         assert_eq!(DEFAULT_DIM, 64);
@@ -937,11 +937,11 @@ mod tests {
     // Argon review checkpoints: env parsing + artifact path (not hidden stubs).
     #[test]
     fn kge_env_parsing_and_artifact_paths() {
-        std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.25");
+        unsafe { std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.25") };
         assert!(kge_weight_from_env() - 0.25 < 1e-6);
-        std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.99");
+        unsafe { std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.99") };
         assert!(kge_weight_from_env() <= 0.3 + 1e-6);
-        std::env::remove_var("NEUROSTRATA_KGE_WEIGHT");
+        unsafe { std::env::remove_var("NEUROSTRATA_KGE_WEIGHT") };
         assert!(kge_weight_from_env() - DEFAULT_KGE_WEIGHT < 1e-6);
 
         let (model_path, meta_path) =
@@ -963,21 +963,25 @@ mod tests {
                 kge_dir: std::env::var_os("NEUROSTRATA_KGE_DIR"),
                 graph_dir: std::env::var_os("NEUROSTRATA_KGE_GRAPH_DIR"),
             };
-            std::env::set_var("NEUROSTRATA_KGE_DIR", kge_dir);
-            std::env::set_var("NEUROSTRATA_KGE_GRAPH_DIR", graph_dir);
+            unsafe {
+                std::env::set_var("NEUROSTRATA_KGE_DIR", kge_dir);
+                std::env::set_var("NEUROSTRATA_KGE_GRAPH_DIR", graph_dir);
+            }
             prev
         }
     }
 
     impl Drop for KgeEnvGuard {
         fn drop(&mut self) {
-            match &self.kge_dir {
-                Some(v) => std::env::set_var("NEUROSTRATA_KGE_DIR", v),
-                None => std::env::remove_var("NEUROSTRATA_KGE_DIR"),
-            }
-            match &self.graph_dir {
-                Some(v) => std::env::set_var("NEUROSTRATA_KGE_GRAPH_DIR", v),
-                None => std::env::remove_var("NEUROSTRATA_KGE_GRAPH_DIR"),
+            unsafe {
+                match &self.kge_dir {
+                    Some(v) => std::env::set_var("NEUROSTRATA_KGE_DIR", v),
+                    None => std::env::remove_var("NEUROSTRATA_KGE_DIR"),
+                }
+                match &self.graph_dir {
+                    Some(v) => std::env::set_var("NEUROSTRATA_KGE_GRAPH_DIR", v),
+                    None => std::env::remove_var("NEUROSTRATA_KGE_GRAPH_DIR"),
+                }
             }
         }
     }

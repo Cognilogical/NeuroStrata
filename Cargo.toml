@@ -1,10 +1,15 @@
 [workspace]
 members = ["crates/neurostrata-core", "crates/neurostrata-wasm", "crates/ontobug"]
+# Edition 2024 makes resolver 3 the default, which changes version selection:
+# new resolutions prefer releases compatible with `rust-version`
+# (`incompatible-rust-versions = "fallback"`). Pin 2, the edition 2021 default,
+# so the migration does not also change how dependencies are resolved.
+resolver = "2"
 
 [package]
 name = "neurostrata-mcp"
 version = "1.20.0"
-edition = "2021"
+edition = "2024"
 
 [[bin]]
 name = "neurostrata-mcp"

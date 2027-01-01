@@ -14,8 +14,8 @@
 use neurostrata_core::graph_read::related;
 
 use related::{
-    clamp_limit, clamp_max_hops, edge_role, graph_read_related, Direction, EdgeRole, EdgeSpec,
-    NodeSpec, MAX_EDGES, MAX_NODES,
+    Direction, EdgeRole, EdgeSpec, MAX_EDGES, MAX_NODES, NodeSpec, clamp_limit, clamp_max_hops,
+    edge_role, graph_read_related,
 };
 
 fn node(id: &str, memory_type: &str, visible: bool) -> NodeSpec {
@@ -71,10 +71,12 @@ fn depth_two_traversal_returns_nodes_and_edges() {
     assert_eq!(result.total, 3);
     // Both hops are returned as edges, the second one discovered at depth 1.
     assert_eq!(result.edges.len(), 2);
-    assert!(result
-        .edges
-        .iter()
-        .any(|e| e.depth == 1 && e.source == "B" && e.target == "C"));
+    assert!(
+        result
+            .edges
+            .iter()
+            .any(|e| e.depth == 1 && e.source == "B" && e.target == "C")
+    );
 }
 
 #[test]
@@ -282,10 +284,12 @@ fn private_or_retired_nodes_are_not_returned_nor_crossed() {
         None,
     );
     assert_eq!(ids(&result), vec!["A", "B"]);
-    assert!(result
-        .edges
-        .iter()
-        .all(|e| e.source != "C" && e.target != "C"));
+    assert!(
+        result
+            .edges
+            .iter()
+            .all(|e| e.source != "C" && e.target != "C")
+    );
     assert!(!result.nodes.iter().any(|n| n.id == "D"));
 }
 

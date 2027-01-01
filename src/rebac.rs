@@ -226,12 +226,12 @@ pub fn validate_visible_to(vt: &Value) -> Vec<String> {
                     "visible_to[{idx}].principal must be a non-empty string"
                 ));
             }
-            if let Some(role) = obj.get("role").and_then(|v| v.as_str()) {
-                if !matches!(role, "viewer" | "editor" | "owner") {
-                    errs.push(format!(
-                        "visible_to[{idx}].role must be viewer, editor, or owner"
-                    ));
-                }
+            if let Some(role) = obj.get("role").and_then(|v| v.as_str())
+                && !matches!(role, "viewer" | "editor" | "owner")
+            {
+                errs.push(format!(
+                    "visible_to[{idx}].role must be viewer, editor, or owner"
+                ));
             }
         } else {
             errs.push(format!(
@@ -247,42 +247,39 @@ pub fn extract_resource_owner(user_id: &str, metadata: &Value) -> String {
     if !user_id.is_empty() {
         return user_id.to_string();
     }
-    if let Some(s) = metadata.get("user_id").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+    if let Some(s) = metadata.get("user_id").and_then(|v| v.as_str())
+        && !s.is_empty()
+    {
+        return s.to_string();
     }
     if let Some(s) = metadata
         .get("mesh")
         .and_then(|v| v.get("created_by"))
         .and_then(|v| v.as_str())
+        && !s.is_empty()
     {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+        return s.to_string();
     }
     if let Some(s) = metadata
         .get("lifecycle")
         .and_then(|v| v.get("created_by"))
         .and_then(|v| v.as_str())
+        && !s.is_empty()
     {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+        return s.to_string();
     }
     if let Some(s) = metadata
         .get("mesh")
         .and_then(|v| v.get("verified_signer_did"))
         .and_then(|v| v.as_str())
+        && !s.is_empty()
     {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+        return s.to_string();
     }
-    if let Some(s) = metadata.get("verified_signer_did").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+    if let Some(s) = metadata.get("verified_signer_did").and_then(|v| v.as_str())
+        && !s.is_empty()
+    {
+        return s.to_string();
     }
     String::new()
 }
@@ -528,29 +525,29 @@ pub(crate) mod tests {
     impl EnvGuard {
         pub(crate) fn set(key: &'static str, val: &str) -> Self {
             let prev = std::env::var(key).ok();
-            std::env::set_var(key, val);
+            unsafe { std::env::set_var(key, val) };
             Self { key, prev }
         }
         pub(crate) fn unset(key: &'static str) -> Self {
             let prev = std::env::var(key).ok();
-            std::env::remove_var(key);
+            unsafe { std::env::remove_var(key) };
             Self { key, prev }
         }
         /// Change the value while keeping the original snapshot for `Drop`.
         pub(crate) fn update(&mut self, val: &str) {
-            std::env::set_var(self.key, val);
+            unsafe { std::env::set_var(self.key, val) };
         }
         /// Remove the key while keeping the original snapshot for `Drop`.
         pub(crate) fn clear(&mut self) {
-            std::env::remove_var(self.key);
+            unsafe { std::env::remove_var(self.key) };
         }
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             if let Some(v) = &self.prev {
-                std::env::set_var(self.key, v);
+                unsafe { std::env::set_var(self.key, v) };
             } else {
-                std::env::remove_var(self.key);
+                unsafe { std::env::remove_var(self.key) };
             }
         }
     }
@@ -572,8 +569,8 @@ pub(crate) mod tests {
             let real_home = crate::util::home_dir();
             let prev_home = std::env::var_os("HOME");
             let prev_userprofile = std::env::var_os("USERPROFILE");
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
+            unsafe { std::env::set_var("HOME", &home) };
+            unsafe { std::env::set_var("USERPROFILE", &home) };
             let guard = Self {
                 _dir: dir,
                 home,
@@ -636,14 +633,14 @@ pub(crate) mod tests {
     impl Drop for HomeGuard {
         fn drop(&mut self) {
             if let Some(v) = &self.prev_home {
-                std::env::set_var("HOME", v);
+                unsafe { std::env::set_var("HOME", v) };
             } else {
-                std::env::remove_var("HOME");
+                unsafe { std::env::remove_var("HOME") };
             }
             if let Some(v) = &self.prev_userprofile {
-                std::env::set_var("USERPROFILE", v);
+                unsafe { std::env::set_var("USERPROFILE", v) };
             } else {
-                std::env::remove_var("USERPROFILE");
+                unsafe { std::env::remove_var("USERPROFILE") };
             }
         }
     }

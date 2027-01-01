@@ -3,7 +3,7 @@ pub const SCHEMA_SDL: &str = include_str!("../schemas/graphql/schema.v1.graphql"
 use crate::store::ladybug::is_retired_at;
 use crate::traits::VectorStore;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -316,7 +316,7 @@ fn ontology_catalog_report(
     payload: &crate::traits::MemoryPayload,
 ) -> Option<Value> {
     use crate::store::ontology_catalog::{
-        validate_ontology_memory_source, ManagedOntologyGraphId, ONTOLOGY_MEMORY_TYPE,
+        ManagedOntologyGraphId, ONTOLOGY_MEMORY_TYPE, validate_ontology_memory_source,
     };
     if !payload
         .memory_type
@@ -634,28 +634,22 @@ pub fn execute_on_records(
                                         for inner in &sf.selection_set.items {
                                             if let graphql_parser::query::Selection::Field(inf) =
                                                 inner
+                                                && !allowed_edge_fields.contains(inf.name)
                                             {
-                                                if !allowed_edge_fields.contains(inf.name) {
-                                                    has_unknown_root = true;
-                                                    unknown_selection_errors.push(format!(
-                                                        "unknown field {}",
-                                                        inf.name
-                                                    ));
-                                                }
+                                                has_unknown_root = true;
+                                                unknown_selection_errors
+                                                    .push(format!("unknown field {}", inf.name));
                                             }
                                         }
                                     } else if sname == "pageInfo" {
                                         for inner in &sf.selection_set.items {
                                             if let graphql_parser::query::Selection::Field(inf) =
                                                 inner
+                                                && !allowed_pageinfo_fields.contains(inf.name)
                                             {
-                                                if !allowed_pageinfo_fields.contains(inf.name) {
-                                                    has_unknown_root = true;
-                                                    unknown_selection_errors.push(format!(
-                                                        "unknown field {}",
-                                                        inf.name
-                                                    ));
-                                                }
+                                                has_unknown_root = true;
+                                                unknown_selection_errors
+                                                    .push(format!("unknown field {}", inf.name));
                                             }
                                         }
                                     }
@@ -711,10 +705,10 @@ pub fn execute_on_records(
                         root_selections += 1;
                         let mut requested_first: i64 = 20;
                         for (k, v) in &f.arguments {
-                            if *k == "first" {
-                                if let Some(n) = resolve_arg_i32(v, var_map) {
-                                    requested_first = n as i64;
-                                }
+                            if *k == "first"
+                                && let Some(n) = resolve_arg_i32(v, var_map)
+                            {
+                                requested_first = n as i64;
                             }
                         }
                         // Count the rows this root will actually materialize:
@@ -819,10 +813,10 @@ pub fn execute_on_records(
                         if root_name == "memory" {
                             let mut id_arg = "".to_string();
                             for (k, v) in &f.arguments {
-                                if *k == "id" {
-                                    if let Some(s) = resolve_arg_id(v, var_map) {
-                                        id_arg = s;
-                                    }
+                                if *k == "id"
+                                    && let Some(s) = resolve_arg_id(v, var_map)
+                                {
+                                    id_arg = s;
                                 }
                             }
                             // Also read namespace argument
@@ -1501,12 +1495,13 @@ mod tests {
             resp.data.is_none(),
             "cross-namespace query must be rejected"
         );
-        assert!(resp
-            .errors
-            .iter()
-            .any(|e| e.message.contains("namespace isolation violation")
-                && e.message.contains("'other'")
-                && e.message.contains("'ns'")));
+        assert!(
+            resp.errors
+                .iter()
+                .any(|e| e.message.contains("namespace isolation violation")
+                    && e.message.contains("'other'")
+                    && e.message.contains("'ns'"))
+        );
     }
 
     #[test]
@@ -1643,12 +1638,13 @@ mod tests {
             bad.data.is_none(),
             "cross-namespace variable must be rejected"
         );
-        assert!(bad
-            .errors
-            .iter()
-            .any(|e| e.message.contains("namespace isolation violation")
-                && e.message.contains("'other'")
-                && e.message.contains("'ns'")));
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.message.contains("namespace isolation violation")
+                    && e.message.contains("'other'")
+                    && e.message.contains("'ns'"))
+        );
     }
 
     #[test]
@@ -1930,7 +1926,14 @@ mod tests {
         let edges: std::collections::HashMap<String, Vec<(String, String, Option<String>)>> =
             std::collections::HashMap::new();
         // memory by id for excluded mesh-conflict -> null (hard exclude)
-        let resp = execute_on_records(&records, &edges, "ns", "bob", "{ memory(id: \"m1\", namespace: \"ns\") { id metadata { mesh validation visible_to } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "bob",
+            "{ memory(id: \"m1\", namespace: \"ns\") { id metadata { mesh validation visible_to } } }",
+            None,
+        );
         // m1 is mesh-conflicting -> excluded; should return null data for memory
         assert!(
             resp.errors.is_empty() || resp.errors.iter().all(|e| !e.message.contains("unknown"))
@@ -1967,10 +1970,11 @@ mod tests {
             None,
         );
         assert!(resp.data.is_none() || resp.data.as_ref().unwrap().is_null());
-        assert!(resp
-            .errors
-            .iter()
-            .any(|e| e.message == "mutations are not supported"));
+        assert!(
+            resp.errors
+                .iter()
+                .any(|e| e.message == "mutations are not supported")
+        );
     }
 
     #[test]
@@ -2503,9 +2507,14 @@ mod tests {
     #[test]
     fn t3_o6_per_field_isolation_literal_arguments() {
         let records = t3_numbered_records(3);
-        let resp = execute_on_records(&records, &Default::default(), "ns", "admin",
+        let resp = execute_on_records(
+            &records,
+            &Default::default(),
+            "ns",
+            "admin",
             "{ a: memories(first: 1) { edges { node { id } } } b: memories(first: 2) { edges { node { id } } } }",
-            None);
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         assert_eq!(t3_edge_ids(&resp, "a"), vec!["m1".to_string()]);
         assert_eq!(
@@ -2517,9 +2526,14 @@ mod tests {
     #[test]
     fn t3_o6_per_field_isolation_variable_arguments() {
         let records = t3_numbered_records(3);
-        let resp = execute_on_records(&records, &Default::default(), "ns", "admin",
+        let resp = execute_on_records(
+            &records,
+            &Default::default(),
+            "ns",
+            "admin",
             "query($x: Int, $y: Int) { a: memories(first: $x) { edges { node { id } } } b: memories(first: $y) { edges { node { id } } } }",
-            Some(&json!({"x": 1, "y": 2})));
+            Some(&json!({"x": 1, "y": 2})),
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         assert_eq!(t3_edge_ids(&resp, "a"), vec!["m1".to_string()]);
         assert_eq!(
@@ -2695,8 +2709,14 @@ mod tests {
     fn t4_o1_memory_nested_first_and_after_resume() {
         let records = vec![("m1".into(), t4_payload(100))];
         let edges = t4_edges_map(25);
-        let resp = execute_on_records(&records, &edges, "ns", "admin",
-            "{ memory(id: \"m1\") { edges(first: 1) { edges { targetId } pageInfo { hasNextPage endCursor } } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "admin",
+            "{ memory(id: \"m1\") { edges(first: 1) { edges { targetId } pageInfo { hasNextPage endCursor } } } }",
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         let node = &resp.data.as_ref().unwrap()["memory"];
         assert_eq!(t4_targets(node), vec!["t0".to_string()]);
@@ -2706,7 +2726,9 @@ mod tests {
             .expect("endCursor must be present when hasNextPage")
             .to_string();
         assert_eq!(end_cursor, encode_cursor("edge", "m1:0"));
-        let q2 = format!("{{ memory(id: \"m1\") {{ edges(first: 1, after: \"{end_cursor}\") {{ edges {{ targetId }} }} }} }}");
+        let q2 = format!(
+            "{{ memory(id: \"m1\") {{ edges(first: 1, after: \"{end_cursor}\") {{ edges {{ targetId }} }} }} }}"
+        );
         let resp2 = execute_on_records(&records, &edges, "ns", "admin", &q2, None);
         assert!(resp2.errors.is_empty(), "errors: {:?}", resp2.errors);
         assert_eq!(
@@ -2738,8 +2760,14 @@ mod tests {
         // arguments in the schema; the node's own edges(first: 2) governs.
         let records = vec![("m1".into(), t4_payload(100))];
         let edges = t4_edges_map(25);
-        let resp = execute_on_records(&records, &edges, "ns", "admin",
-            "{ memories { edges(first: 99) { node { id edges(first: 2) { edges { targetId } } } } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "admin",
+            "{ memories { edges(first: 99) { node { id edges(first: 2) { edges { targetId } } } } } }",
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         let node = &resp.data.as_ref().unwrap()["memories"]["edges"][0]["node"];
         assert_eq!(t4_targets(node), vec!["t0".to_string(), "t1".to_string()]);
@@ -2780,8 +2808,14 @@ mod tests {
     fn t4_o4_aliased_memory_roots_extract_independently() {
         let records = vec![("m1".into(), t4_payload(100))];
         let edges = t4_edges_map(25);
-        let resp = execute_on_records(&records, &edges, "ns", "admin",
-            "{ a: memory(id: \"m1\") { edges(first: 1) { edges { targetId } } } b: memory(id: \"m1\") { edges(first: 3) { edges { targetId } } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "admin",
+            "{ a: memory(id: \"m1\") { edges(first: 1) { edges { targetId } } } b: memory(id: \"m1\") { edges(first: 3) { edges { targetId } } } }",
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         let data = resp.data.as_ref().unwrap();
         assert_eq!(t4_targets(&data["a"]), vec!["t0".to_string()]);
@@ -2796,8 +2830,14 @@ mod tests {
         let records = vec![("m1".into(), t4_payload(100))];
         let edges = t4_edges_map(25);
         // Root first: 1 must not cap the node's nested edges(first: 2).
-        let resp = execute_on_records(&records, &edges, "ns", "admin",
-            "{ memories(first: 1) { edges { node { id edges(first: 2) { edges { targetId } pageInfo { hasNextPage endCursor } } } } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "admin",
+            "{ memories(first: 1) { edges { node { id edges(first: 2) { edges { targetId } pageInfo { hasNextPage endCursor } } } } } }",
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         let node = &resp.data.as_ref().unwrap()["memories"]["edges"][0]["node"];
         assert_eq!(t4_targets(node), vec!["t0".to_string(), "t1".to_string()]);
@@ -2806,7 +2846,9 @@ mod tests {
             .expect("endCursor must be present when hasNextPage")
             .to_string();
         // Nested after carrying that genuine edge cursor resumes at t2.
-        let q2 = format!("{{ memories(first: 1) {{ edges {{ node {{ id edges(first: 2, after: \"{end_cursor}\") {{ edges {{ targetId }} }} }} }} }} }}");
+        let q2 = format!(
+            "{{ memories(first: 1) {{ edges {{ node {{ id edges(first: 2, after: \"{end_cursor}\") {{ edges {{ targetId }} }} }} }} }} }}"
+        );
         let resp2 = execute_on_records(&records, &edges, "ns", "admin", &q2, None);
         assert!(resp2.errors.is_empty(), "errors: {:?}", resp2.errors);
         let node2 = &resp2.data.as_ref().unwrap()["memories"]["edges"][0]["node"];
@@ -2844,8 +2886,14 @@ mod tests {
         ];
         let edges = t4_edges_map(25);
         // Page 1 via the nested selection.
-        let resp = execute_on_records(&records, &edges, "ns", "admin",
-            "{ memory(id: \"m1\") { edges(first: 2) { edges { targetId } pageInfo { endCursor } } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "admin",
+            "{ memory(id: \"m1\") { edges(first: 2) { edges { targetId } pageInfo { endCursor } } } }",
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         let node = &resp.data.as_ref().unwrap()["memory"];
         assert_eq!(t4_targets(node), vec!["t0".to_string(), "t1".to_string()]);
@@ -2855,7 +2903,9 @@ mod tests {
             .to_string();
         assert_eq!(edge_cursor, encode_cursor("edge", "m1:1"));
         // Page 2 via page 1's EDGE endCursor resumes correctly.
-        let q2 = format!("{{ memory(id: \"m1\") {{ edges(first: 2, after: \"{edge_cursor}\") {{ edges {{ targetId }} }} }} }}");
+        let q2 = format!(
+            "{{ memory(id: \"m1\") {{ edges(first: 2, after: \"{edge_cursor}\") {{ edges {{ targetId }} }} }} }}"
+        );
         let resp2 = execute_on_records(&records, &edges, "ns", "admin", &q2, None);
         assert!(resp2.errors.is_empty(), "errors: {:?}", resp2.errors);
         assert_eq!(
@@ -2882,7 +2932,9 @@ mod tests {
             .to_string();
         assert_ne!(root_cursor, edge_cursor);
         // Feeding it as nested after restarts silently at the first edge.
-        let q3 = format!("{{ memory(id: \"m1\") {{ edges(first: 2, after: \"{root_cursor}\") {{ edges {{ targetId }} }} }} }}");
+        let q3 = format!(
+            "{{ memory(id: \"m1\") {{ edges(first: 2, after: \"{root_cursor}\") {{ edges {{ targetId }} }} }} }}"
+        );
         let resp3 = execute_on_records(&records, &edges, "ns", "admin", &q3, None);
         assert!(resp3.errors.is_empty(), "errors: {:?}", resp3.errors);
         assert_eq!(
@@ -2917,8 +2969,14 @@ mod tests {
         // the two fields collapse to one page — first wins.
         let records = vec![("m1".into(), t4_payload(100))];
         let edges = t4_edges_map(25);
-        let resp = execute_on_records(&records, &edges, "ns", "admin",
-            "{ memory(id: \"m1\") { edges(first: 1) { edges { targetId } } e2: edges(first: 3) { edges { targetId } } } }", None);
+        let resp = execute_on_records(
+            &records,
+            &edges,
+            "ns",
+            "admin",
+            "{ memory(id: \"m1\") { edges(first: 1) { edges { targetId } } e2: edges(first: 3) { edges { targetId } } } }",
+            None,
+        );
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         assert_eq!(
             t4_targets(&resp.data.as_ref().unwrap()["memory"]),

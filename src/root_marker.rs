@@ -610,7 +610,7 @@ fn marker_at(dir: &Path) -> Option<(PathBuf, MarkerRead)> {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return None
+            return None;
         }
         Err(err) => {
             return Some((
@@ -619,7 +619,7 @@ fn marker_at(dir: &Path) -> Option<(PathBuf, MarkerRead)> {
                     path: folder,
                     reason: err.to_string(),
                 },
-            ))
+            ));
         }
     }
     if !crate::source_context::is_valid_marker_directory(&folder) {
@@ -1084,7 +1084,11 @@ impl SetupMarker {
                 "Wrote {} for {namespace}.",
                 root.join(ROOT_CONFIG_REL).display()
             ),
-            SetupMarker::KeptCache { root, cached, written } => format!(
+            SetupMarker::KeptCache {
+                root,
+                cached,
+                written,
+            } => format!(
                 "{} {} for {namespace}. The cached root of {namespace} stays {}, \
                  a folder outside this one. Run `neurostrata-mcp root set {} --namespace {namespace}` \
                  to make {} the cached root.",
@@ -1123,7 +1127,11 @@ impl SetupMarker {
             SetupMarker::Refused(reason) => {
                 format!("No .NeuroStrata/config.json written: {reason}.")
             }
-            SetupMarker::CacheNotSet { root, written, reason } => format!(
+            SetupMarker::CacheNotSet {
+                root,
+                written,
+                reason,
+            } => format!(
                 "{} {} for {namespace}, but the cached root of {namespace} could not be set to {} ({reason}), \
                  so lookups do not use the marker yet. Run `neurostrata-mcp root set {} --namespace {namespace}` to set it.",
                 if *written { "Wrote" } else { "Using" },
@@ -1258,10 +1266,10 @@ impl RootRegistry for StoreRegistry {
     }
 
     async fn finish(&self) {
-        if self.checkpoint {
-            if let Err(e) = self.store.checkpoint().await {
-                tracing::warn!("checkpoint after the root marker write failed: {e}");
-            }
+        if self.checkpoint
+            && let Err(e) = self.store.checkpoint().await
+        {
+            tracing::warn!("checkpoint after the root marker write failed: {e}");
         }
     }
 }
@@ -1411,10 +1419,10 @@ pub async fn ensure_marker_with(
         Err(_) => {
             return SetupMarker::Refused(
                 "the .NeuroStrata/config.json that applies here is unreadable; run `neurostrata-mcp root show`",
-            )
+            );
         }
         Ok(Some(found)) if !found.config.namespace.eq_ignore_ascii_case(&namespace) => {
-            return SetupMarker::OtherNamespace(found.config.namespace)
+            return SetupMarker::OtherNamespace(found.config.namespace);
         }
         Ok(found) => found,
     };
@@ -1511,7 +1519,10 @@ pub async fn ensure_marker_with(
         ),
         Err(MarkerError::Unsafe(reason)) => SetupMarker::Refused(reason),
         Err(MarkerError::Io(e)) => {
-            tracing::warn!("writing {} failed: {e}", target.join(ROOT_CONFIG_REL).display());
+            tracing::warn!(
+                "writing {} failed: {e}",
+                target.join(ROOT_CONFIG_REL).display()
+            );
             SetupMarker::Refused("the marker file could not be written")
         }
     }
@@ -1625,13 +1636,13 @@ pub(crate) async fn root_set_with(
                 "{} holds the marker of namespace {}; pass --replace to change it",
                 target.display(),
                 cfg.namespace
-            ))
+            ));
         }
         MarkerRead::Unreadable { path, reason } if !args.replace => {
             return Err(format!(
                 "{} is unreadable ({reason}); pass --replace to overwrite it",
                 path.display()
-            ))
+            ));
         }
         _ => {}
     }
@@ -1731,7 +1742,7 @@ pub(crate) async fn root_set_with(
                         return Err(format!(
                             "another writer published {} first; run `neurostrata-mcp root show`",
                             target.join(ROOT_CONFIG_REL).display()
-                        ))
+                        ));
                     }
                 }
             } else {
@@ -1771,14 +1782,14 @@ pub(crate) async fn root_set_with(
         let old_file = old_dir.join(ROOT_CONFIG_REL);
         // Async checks stay outside the critical section: a std MutexGuard is
         // !Send and must not be held across `.await`.
-        if let Ok(Some(now)) = usable_cached_root(registry, ns).await {
-            if same_root(&now, old_dir) {
-                lines.push(format!(
+        if let Ok(Some(now)) = usable_cached_root(registry, ns).await
+            && same_root(&now, old_dir)
+        {
+            lines.push(format!(
                     "Kept the old marker {}: the cached root of {ns} is that folder again (another `root set` changed it).",
                     old_file.display()
                 ));
-                continue;
-            }
+            continue;
         }
         // Re-read, then unlink under the same lock marker writers take, so a
         // concurrent `root set` cannot replace this marker between the check
@@ -1807,7 +1818,7 @@ pub(crate) async fn root_set_with(
                 return Err(format!(
                     "could not remove the old marker {}: {e}",
                     old_file.display()
-                ))
+                ));
             }
         }
     }
@@ -1887,8 +1898,8 @@ fn git_tracks_marker(marker_dir: &Path, via: FoundVia) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn write_raw(dir: &Path, body: &[u8]) {
         std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();
@@ -2277,9 +2288,11 @@ mod tests {
         // A missing folder is created as a real directory.
         let fresh = tempfile::tempdir().unwrap();
         assert!(marker_dir_is_safe(fresh.path()));
-        assert!(std::fs::symlink_metadata(fresh.path().join(".NeuroStrata"))
-            .unwrap()
-            .is_dir());
+        assert!(
+            std::fs::symlink_metadata(fresh.path().join(".NeuroStrata"))
+                .unwrap()
+                .is_dir()
+        );
 
         // A file named .NeuroStrata is not a folder.
         let file = tempfile::tempdir().unwrap();
@@ -3199,7 +3212,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn hooks_install_without_explicit_namespace_asks_and_still_installs_hooks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         layout(&base, r#"["example-project git-dir"]"#);
@@ -3215,10 +3228,11 @@ mod tests {
         assert!(!has_marker(&repo));
         // Asking does not stop the hook and plugin install.
         assert!(got.installs_plugins());
-        assert!(got
-            .message(NS, &repo)
-            .unwrap()
-            .contains("hooks install --namespace <ns>"));
+        assert!(
+            got.message(NS, &repo)
+                .unwrap()
+                .contains("hooks install --namespace <ns>")
+        );
 
         // Harness configs that disagree: both candidates listed.
         std::fs::create_dir_all(repo.join(".claude")).unwrap();
@@ -3246,7 +3260,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn hooks_install_with_namespace_flag_writes() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         layout(&base, r#"["example-project git-dir"]"#);
@@ -3572,9 +3586,11 @@ mod tests {
         let (store, emb) = mock();
         cache_root(&store, &emb, &repo.join("sub")).await;
         rule_at(&store, "rule-a", "a.rs", serde_json::json!({})).await;
-        assert!(root_set(&store, Some(&emb), &set_args(&repo))
-            .await
-            .is_err());
+        assert!(
+            root_set(&store, Some(&emb), &set_args(&repo))
+                .await
+                .is_err()
+        );
 
         // The correction: the old row is superseded by one keyed to the new root.
         rule_at(

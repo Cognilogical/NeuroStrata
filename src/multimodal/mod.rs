@@ -361,13 +361,14 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         let len = ((bytes[i + 2] as usize) << 8 | (bytes[i + 3] as usize)) + 2;
         // SOF markers
-        if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
-            if i + 8 < bytes.len() {
-                let height = (bytes[i + 5] as u32) << 8 | (bytes[i + 6] as u32);
-                let width = (bytes[i + 7] as u32) << 8 | (bytes[i + 8] as u32);
-                if height > 0 && width > 0 {
-                    return Some((width, height));
-                }
+        if (0xC0..=0xCF).contains(&marker)
+            && ![0xC4, 0xC8, 0xCC].contains(&marker)
+            && i + 8 < bytes.len()
+        {
+            let height = (bytes[i + 5] as u32) << 8 | (bytes[i + 6] as u32);
+            let width = (bytes[i + 7] as u32) << 8 | (bytes[i + 8] as u32);
+            if height > 0 && width > 0 {
+                return Some((width, height));
             }
         }
         i += len.max(2);
@@ -409,7 +410,7 @@ fn parse_vp8_lossy(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 30 {
         return None;
     }
-    if bytes.get(23..26)? != &[0x9D, 0x01, 0x2A] {
+    if bytes.get(23..26)? != [0x9D, 0x01, 0x2A] {
         return None;
     }
     let width_raw = u16::from_le_bytes([*bytes.get(26)?, *bytes.get(27)?]) & 0x3FFF;
@@ -441,8 +442,8 @@ fn parse_vp8l_lossless(bytes: &[u8]) -> Option<(u32, u32)> {
         *bytes.get(23)?,
         *bytes.get(24)?,
     ]);
-    let width = ((packed & 0x3FFF) + 1) as u32;
-    let height = (((packed >> 14) & 0x3FFF) + 1) as u32;
+    let width = (packed & 0x3FFF) + 1;
+    let height = ((packed >> 14) & 0x3FFF) + 1;
     if width == 0 || height == 0 {
         return None;
     }
@@ -502,24 +503,24 @@ pub fn validate_attachment(
         warnings.push(MultimodalWarning::DigestMalformed {
             digest: att.digest.clone(),
         });
-    } else if config.verify_digests {
-        if let Some(b) = bytes {
-            let actual_digest = compute_sha256_digest(b);
-            if actual_digest != att.digest {
-                warnings.push(MultimodalWarning::DigestMismatch {
-                    expected: att.digest.clone(),
-                    actual: actual_digest,
-                });
-            }
-        }
-    }
-    if let Some(b) = bytes {
-        if b.len() != att.size_bytes {
-            warnings.push(MultimodalWarning::ByteLengthMismatch {
-                declared: att.size_bytes,
-                actual: b.len(),
+    } else if config.verify_digests
+        && let Some(b) = bytes
+    {
+        let actual_digest = compute_sha256_digest(b);
+        if actual_digest != att.digest {
+            warnings.push(MultimodalWarning::DigestMismatch {
+                expected: att.digest.clone(),
+                actual: actual_digest,
             });
         }
+    }
+    if let Some(b) = bytes
+        && b.len() != att.size_bytes
+    {
+        warnings.push(MultimodalWarning::ByteLengthMismatch {
+            declared: att.size_bytes,
+            actual: b.len(),
+        });
     }
     if let Some(ref alt) = att.alt_text {
         let len = alt.chars().count();
@@ -539,13 +540,13 @@ pub fn validate_attachment(
                             max_height: config.max_height,
                         });
                     }
-                    if let (Some(dw), Some(dh)) = (att.width, att.height) {
-                        if w != dw || h != dh {
-                            warnings.push(MultimodalWarning::DimensionsMismatch {
-                                declared: (dw, dh),
-                                parsed: (w, h),
-                            });
-                        }
+                    if let (Some(dw), Some(dh)) = (att.width, att.height)
+                        && (w != dw || h != dh)
+                    {
+                        warnings.push(MultimodalWarning::DimensionsMismatch {
+                            declared: (dw, dh),
+                            parsed: (w, h),
+                        });
                     }
                 }
                 None => {
@@ -568,10 +569,14 @@ pub fn validate_attachment(
     warnings
 }
 
+/// Reads the bytes of an attachment referenced by URI. Absent means the caller
+/// only wants structural checks.
+type BytesResolver<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
 pub fn validate_attachments(
     atts: &[Attachment],
     config: &MultimodalConfig,
-    bytes_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    bytes_resolver: Option<BytesResolver<'_>>,
 ) -> Vec<MultimodalWarning> {
     let mut warnings = Vec::new();
 
@@ -657,7 +662,7 @@ fn verify_inline_attachments(metadata: &serde_json::Value) -> Vec<MultimodalWarn
 pub fn validate_metadata_attachments(
     metadata: &serde_json::Value,
     config: &MultimodalConfig,
-    bytes_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    bytes_resolver: Option<BytesResolver<'_>>,
 ) -> Vec<MultimodalWarning> {
     match metadata.get("attachments") {
         None | Some(serde_json::Value::Null) => Vec::new(),
@@ -740,9 +745,11 @@ mod tests {
             height: None,
             alt_text: None,
         };
-        assert!(validate_attachment(&att, &c, None)
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::SizeZero)));
+        assert!(
+            validate_attachment(&att, &c, None)
+                .iter()
+                .any(|x| matches!(x, MultimodalWarning::SizeZero))
+        );
         let big = Attachment {
             id: "b".into(),
             mime: "text/plain".into(),
@@ -753,9 +760,11 @@ mod tests {
             height: None,
             alt_text: None,
         };
-        assert!(validate_attachment(&big, &c, None)
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::SizeExceeded { .. })));
+        assert!(
+            validate_attachment(&big, &c, None)
+                .iter()
+                .any(|x| matches!(x, MultimodalWarning::SizeExceeded { .. }))
+        );
     }
 
     #[test]
@@ -787,9 +796,11 @@ mod tests {
             height: None,
             alt_text: None,
         };
-        assert!(validate_attachment(&bad_digest, &c, Some(bytes))
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. })));
+        assert!(
+            validate_attachment(&bad_digest, &c, Some(bytes))
+                .iter()
+                .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. }))
+        );
     }
 
     #[test]
@@ -805,7 +816,7 @@ mod tests {
         png.extend_from_slice(&(0u32.to_be_bytes())); // compression
         png.extend_from_slice(&(0u32.to_be_bytes())); // filter
         png.extend_from_slice(&(0u32.to_be_bytes())); // interlace
-                                                      // Add CRC (4 bytes dummy)
+        // Add CRC (4 bytes dummy)
         png.extend_from_slice(&[0, 0, 0, 0]);
         // IEND chunk
         png.extend_from_slice(b"IEND");
@@ -848,8 +859,8 @@ mod tests {
         webp.extend_from_slice(b"WEBP");
         webp.extend_from_slice(b"VP8 ");
         webp.extend_from_slice(&(10u32.to_le_bytes())); // chunk size
-                                                        // VP8 frame: frame tag (3 bytes) at 20..23, keyframe sync code
-                                                        // 0x9D 0x01 0x2A at 23..26, then 14-bit LE width/height at 26..30.
+        // VP8 frame: frame tag (3 bytes) at 20..23, keyframe sync code
+        // 0x9D 0x01 0x2A at 23..26, then 14-bit LE width/height at 26..30.
         webp.extend_from_slice(&[0x00, 0x00, 0x00]);
         webp.extend_from_slice(&[0x9D, 0x01, 0x2A, 0x01]);
         webp.resize(30, 0);
@@ -876,9 +887,10 @@ mod tests {
             ]
         });
         let w = validate_metadata_attachments(&meta, &c, None);
-        assert!(w
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::AttachmentUnparseable { index: 1, .. })));
+        assert!(
+            w.iter()
+                .any(|x| matches!(x, MultimodalWarning::AttachmentUnparseable { index: 1, .. }))
+        );
     }
 
     #[test]
@@ -907,9 +919,10 @@ mod tests {
             },
         ];
         let w = validate_attachments(&atts, &c, None);
-        assert!(w
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::DuplicateId { id } if id == "dup")));
+        assert!(
+            w.iter()
+                .any(|x| matches!(x, MultimodalWarning::DuplicateId { id } if id == "dup"))
+        );
     }
 
     #[test]
@@ -935,8 +948,9 @@ mod tests {
             }]
         });
         let w = validate_metadata_attachments(&bad, &c, None);
-        assert!(w
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. })));
+        assert!(
+            w.iter()
+                .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. }))
+        );
     }
 }

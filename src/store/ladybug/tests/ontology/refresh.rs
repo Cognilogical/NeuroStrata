@@ -1,8 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::{delete_row_raw, rule_payload};
 use crate::store::ladybug::tests::ontology::support::{
-    ontology_payload, ontology_row_metadata, rule_shape, seed_registry_row, seed_row,
-    set_row_metadata, test_store, OWL,
+    OWL, ontology_payload, ontology_row_metadata, rule_shape, seed_registry_row, seed_row,
+    set_row_metadata, test_store,
 };
 use serde_json::json;
 
@@ -118,11 +118,11 @@ async fn refresh_ontology_registry_metadata_wins_over_ontology_rows() {
     let domain_path = "https://neurostrata.org/vocab#domain";
 
     let registry_shape = format!(
-            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
              <{shape_iri}> a sh:NodeShape ;\n\
                  sh:targetClass <{rule_class}> ;\n\
                  sh:property [ sh:path <{domain_path}> ; sh:minCount 1 ; sh:message \"registry shape wins\" ] .\n"
-        );
+    );
     let mut registry_metadata = crate::registry::registry_metadata(&[]);
     registry_metadata["vocabulary"] = json!({
         "equivalents": [[thing, registry_target]]
@@ -141,11 +141,11 @@ async fn refresh_ontology_registry_metadata_wins_over_ontology_rows() {
     seed_row(&store, "probe", &registry_id, &registry_payload).await;
 
     let row_shape = format!(
-            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
              <{shape_iri}> a sh:NodeShape ;\n\
                  sh:targetClass <{rule_class}> ;\n\
                  sh:property [ sh:path <{domain_path}> ; sh:minCount 2 ; sh:message \"row shape loses\" ] .\n"
-        );
+    );
     let row_vocabulary_ttl = format!(
         "@prefix owl: <{OWL}> .\n\
              <{thing}> owl:equivalentClass <{row_target}> .\n\
@@ -299,11 +299,11 @@ async fn ontology_row_shapes_affect_strict_post_image_validation() {
         ),
     ] {
         let ttl = format!(
-                "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
                  <https://example.org/{id}> a sh:NodeShape ;\n\
                      sh:targetClass <{rule_class}> ;\n\
                      sh:property [ sh:path <{path}> ; sh:minCount 1 ; sh:message \"{message}\" ] .\n"
-            );
+        );
         seed_row(
             &store,
             "probe",
@@ -421,11 +421,11 @@ async fn refresh_ontology_skips_malformed_registry_shacl_without_partial_mutatio
     );
     let violations = idx.validate_strict_post_image(&rule_payload());
     assert!(
-            violations
-                .iter()
-                .any(|v| v.why.contains("row shape still loads")),
-            "a malformed registry SHACL document must be skipped without partial mutation: {violations:?}"
-        );
+        violations
+            .iter()
+            .any(|v| v.why.contains("row shape still loads")),
+        "a malformed registry SHACL document must be skipped without partial mutation: {violations:?}"
+    );
 }
 
 #[tokio::test]

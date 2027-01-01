@@ -281,11 +281,7 @@ fn git_output(args: &[&str]) -> Option<String> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 fn suites_to_run(suite: BenchSuite) -> Vec<BenchSuite> {
@@ -513,12 +509,12 @@ pub async fn run_benchmarks(cfg: &BenchConfig) -> anyhow::Result<PerfReceipt> {
     }
 
     if let Some(path) = &cfg.output {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create output directory {}", parent.display())
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create output directory {}", parent.display())
+            })?;
         }
         let serialized = serde_json::to_string_pretty(&receipt)
             .context("failed to serialize benchmark receipt")?;

@@ -7,7 +7,7 @@
 //! both columns at creation, the same values the start-up backfill uses.
 
 use super::super::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 async fn origin_test_store() -> LadybugStore {
     let dir = std::env::temp_dir().join(format!("ns-link-origin-{}", uuid::Uuid::new_v4()));

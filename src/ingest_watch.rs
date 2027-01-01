@@ -600,10 +600,10 @@ fn translate_native_event(
                     // events, so both of their sides are re-checked (NF2).
                     // A reused cookie consumes its newest half in this root,
                     // never an older From that would mis-pair (P3-1).
-                    if let Some(root) = watch_root.as_ref() {
-                        if let Some(key) = newest_pending_in_root(&pending, root, cookie) {
-                            return pending.remove(&key).map(|half| (key.from, half.at));
-                        }
+                    if let Some(root) = watch_root.as_ref()
+                        && let Some(key) = newest_pending_in_root(&pending, root, cookie)
+                    {
+                        return pending.remove(&key).map(|half| (key.from, half.at));
                     }
                     // A move across a watched-root boundary (outer <-> nested)
                     // is one rename whose two sides land in different
@@ -937,18 +937,17 @@ impl NotifyEventSource {
         let dropped_roots_clone = Arc::clone(&dropped_roots);
         let tx_clone = tx.clone();
         let watcher = notify::recommended_watcher(move |res: Result<Event, Error>| {
-            if let Ok(ev) = res {
-                if let Some(watch_event) =
+            if let Ok(ev) = res
+                && let Some(watch_event) =
                     translate_native_event(&ev, &pending_renames_clone, &watched_roots_clone)
-                {
-                    enqueue_coalesced(
-                        &tx_clone,
-                        &queued_paths_clone,
-                        &dropped_roots_clone,
-                        &watched_roots_clone,
-                        watch_event,
-                    );
-                }
+            {
+                enqueue_coalesced(
+                    &tx_clone,
+                    &queued_paths_clone,
+                    &dropped_roots_clone,
+                    &watched_roots_clone,
+                    watch_event,
+                );
             }
         })?;
         Ok(NotifyEventSource {
@@ -1014,10 +1013,8 @@ impl WatchEventSource for NotifyEventSource {
                 .map_err(|err| format!("could not watch {}: {err}", normalized.display()))
         })();
         if let Err(err) = watch_result {
-            if newly_registered {
-                if let Ok(mut roots) = self.watched_roots.lock() {
-                    roots.remove(&normalized);
-                }
+            if newly_registered && let Ok(mut roots) = self.watched_roots.lock() {
+                roots.remove(&normalized);
             }
             return Err(err);
         }
@@ -1980,10 +1977,10 @@ impl IngestWatchService {
         entries.sort();
         let mut roots = Vec::new();
         for (entry_namespace, entry_path) in entries {
-            if let Some(filter) = namespace {
-                if entry_namespace != filter {
-                    continue;
-                }
+            if let Some(filter) = namespace
+                && entry_namespace != filter
+            {
+                continue;
             }
             let runtime = state
                 .roots
@@ -2127,10 +2124,10 @@ impl IngestWatchService {
             if active.contains(key) || now < *at || due.contains(key) {
                 continue;
             }
-            if let Some(burst) = bursts.get(key) {
-                if !flush_due(burst.first, burst.last, now) {
-                    continue;
-                }
+            if let Some(burst) = bursts.get(key)
+                && !flush_due(burst.first, burst.last, now)
+            {
+                continue;
             }
             due.push(key.clone());
         }
@@ -2178,10 +2175,11 @@ impl IngestWatchService {
                     earliest = candidate;
                 }
             }
-            if let Some(retry) = retries.get(&key) {
-                if *retry > now && *retry < earliest {
-                    earliest = *retry;
-                }
+            if let Some(retry) = retries.get(&key)
+                && *retry > now
+                && *retry < earliest
+            {
+                earliest = *retry;
             }
         }
         earliest
@@ -2259,12 +2257,10 @@ impl IngestWatchService {
             // re-created one for a root that is already gone (P3-3).
             let mut state = self.lock_state()?;
             let root_exists = state.roots.contains_key(key);
-            if root_exists {
-                if let Some(at) = retry_at {
-                    self.lock_retry_at()
-                        .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
-                        .insert(key.clone(), at);
-                }
+            if root_exists && let Some(at) = retry_at {
+                self.lock_retry_at()
+                    .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
+                    .insert(key.clone(), at);
             }
             let mut bursts = self
                 .lock_bursts()
@@ -2711,9 +2707,11 @@ mod tests {
             service.bursts.lock().unwrap().contains_key(&key),
             "dropped root must arm a re-ingest burst"
         );
-        assert!(service
-            .due_keys(tokio::time::Instant::now() + QUIET_PERIOD + Duration::from_millis(1))
-            .contains(&key));
+        assert!(
+            service
+                .due_keys(tokio::time::Instant::now() + QUIET_PERIOD + Duration::from_millis(1))
+                .contains(&key)
+        );
     }
 
     #[test]
@@ -3232,11 +3230,13 @@ mod tests {
             "a root we cannot watch must never be recorded as active"
         );
         source.watch_root(dir.path()).expect("a real root watches");
-        assert!(source
-            .watched_roots
-            .lock()
-            .unwrap()
-            .contains(&normalize_watch_path(dir.path())));
+        assert!(
+            source
+                .watched_roots
+                .lock()
+                .unwrap()
+                .contains(&normalize_watch_path(dir.path()))
+        );
         source.unwatch_root(dir.path()).expect("unwatch");
     }
 
@@ -4207,9 +4207,11 @@ mod tests {
         let inside = base.join("src");
         let registration = service.register("NeuroStrata", &inside).unwrap();
         assert_eq!(registration.canonical_path, inside);
-        assert!(service
-            .register("NeuroStrata", &PathBuf::from("/tmp"))
-            .is_err());
+        assert!(
+            service
+                .register("NeuroStrata", &PathBuf::from("/tmp"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -4376,18 +4378,20 @@ mod tests {
         ) -> WatchEvent {
             let mut discarded: Vec<(WatchEventKind, std::path::PathBuf)> = Vec::new();
             loop {
-                let ev =
-                    match tokio::time::timeout(std::time::Duration::from_secs(2), source.recv())
-                        .await
-                    {
-                        Ok(Some(ev)) => ev,
-                        Ok(None) => {
-                            panic!("event channel closed waiting for {kinds:?} on {path:?}")
-                        }
-                        Err(_) => panic!(
+                let ev = match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    source.recv(),
+                )
+                .await
+                {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => {
+                        panic!("event channel closed waiting for {kinds:?} on {path:?}")
+                    }
+                    Err(_) => panic!(
                         "event timeout waiting for {kinds:?} on {path:?}; discarded: {discarded:?}"
                     ),
-                    };
+                };
                 if kinds.contains(&ev.kind) && ev.path == path {
                     return ev;
                 }
@@ -5088,9 +5092,11 @@ mod tests {
             .register("NeuroStrata", &canonical)
             .expect("register succeeds while the event loop is active");
         assert!(service.status(None).roots[0].watch_active);
-        assert!(service
-            .unregister("NeuroStrata", &canonical)
-            .expect("unwatch succeeds while the event loop is active"));
+        assert!(
+            service
+                .unregister("NeuroStrata", &canonical)
+                .expect("unwatch succeeds while the event loop is active")
+        );
         assert!(service.status(None).roots.is_empty());
         let _ = shutdown_tx.send(());
         handle.await.unwrap().unwrap();
@@ -5222,9 +5228,11 @@ mod tests {
             .lock()
             .unwrap()
             .insert(key.clone(), now + Duration::from_secs(30));
-        assert!(service
-            .unregister("NeuroStrata", &canonical)
-            .expect("unregister succeeds"));
+        assert!(
+            service
+                .unregister("NeuroStrata", &canonical)
+                .expect("unregister succeeds")
+        );
         assert!(!service.bursts.lock().unwrap().contains_key(&key));
         assert!(!service.retry_at.lock().unwrap().contains_key(&key));
         assert!(service.due_keys(now + Duration::from_secs(60)).is_empty());
@@ -5259,16 +5267,20 @@ mod tests {
             tokio::spawn(async move { service.fire(&key).await })
         };
         entered.notified().await;
-        assert!(fire_service
-            .unregister("NeuroStrata", &canonical)
-            .expect("unregister while fire in flight"));
+        assert!(
+            fire_service
+                .unregister("NeuroStrata", &canonical)
+                .expect("unregister while fire in flight")
+        );
         let _ = gate_tx.send(());
         handle.await.unwrap().expect("fire completes");
         assert!(!fire_service.bursts.lock().unwrap().contains_key(&key));
         assert!(!fire_service.retry_at.lock().unwrap().contains_key(&key));
-        assert!(fire_service
-            .due_keys(tokio::time::Instant::now() + Duration::from_secs(60))
-            .is_empty());
+        assert!(
+            fire_service
+                .due_keys(tokio::time::Instant::now() + Duration::from_secs(60))
+                .is_empty()
+        );
     }
 
     /// R10: a failed unwatch must not leave the watch leaked with the
@@ -5599,16 +5611,20 @@ mod tests {
 
         assert!(service.unregister("NeuroStrata", &canonical).unwrap());
         assert!(!service.lock_state().unwrap().roots.contains_key(&key));
-        assert!(service
-            .bursts
-            .lock()
-            .unwrap_or_else(recover_poisoned)
-            .is_empty());
-        assert!(service
-            .retry_at
-            .lock()
-            .unwrap_or_else(recover_poisoned)
-            .is_empty());
+        assert!(
+            service
+                .bursts
+                .lock()
+                .unwrap_or_else(recover_poisoned)
+                .is_empty()
+        );
+        assert!(
+            service
+                .retry_at
+                .lock()
+                .unwrap_or_else(recover_poisoned)
+                .is_empty()
+        );
     }
 
     /// A path shared by two namespaces keeps its OS watch until the last
@@ -5640,11 +5656,13 @@ mod tests {
             unwatched.lock().unwrap().is_empty(),
             "a path another namespace still owns must stay watched"
         );
-        assert!(service
-            .lock_state()
-            .unwrap()
-            .roots
-            .contains_key(&("B".to_string(), canonical.clone())));
+        assert!(
+            service
+                .lock_state()
+                .unwrap()
+                .roots
+                .contains_key(&("B".to_string(), canonical.clone()))
+        );
 
         assert!(service.unregister("B", &canonical).unwrap());
         assert_eq!(*unwatched.lock().unwrap(), vec![canonical.clone()]);
@@ -5813,11 +5831,13 @@ mod tests {
         // The inactive flag is the retry: a later ensure_runtime re-arms it.
         *refuse_rearm.lock().unwrap() = None;
         service.ensure_runtime("NeuroStrata", &inner).unwrap();
-        assert!(service
-            .status(None)
-            .roots
-            .iter()
-            .all(|root| root.watch_active));
+        assert!(
+            service
+                .status(None)
+                .roots
+                .iter()
+                .all(|root| root.watch_active)
+        );
         assert!(armed.lock().unwrap().contains(&inner));
     }
 

@@ -432,10 +432,10 @@ impl ActiveMeshNode {
     /// transport handle drops; the node stays in the active map until forgotten.
     #[allow(dead_code)]
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.pump.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        if let Ok(mut guard) = self.pump.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
         }
     }
 
@@ -465,9 +465,8 @@ fn mesh_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn active_mesh_nodes(
-) -> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ActiveMeshNode>>>
-{
+fn active_mesh_nodes()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ActiveMeshNode>>> {
     static NODES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ActiveMeshNode>>>,
     > = std::sync::OnceLock::new();

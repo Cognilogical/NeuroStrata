@@ -213,6 +213,7 @@ pub struct IngestOutcome {
     pub id: String,
     pub turtle: String,
     pub triple_count: usize,
+    #[allow(dead_code)]
     pub memory_payload: MemoryPayload,
 }
 
@@ -305,7 +306,7 @@ fn valid_double(s: &str) -> bool {
         return true;
     }
     let body = strip_sign(s);
-    let exp_at = body.find(|c| c == 'e' || c == 'E');
+    let exp_at = body.find(['e', 'E']);
     let (mantissa, exponent) = match exp_at {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
@@ -329,11 +330,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
         4 | 6 | 9 | 11 => 30,
         2 => {
             let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-            if leap {
-                29
-            } else {
-                28
-            }
+            if leap { 29 } else { 28 }
         }
         _ => 0,
     }
@@ -988,24 +985,24 @@ async fn retarget_sibling_references<S: VectorStore + ?Sized>(
                     let mut rewritten: Vec<Value> = Vec::with_capacity(arr.len());
                     let mut arr_changed = false;
                     for item in arr.iter() {
-                        if let Some(raw) = item.as_str() {
-                            if is_sibling(raw) {
-                                arr_changed = true;
-                                let replacement = if raw.contains("::") {
-                                    format!("{namespace}::{primary_id}")
-                                } else {
-                                    primary_id.to_string()
-                                };
-                                if replacement != candidate_id
-                                    && replacement != format!("{namespace}::{candidate_id}")
-                                    && !rewritten
-                                        .iter()
-                                        .any(|v| v.as_str() == Some(replacement.as_str()))
-                                {
-                                    rewritten.push(Value::String(replacement));
-                                }
-                                continue;
+                        if let Some(raw) = item.as_str()
+                            && is_sibling(raw)
+                        {
+                            arr_changed = true;
+                            let replacement = if raw.contains("::") {
+                                format!("{namespace}::{primary_id}")
+                            } else {
+                                primary_id.to_string()
+                            };
+                            if replacement != candidate_id
+                                && replacement != format!("{namespace}::{candidate_id}")
+                                && !rewritten
+                                    .iter()
+                                    .any(|v| v.as_str() == Some(replacement.as_str()))
+                            {
+                                rewritten.push(Value::String(replacement));
                             }
+                            continue;
                         }
                         if !rewritten.iter().any(|v| v == item) {
                             rewritten.push(item.clone());
@@ -1020,16 +1017,16 @@ async fn retarget_sibling_references<S: VectorStore + ?Sized>(
                 }
             }
 
-            if let Some(Value::String(sup)) = meta_obj.get("superseded_by").cloned() {
-                if is_sibling(&sup) {
-                    let replacement = if sup.contains("::") {
-                        format!("{namespace}::{primary_id}")
-                    } else {
-                        primary_id.to_string()
-                    };
-                    meta_obj.insert("superseded_by".to_string(), Value::String(replacement));
-                    changed = true;
-                }
+            if let Some(Value::String(sup)) = meta_obj.get("superseded_by").cloned()
+                && is_sibling(&sup)
+            {
+                let replacement = if sup.contains("::") {
+                    format!("{namespace}::{primary_id}")
+                } else {
+                    primary_id.to_string()
+                };
+                meta_obj.insert("superseded_by".to_string(), Value::String(replacement));
+                changed = true;
             }
 
             for (decl_id, meta_key, target_id) in &edge_additions {
@@ -1072,7 +1069,7 @@ mod tests {
     use super::*;
     use crate::rdf::ontology::DomainEntry;
     use crate::store::ladybug::LadybugStore;
-    use oxrdf::Term;
+
     use oxttl::TurtleParser;
 
     const NS: &str = "urn:neurostrata:ns#";
@@ -1197,12 +1194,16 @@ mod tests {
             .expect("emitted turtle parses");
         assert_eq!(parsed.len(), 2);
         let rdf_type = oxrdf::vocab::rdf::TYPE;
-        assert!(parsed
-            .iter()
-            .any(|t| t.predicate.as_str() == rdf_type.as_str()));
-        assert!(parsed
-            .iter()
-            .any(|t| t.predicate.as_str() == format!("{NS}hasType")));
+        assert!(
+            parsed
+                .iter()
+                .any(|t| t.predicate.as_str() == rdf_type.as_str())
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|t| t.predicate.as_str() == format!("{NS}hasType"))
+        );
 
         let payload = &batch.memory_payload;
         assert_eq!(payload.memory_type, "fact");
@@ -1682,7 +1683,7 @@ mod tests {
     #[tokio::test]
     async fn namespace_must_be_non_empty() {
         let index = make_index();
-        let store = LadybugStore::for_testing(&temp_store_dir(), 4).expect("open temp db");
+        let store = LadybugStore::for_testing(temp_store_dir(), 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         let err = ingest_bounded_classification(
             &store,

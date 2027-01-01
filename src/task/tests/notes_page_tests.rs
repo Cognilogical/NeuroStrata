@@ -379,7 +379,9 @@ async fn a_fresh_claim_returns_the_latest_notes_the_handoff_and_a_pointer_to_old
     assert_eq!(task["last_handoff"]["index"], json!(0), "{reply}");
     assert_eq!(
         task["older_notes"],
-        json!("7 older notes: read them with neurostrata_task_get, notes_before: 7 (notes_limit 1-20 a page, default 5), or notes_query: <text> to find one."),
+        json!(
+            "7 older notes: read them with neurostrata_task_get, notes_before: 7 (notes_limit 1-20 a page, default 5), or notes_query: <text> to find one."
+        ),
         "{reply}"
     );
     // The pointer works: notes_before 7 returns the page below.

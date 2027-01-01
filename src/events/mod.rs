@@ -24,10 +24,10 @@ pub use self::bus::{OutboxConfig, ThalamicBus};
 pub use self::event::ThalamicPulse;
 pub use self::outbox::{DurableDelivery, EventClass, EventOutbox, EventOutboxError, MeshCapture};
 pub use self::subscriber::{
-    current_delivery, with_delivery, BackpressureEvent, BusMetrics, MemorySubscriber,
-    RecursionToken, SubscriberContext, SubscriberError,
+    BackpressureEvent, BusMetrics, MemorySubscriber, RecursionToken, SubscriberContext,
+    SubscriberError, current_delivery, with_delivery,
 };
 pub use self::subscribers::{
-    check_export_freshness, clear_export_freshness, EpisodicPointerEcho, ExportFreshnessDirty,
-    GuardEventLog,
+    EpisodicPointerEcho, ExportFreshnessDirty, GuardEventLog, check_export_freshness,
+    clear_export_freshness,
 };

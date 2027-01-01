@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::formal_kernel::{
-    evaluate_workflow_stage_transition, KernelWorkflowEvent, KernelWorkflowStage,
+    KernelWorkflowEvent, KernelWorkflowStage, evaluate_workflow_stage_transition,
 };
 
 /// A lifecycle stage in the pluggable workflow.

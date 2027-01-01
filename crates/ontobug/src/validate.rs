@@ -12,17 +12,17 @@ use std::fmt;
 
 // The rudof SHACL engine types; underlying rudof::ir::IRSchema etc.
 use rudof_iri::IriS;
-use rudof_rdf::rdf_core::term::Object;
 pub use rudof_rdf::rdf_core::RDFFormat;
+use rudof_rdf::rdf_core::term::Object;
 use rudof_rdf::rdf_impl::{OxigraphInMemory, ReaderMode};
 use shacl::ir::IRSchema;
 use shacl::rdf::ShaclParser;
 use shacl::types::Target;
+use shacl::validator::ShaclConfig;
+pub use shacl::validator::ShaclValidationMode as Mode;
 use shacl::validator::engine::{Engine, NativeEngine, SparqlEngine};
 use shacl::validator::processor::ShaclProcessor;
 use shacl::validator::report::ValidationReport;
-use shacl::validator::ShaclConfig;
-pub use shacl::validator::ShaclValidationMode as Mode;
 use shex_ast::compact::ShapeMapParser;
 use shex_ast::ir::map_state::MapState;
 use shex_ast::ir::schema_ir::SchemaIR;
@@ -818,8 +818,7 @@ mod tests {
         <http://example.org/S> <http://www.w3.org/ns/shacl#property> <http://example.org/P> .\n\
         <http://example.org/P> <http://www.w3.org/ns/shacl#path> <http://example.org/name> .\n\
         <http://example.org/P> <http://www.w3.org/ns/shacl#minCount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
-    const NT_PERSON: &str =
-        "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .\n";
+    const NT_PERSON: &str = "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .\n";
     const NT_NAME: &str = "<http://example.org/a> <http://example.org/name> \"Ada\" .\n";
 
     /// `shacl` as it was before `check` was split out: the always-run

@@ -48,8 +48,8 @@ fn cfg_test_item_const_expr_braces_do_not_swallow_production() {
     );
 
     let wal_attack = format!(
-            "{valid_wal}\n#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\nfn sneaky(path: &std::path::Path, cfg: SystemConfig) -> Result<Database> {{\n    let _ = Database::new(path, cfg);\n    let _ = 1 > 0;\n    unreachable!()\n}}\n"
-        );
+        "{valid_wal}\n#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\nfn sneaky(path: &std::path::Path, cfg: SystemConfig) -> Result<Database> {{\n    let _ = Database::new(path, cfg);\n    let _ = 1 > 0;\n    unreachable!()\n}}\n"
+    );
     let wal_attack_modules = vec![("ladybug.rs".to_string(), wal_attack)];
     let error = check_wal_recovery_modules_contract(&wal_attack_modules).expect_err(
         "extra production Database::new after const-expr cfg(test) struct must fail census",
@@ -212,8 +212,8 @@ fn cfg_test_item_const_expr_braces_fail_closed() {
 fn negative_projection_preserves_executable_attribute_arguments() {
     let valid_wal = wal_recovery_source_fixture();
     let exact_repro = format!(
-            "{valid_wal}\n#[tracing::instrument(skip_all, fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {{}}\n"
-        );
+        "{valid_wal}\n#[tracing::instrument(skip_all, fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {{}}\n"
+    );
     let modules = vec![("ladybug.rs".to_string(), exact_repro)];
     let positive = production_ladybug_sources(&modules)
         .expect("positive projection must strip tracing::instrument");
@@ -238,49 +238,49 @@ fn negative_projection_preserves_executable_attribute_arguments() {
     );
 
     for (label, snippet) in [
-            (
-                "single-segment proc macro",
-                "#[instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {}\n",
-            ),
-            (
-                "cfg_attr wrapping executable attribute",
-                "#[cfg_attr(not(test), tracing::instrument(fields(opened = Database::new(path, cfg).is_ok())))]\nfn traced() {}\n",
-            ),
-            (
-                "executable attribute before cfg(test)",
-                "#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\n#[cfg(test)]\nfn sneaky() {}\n",
-            ),
-            (
-                "doc macro expression",
-                "#[doc = my_macro!(Database::new(path, cfg))]\nfn documented() {}\n",
-            ),
-        ] {
-            let source = format!("{valid_wal}\n{snippet}");
-            let case_modules = vec![("ladybug.rs".to_string(), source)];
-            let Err(error) = check_wal_recovery_modules_contract(&case_modules) else {
-                panic!("{label} must fail WAL census");
-            };
-            assert!(
-                error.contains("every production open"),
-                "{label}: error must name single-opener invariant: {error}"
-            );
-        }
+        (
+            "single-segment proc macro",
+            "#[instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {}\n",
+        ),
+        (
+            "cfg_attr wrapping executable attribute",
+            "#[cfg_attr(not(test), tracing::instrument(fields(opened = Database::new(path, cfg).is_ok())))]\nfn traced() {}\n",
+        ),
+        (
+            "executable attribute before cfg(test)",
+            "#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\n#[cfg(test)]\nfn sneaky() {}\n",
+        ),
+        (
+            "doc macro expression",
+            "#[doc = my_macro!(Database::new(path, cfg))]\nfn documented() {}\n",
+        ),
+    ] {
+        let source = format!("{valid_wal}\n{snippet}");
+        let case_modules = vec![("ladybug.rs".to_string(), source)];
+        let Err(error) = check_wal_recovery_modules_contract(&case_modules) else {
+            panic!("{label} must fail WAL census");
+        };
+        assert!(
+            error.contains("every production open"),
+            "{label}: error must name single-opener invariant: {error}"
+        );
+    }
 
     for (label, snippet) in [
-            (
-                "cfg(test) before executable attribute",
-                "#[cfg(test)]\n#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn real_test() {}\n",
-            ),
-            (
-                "plain doc literal",
-                "#[doc = \"Database::new(path, cfg)\"]\nconst DOC: &str = \"\";\n",
-            ),
-        ] {
-            let source = format!("{valid_wal}\n{snippet}");
-            let case_modules = vec![("ladybug.rs".to_string(), source)];
-            check_wal_recovery_modules_contract(&case_modules)
-                .unwrap_or_else(|error| panic!("{label} must pass WAL census: {error}"));
-        }
+        (
+            "cfg(test) before executable attribute",
+            "#[cfg(test)]\n#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn real_test() {}\n",
+        ),
+        (
+            "plain doc literal",
+            "#[doc = \"Database::new(path, cfg)\"]\nconst DOC: &str = \"\";\n",
+        ),
+    ] {
+        let source = format!("{valid_wal}\n{snippet}");
+        let case_modules = vec![("ladybug.rs".to_string(), source)];
+        check_wal_recovery_modules_contract(&case_modules)
+            .unwrap_or_else(|error| panic!("{label} must pass WAL census: {error}"));
+    }
 }
 
 #[test]
@@ -346,81 +346,81 @@ fn cfg_test_inline_const_and_async_move_blocks_preserve_following_statements() {
     }
 
     for (label, snippet, expected_kept, expected_dropped) in [
-            (
-                "inline const block method tail",
-                "fn f() {\n    #[cfg(test)] const { 1 }.to_string(); pub fn keep() {}\n}\n",
-                "keep",
-                "to_string",
-            ),
-            (
-                "inline const block internal open stripped",
-                "fn f() {\n    #[cfg(test)] const { Database::new(request.local_path, config); } pub fn keep() {}\n}\n",
-                "keep",
-                "Database::new(",
-            ),
-            (
-                "const item with brace initializer",
-                "#[cfg(test)] const X: usize = { 1 + 2 }; pub fn keep() {}\n",
-                "keep",
-                "usize",
-            ),
-            (
-                "const underscore item",
-                "#[cfg(test)] const _: () = { () }; pub fn keep() {}\n",
-                "keep",
-                "const",
-            ),
-            (
-                "const fn item",
-                "#[cfg(test)] const fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
-                "keep",
-                "Database::new(",
-            ),
-            (
-                "const/**/fn item",
-                "#[cfg(test)] const/**/fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
-                "keep",
-                "Database::new(",
-            ),
-            (
-                "const unsafe fn item",
-                "#[cfg(test)] const unsafe fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
-                "keep",
-                "Database::new(",
-            ),
-            (
-                "const async fn item",
-                "#[cfg(test)] const async fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
-                "keep",
-                "Database::new(",
-            ),
-            (
-                "const extern fn item",
-                "#[cfg(test)] const extern \"C\" fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
-                "keep",
-                "Database::new(",
-            ),
-        ] {
-            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                };
-                let scanned = scanned
-                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
-                assert!(
-                    scanned[0].1.contains(expected_kept),
-                    "{label} ({projection}): expected {expected_kept:?} preserved, got: {}",
-                    scanned[0].1
-                );
-                assert!(
-                    !scanned[0].1.contains(expected_dropped),
-                    "{label} ({projection}): expected {expected_dropped:?} stripped, got: {}",
-                    scanned[0].1
-                );
-            }
+        (
+            "inline const block method tail",
+            "fn f() {\n    #[cfg(test)] const { 1 }.to_string(); pub fn keep() {}\n}\n",
+            "keep",
+            "to_string",
+        ),
+        (
+            "inline const block internal open stripped",
+            "fn f() {\n    #[cfg(test)] const { Database::new(request.local_path, config); } pub fn keep() {}\n}\n",
+            "keep",
+            "Database::new(",
+        ),
+        (
+            "const item with brace initializer",
+            "#[cfg(test)] const X: usize = { 1 + 2 }; pub fn keep() {}\n",
+            "keep",
+            "usize",
+        ),
+        (
+            "const underscore item",
+            "#[cfg(test)] const _: () = { () }; pub fn keep() {}\n",
+            "keep",
+            "const",
+        ),
+        (
+            "const fn item",
+            "#[cfg(test)] const fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+            "keep",
+            "Database::new(",
+        ),
+        (
+            "const/**/fn item",
+            "#[cfg(test)] const/**/fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+            "keep",
+            "Database::new(",
+        ),
+        (
+            "const unsafe fn item",
+            "#[cfg(test)] const unsafe fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+            "keep",
+            "Database::new(",
+        ),
+        (
+            "const async fn item",
+            "#[cfg(test)] const async fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+            "keep",
+            "Database::new(",
+        ),
+        (
+            "const extern fn item",
+            "#[cfg(test)] const extern \"C\" fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+            "keep",
+            "Database::new(",
+        ),
+    ] {
+        let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
+            };
+            let scanned = scanned
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            assert!(
+                scanned[0].1.contains(expected_kept),
+                "{label} ({projection}): expected {expected_kept:?} preserved, got: {}",
+                scanned[0].1
+            );
+            assert!(
+                !scanned[0].1.contains(expected_dropped),
+                "{label} ({projection}): expected {expected_dropped:?} stripped, got: {}",
+                scanned[0].1
+            );
         }
+    }
 }

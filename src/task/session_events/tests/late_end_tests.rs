@@ -43,9 +43,9 @@ fn the_plugin_keeps_a_report_only_while_the_daemon_trusts_its_time() {
     );
     let start_ttl_ms = plugin_ms("SESSION_EVENT_START_PENDING_TTL_MS");
     assert!(
-            start_ttl_ms < OCCURRED_AT_MAX_CEILING_SECS * 1000,
-            "plugin start TTL {start_ttl_ms} ms must stay below the daemon's {OCCURRED_AT_MAX_CEILING_SECS} s"
-        );
+        start_ttl_ms < OCCURRED_AT_MAX_CEILING_SECS * 1000,
+        "plugin start TTL {start_ttl_ms} ms must stay below the daemon's {OCCURRED_AT_MAX_CEILING_SECS} s"
+    );
 }
 
 /// An end and the start that replaces it, flushed late (the plugin's
@@ -284,9 +284,11 @@ async fn event_ids_sharing_a_128_character_prefix_are_not_one_replay_key() {
     let prefix = "e".repeat(128);
     let first_id = format!("{prefix}-1");
     let second_id = format!("{prefix}-2");
-    assert!(SessionEvent::from_json(&json!({ "event_id": first_id }))
-        .event_id
-        .is_none());
+    assert!(
+        SessionEvent::from_json(&json!({ "event_id": first_id }))
+            .event_id
+            .is_none()
+    );
     let at_limit = SessionEvent::from_json(&json!({ "event_id": prefix }));
     assert_eq!(at_limit.event_id.as_deref(), Some(prefix.as_str()));
 
@@ -343,7 +345,7 @@ async fn an_end_that_finds_stale_claims_still_keeps_them_from_its_resend() {
         };
         send(&f, "admin", end.clone(), NOW).await;
         for (id, seen_at_before) in &seen_before {
-            let c = claim_of(&f.store, *id).await;
+            let c = claim_of(&f.store, id).await;
             assert!(c.ended.is_none(), "timed={timed} {id}: stale, not ended");
             assert_eq!(
                 c.end_event_ids,

@@ -1,8 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::registry_payload;
 use crate::store::ladybug::tests::ontology::support::{
-    drift_findings, graph_entries, graph_state, ontology_metadata, ontology_payload,
-    set_row_metadata, test_store, OWL,
+    OWL, drift_findings, graph_entries, graph_state, ontology_metadata, ontology_payload,
+    set_row_metadata, test_store,
 };
 use serde_json::json;
 

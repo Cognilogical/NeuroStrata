@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -435,7 +435,7 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
         None => {
             return Err(anyhow!(
                 "calibration.json missing feature_schema (expected {LAYA_PAIR_FEATURE_SCHEMA_V1})"
-            ))
+            ));
         }
         Some(x) => x
             .as_str()
@@ -541,13 +541,13 @@ fn load_bundle_tokenizer(root: &Path) -> Result<BundleTokenizerLoad> {
                 .map_err(|e| anyhow!("Cannot read tokenizer.json at {}: {e}", path.display()))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BundleTokenizerLoad::Absent)
+            return Ok(BundleTokenizerLoad::Absent);
         }
         Err(e) => {
             return Err(anyhow!(
                 "Cannot read tokenizer.json at {}: {e}",
                 path.display()
-            ))
+            ));
         }
     };
     // Parse first so a corrupt present file is always a hard error, even if it
@@ -824,31 +824,29 @@ impl LayaOnnxProvider {
         // Tolerance allows JSON decimal round-trips (same semantic value may
         // serialize to a different f32 bit pattern) while still failing closed
         // on genuinely different temperatures.
-        if calibration_temperature_explicit {
-            if let (Some(ct), Some(mt)) = (
+        if calibration_temperature_explicit
+            && let (Some(ct), Some(mt)) = (
                 calibration.as_ref().map(|c| c.temperature),
                 manifest_temperature,
-            ) {
-                if !temperatures_match(ct, mt) {
-                    return Err(anyhow!("Manifest/calibration temperature mismatch"));
-                }
-            }
+            )
+            && !temperatures_match(ct, mt)
+        {
+            return Err(anyhow!("Manifest/calibration temperature mismatch"));
         }
-        if let Some(mt) = manifest_temperature {
-            if !temperatures_match(mt, anchor.temperature) {
-                return Err(anyhow!(
-                    "Manifest temperature does not match external trust anchor"
-                ));
-            }
+        if let Some(mt) = manifest_temperature
+            && !temperatures_match(mt, anchor.temperature)
+        {
+            return Err(anyhow!(
+                "Manifest temperature does not match external trust anchor"
+            ));
         }
-        if calibration_temperature_explicit {
-            if let Some(ct) = calibration.as_ref().map(|c| c.temperature) {
-                if !temperatures_match(ct, anchor.temperature) {
-                    return Err(anyhow!(
-                        "Calibration temperature does not match external trust anchor"
-                    ));
-                }
-            }
+        if calibration_temperature_explicit
+            && let Some(ct) = calibration.as_ref().map(|c| c.temperature)
+            && !temperatures_match(ct, anchor.temperature)
+        {
+            return Err(anyhow!(
+                "Calibration temperature does not match external trust anchor"
+            ));
         }
         // Every scoring path uses the external pin, including linear
         // calibration whose file omitted the optional temperature (the parser
@@ -1309,57 +1307,55 @@ impl LayaOnnxProvider {
         // Keep the journal when the target is not a complete bundle: it is the
         // only record of the previous content a later recovery could restore.
         let mut cleanup_ok = target_is_complete;
-        if target_is_complete {
-            if let Some(old) = old_content.filter(|s| !s.is_empty()) {
-                if !Self::is_safe_bundle_child_name(old) {
-                    tracing::warn!(
-                        old_content = %old,
-                        "ignoring unsafe Laya swap journal old_content"
-                    );
-                    cleanup_ok = false;
-                } else if !Self::is_recorded_orphan_name(old, name) {
-                    // A safe name is not enough: the journal may only name
-                    // content this bundle itself created, never a sibling.
-                    tracing::warn!(
-                        old_content = %old,
-                        bundle = %name,
-                        "ignoring Laya swap journal old_content not owned by this bundle"
-                    );
-                    cleanup_ok = false;
-                } else {
-                    let old_dir = parent.join(old);
-                    // A malformed journal must never delete the live target (or
-                    // the whole bundle parent), and a symlinked child must not
-                    // escape the bundle parent.
-                    let target_real = std::fs::canonicalize(&target).ok();
-                    let old_real = std::fs::canonicalize(&old_dir).ok();
-                    let parent_real = std::fs::canonicalize(parent).ok();
-                    let old_present = std::fs::symlink_metadata(&old_dir).is_ok();
-                    let escapes_parent = match (&old_real, &parent_real) {
-                        (Some(or), Some(pr)) => or.strip_prefix(pr).is_err(),
-                        // An existing path that cannot be resolved is not
-                        // evidence of containment: refuse instead of deleting.
-                        (None, Some(_)) if old_present => true,
-                        _ => false,
-                    };
-                    if old_dir != target
-                        && old_dir != parent
-                        && !(old_real.is_some() && old_real == target_real)
-                        && !(old_real.is_some() && old_real == parent_real)
-                        && !escapes_parent
-                    {
-                        match std::fs::remove_dir_all(&old_dir) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    old_dir = %old_dir.display(),
-                                    "failed to remove previous Laya bundle content; preserving cleanup state for retry"
-                                );
-                                Self::record_orphan(parent, name, old);
-                                cleanup_ok = false;
-                            }
+        if target_is_complete && let Some(old) = old_content.filter(|s| !s.is_empty()) {
+            if !Self::is_safe_bundle_child_name(old) {
+                tracing::warn!(
+                    old_content = %old,
+                    "ignoring unsafe Laya swap journal old_content"
+                );
+                cleanup_ok = false;
+            } else if !Self::is_recorded_orphan_name(old, name) {
+                // A safe name is not enough: the journal may only name
+                // content this bundle itself created, never a sibling.
+                tracing::warn!(
+                    old_content = %old,
+                    bundle = %name,
+                    "ignoring Laya swap journal old_content not owned by this bundle"
+                );
+                cleanup_ok = false;
+            } else {
+                let old_dir = parent.join(old);
+                // A malformed journal must never delete the live target (or
+                // the whole bundle parent), and a symlinked child must not
+                // escape the bundle parent.
+                let target_real = std::fs::canonicalize(&target).ok();
+                let old_real = std::fs::canonicalize(&old_dir).ok();
+                let parent_real = std::fs::canonicalize(parent).ok();
+                let old_present = std::fs::symlink_metadata(&old_dir).is_ok();
+                let escapes_parent = match (&old_real, &parent_real) {
+                    (Some(or), Some(pr)) => or.strip_prefix(pr).is_err(),
+                    // An existing path that cannot be resolved is not
+                    // evidence of containment: refuse instead of deleting.
+                    (None, Some(_)) if old_present => true,
+                    _ => false,
+                };
+                if old_dir != target
+                    && old_dir != parent
+                    && !(old_real.is_some() && old_real == target_real)
+                    && !(old_real.is_some() && old_real == parent_real)
+                    && !escapes_parent
+                {
+                    match std::fs::remove_dir_all(&old_dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                old_dir = %old_dir.display(),
+                                "failed to remove previous Laya bundle content; preserving cleanup state for retry"
+                            );
+                            Self::record_orphan(parent, name, old);
+                            cleanup_ok = false;
                         }
                     }
                 }
@@ -1546,14 +1542,14 @@ impl LayaOnnxProvider {
             );
             return Ok(());
         }
-        if let Some(old) = journal.old_content.as_deref() {
-            if !Self::is_safe_bundle_child_name(old) {
-                tracing::warn!(
-                    old_content = %old,
-                    "ignoring interrupted Laya swap journal with unsafe old_content"
-                );
-                return Ok(());
-            }
+        if let Some(old) = journal.old_content.as_deref()
+            && !Self::is_safe_bundle_child_name(old)
+        {
+            tracing::warn!(
+                old_content = %old,
+                "ignoring interrupted Laya swap journal with unsafe old_content"
+            );
+            return Ok(());
         }
         match std::fs::symlink_metadata(target) {
             Ok(md) if md.file_type().is_symlink() => {
@@ -1791,48 +1787,45 @@ impl JudgmentProvider for LayaOnnxProvider {
                     - 0.5)
                     * 6.0;
                 let mut decided: Option<(f32, &'static str, f32)> = None;
-                if let Some((input_name, width)) = session_input.as_ref() {
-                    if !is_stub_model {
-                        // Prefer the width the session actually declares; retry
-                        // the other supported width so legacy [1,2] graphs keep
-                        // working without inspecting brittle ValueType fields.
-                        let widths: [usize; 2] = if *width == 2 { [2, 6] } else { [6, 2] };
-                        let session_ref = session_arc
-                            .as_ref()
-                            .expect("session_input implies a session");
-                        let mut session = session_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        for w in widths {
-                            let feature_vec: Vec<f32> = if w == 2 {
-                                vec![features[1], features[0]]
-                            } else {
-                                features.to_vec()
-                            };
-                            let arr = match ndarray::Array2::from_shape_vec((1, w), feature_vec) {
-                                Ok(a) => a,
-                                Err(_) => continue,
-                            };
-                            let value = match ort::value::Value::from_array(arr) {
-                                Ok(v) => v,
-                                Err(_) => continue,
-                            };
-                            match session.run(ort::inputs![input_name.as_str() => value]) {
-                                Ok(outputs) => {
-                                    let logit =
-                                        outputs.iter().next().and_then(
-                                            |(_name, value)| match value.try_extract_tensor::<f32>()
-                                            {
-                                                Ok((_, data)) => laya_logit_from_tensor(data),
-                                                Err(_) => None,
-                                            },
-                                        );
-                                    if let Some(logit) = logit {
-                                        decided =
-                                            Some((logit, "laya-onnx-model-logit", temperature));
-                                        break;
+                if let Some((input_name, width)) = session_input.as_ref()
+                    && !is_stub_model
+                {
+                    // Prefer the width the session actually declares; retry
+                    // the other supported width so legacy [1,2] graphs keep
+                    // working without inspecting brittle ValueType fields.
+                    let widths: [usize; 2] = if *width == 2 { [2, 6] } else { [6, 2] };
+                    let session_ref = session_arc
+                        .as_ref()
+                        .expect("session_input implies a session");
+                    let mut session = session_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    for w in widths {
+                        let feature_vec: Vec<f32> = if w == 2 {
+                            vec![features[1], features[0]]
+                        } else {
+                            features.to_vec()
+                        };
+                        let arr = match ndarray::Array2::from_shape_vec((1, w), feature_vec) {
+                            Ok(a) => a,
+                            Err(_) => continue,
+                        };
+                        let value = match ort::value::Value::from_array(arr) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        match session.run(ort::inputs![input_name.as_str() => value]) {
+                            Ok(outputs) => {
+                                let logit = outputs.iter().next().and_then(|(_name, value)| {
+                                    match value.try_extract_tensor::<f32>() {
+                                        Ok((_, data)) => laya_logit_from_tensor(data),
+                                        Err(_) => None,
                                     }
+                                });
+                                if let Some(logit) = logit {
+                                    decided = Some((logit, "laya-onnx-model-logit", temperature));
+                                    break;
                                 }
-                                Err(_) => continue,
                             }
+                            Err(_) => continue,
                         }
                     }
                 }
@@ -2087,7 +2080,7 @@ pub fn laya_input_width(session: &Session) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::laya::{builtin_onnx_model_bytes, LAYA_PAIR_FEATURE_NAMES};
+    use crate::laya::{LAYA_PAIR_FEATURE_NAMES, builtin_onnx_model_bytes};
 
     /// Write the explicit whitespace tokenizer a bundle must carry now that
     /// `load()` fails closed on an absent tokenizer.json.
@@ -2209,7 +2202,7 @@ mod tests {
             let p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
                 .expect("bundle with manifest and model loads");
             assert_eq!(p.state(), RuntimeState::Unavailable); // fake model fails session creation
-                                                              // Manifest fields must be stored, not discarded.
+            // Manifest fields must be stored, not discarded.
             assert_eq!(p.model_version(), "v1");
             assert_eq!(p.embedder_id(), "laya");
             let _ = std::fs::remove_dir_all(&dir);
@@ -2756,8 +2749,8 @@ mod tests {
     }
 
     fn local_registry_with_bundle(root: &Path, manifest: &str) {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use sha2::{Digest, Sha256};
         use tar::Builder;
         let model_bytes = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
@@ -2850,13 +2843,15 @@ mod tests {
         std::fs::write(target.join("model.onnx"), b"installed-model").unwrap();
         std::fs::copy(root.join("registry.json"), target.join("registry.json")).unwrap();
 
-        assert!(LayaOnnxProvider::fetch_model_with_anchor(
-            "laya-test",
-            target.to_str().unwrap(),
-            &fetched_model_anchor("new-v2", CalibrationTier::Gold)
-        )
-        .await
-        .is_err());
+        assert!(
+            LayaOnnxProvider::fetch_model_with_anchor(
+                "laya-test",
+                target.to_str().unwrap(),
+                &fetched_model_anchor("new-v2", CalibrationTier::Gold)
+            )
+            .await
+            .is_err()
+        );
         let manifest = std::fs::read_to_string(target.join("manifest.json")).unwrap();
         assert!(
             manifest.contains("installed-v1"),
@@ -2961,16 +2956,20 @@ mod tests {
         std::fs::write(target.join("model.onnx"), b"installed-model").unwrap();
         std::fs::copy(root.join("registry.json"), target.join("registry.json")).unwrap();
 
-        assert!(LayaOnnxProvider::fetch_model_with_anchor(
-            "laya-test",
-            target.to_str().unwrap(),
-            &fetched_model_anchor("new-v2", CalibrationTier::ProxyInternal)
-        )
-        .await
-        .is_err());
-        assert!(std::fs::read_to_string(target.join("manifest.json"))
-            .unwrap()
-            .contains("installed-v1"));
+        assert!(
+            LayaOnnxProvider::fetch_model_with_anchor(
+                "laya-test",
+                target.to_str().unwrap(),
+                &fetched_model_anchor("new-v2", CalibrationTier::ProxyInternal)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            std::fs::read_to_string(target.join("manifest.json"))
+                .unwrap()
+                .contains("installed-v1")
+        );
         assert_eq!(
             std::fs::read(target.join("model.onnx")).unwrap(),
             b"installed-model"
@@ -4878,10 +4877,8 @@ impl ArtifactProbeCache {
                             break None;
                         }
                     };
-                    if same_identity {
-                        if let Some(outcome) = outcome {
-                            return outcome;
-                        }
+                    if same_identity && let Some(outcome) = outcome {
+                        return outcome;
                     }
                 }
             }
@@ -4912,7 +4909,7 @@ impl LearningRuntimeManager {
             Err(e) => {
                 return LayaReadiness::Degraded {
                     reason: format!("runtime unavailable: {}", e),
-                }
+                };
             }
         };
         let tokenizer_path = runtime.model_cache.join("tokenizer.json");
@@ -4925,7 +4922,7 @@ impl LearningRuntimeManager {
                         meta.len(),
                         MAX_TOKENIZER_BYTES
                     ),
-                }
+                };
             }
             Ok(_) => match std::fs::read(&tokenizer_path) {
                 Ok(bytes) => bytes,
@@ -4936,13 +4933,13 @@ impl LearningRuntimeManager {
                             tokenizer_path.display(),
                             e
                         ),
-                    }
+                    };
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return LayaReadiness::Degraded {
                     reason: format!("tokenizer artifact missing: {}", tokenizer_path.display()),
-                }
+                };
             }
             Err(e) => {
                 return LayaReadiness::Degraded {
@@ -4951,7 +4948,7 @@ impl LearningRuntimeManager {
                         tokenizer_path.display(),
                         e
                     ),
-                }
+                };
             }
         };
         if let Err(e) = parse_bundle_tokenizer(&tokenizer_path, &tokenizer_bytes) {
@@ -5210,8 +5207,8 @@ mod ensure_ready_tests {
     }
 
     #[tokio::test]
-    async fn learning_runtime_manager_ensure_ready_degrades_on_stub_model_with_trainer_binary_present(
-    ) {
+    async fn learning_runtime_manager_ensure_ready_degrades_on_stub_model_with_trainer_binary_present()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
@@ -5497,8 +5494,8 @@ mod ensure_ready_tests {
     }
 
     #[tokio::test]
-    async fn learning_runtime_manager_ensure_ready_degrades_when_trainer_present_but_tokenizer_missing(
-    ) {
+    async fn learning_runtime_manager_ensure_ready_degrades_when_trainer_present_but_tokenizer_missing()
+     {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("laya-train"), b"#!/bin/sh\n").unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));

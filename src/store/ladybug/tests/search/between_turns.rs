@@ -69,9 +69,11 @@ async fn a_linked_row_the_search_never_ranked_is_dropped_when_superseded() {
     let found = found.unwrap();
     assert_eq!(found_ids(&found.results), with_the_link);
     let by_link = found.results[1].evidence.iter().flatten();
-    assert!(by_link
-        .map(|e| e.kind.clone())
-        .eq([crate::traits::EvidenceKind::OneHop]));
+    assert!(
+        by_link
+            .map(|e| e.kind.clone())
+            .eq([crate::traits::EvidenceKind::OneHop])
+    );
     let (found, _) = search_with_a_write_behind_it(&store, 1, supersede_generation).await;
     assert_eq!(found_ids(&found.unwrap().results), ["seed"]);
     let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;

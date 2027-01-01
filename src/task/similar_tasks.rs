@@ -4,7 +4,7 @@
 //! when it is a duplicate.
 
 use crate::traits::{DedupCandidateScope, RawDistanceCandidate, RawDistanceQuery, VectorStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The cosine at or above which an unfinished task is listed. Measured on the
 /// built-in embedding model.

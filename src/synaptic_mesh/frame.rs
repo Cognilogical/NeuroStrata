@@ -10,7 +10,7 @@ use crate::did::{
     canonical_signing_bytes, decode_base58btc, decode_base64, encode_base58btc, encode_base64,
     public_key_from_did, sign, signer_did, verify,
 };
-use crate::formal_kernel::{evaluate_sovereignty_gate, KernelSovereigntyDecision};
+use crate::formal_kernel::{KernelSovereigntyDecision, evaluate_sovereignty_gate};
 use crate::synaptic_mesh::record::MeshRecord;
 
 /// Maximum wire frame size (1 MiB).
@@ -157,6 +157,7 @@ pub struct SyncHello {
 /// Tri-Strata + World State payload variants carried inside a [`MeshFrame`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum MeshPayloadKind {
     CognitiveDelta {
         record: MeshRecord,

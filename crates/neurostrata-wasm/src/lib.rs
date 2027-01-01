@@ -221,25 +221,24 @@ impl WasmStore {
                         });
                         continue;
                     }
-                    if let Some(expected) = &existing.embedding_id {
-                        if !expected.is_empty()
-                            && rec.embedding_id.as_deref().is_none_or(|e| e != expected)
-                        {
-                            skipped += 1;
-                            warnings.push(LoadWarning {
-                                id: id.clone(),
-                                reason: "EmbeddingMismatch".to_string(),
-                            });
-                            continue;
-                        }
+                    if let Some(expected) = &existing.embedding_id
+                        && !expected.is_empty()
+                        && rec.embedding_id.as_deref().is_none_or(|e| e != expected)
+                    {
+                        skipped += 1;
+                        warnings.push(LoadWarning {
+                            id: id.clone(),
+                            reason: "EmbeddingMismatch".to_string(),
+                        });
+                        continue;
                     }
                 }
             }
             let ns_data = store.namespaces.entry(ns.clone()).or_default();
-            if let Some(vec) = &rec.vector {
-                if ns_data.vector_dims.is_none() {
-                    ns_data.vector_dims = Some(vec.len());
-                }
+            if let Some(vec) = &rec.vector
+                && ns_data.vector_dims.is_none()
+            {
+                ns_data.vector_dims = Some(vec.len());
             }
             // Backfill so a first record with `embedding_id: None` does not
             // permanently block a later record from establishing it.
@@ -364,7 +363,7 @@ impl WasmEngine {
                     warnings: vec![],
                     error: Some(format!("invalid snapshot JSON: {}", e)),
                 })
-                .unwrap()
+                .unwrap();
             }
         };
         match WasmStore::from_snapshot(parsed, self.store.now_unix) {
@@ -437,12 +436,11 @@ impl WasmEngine {
             include_archived,
             include_structural: false,
         };
-        if let Some(ns) = self.store.namespaces.get(namespace) {
-            if let Some(rec) = ns.records.get(id) {
-                if is_visible(rec, self.store.now_unix, &opts) {
-                    return serde_json::to_string(rec).unwrap();
-                }
-            }
+        if let Some(ns) = self.store.namespaces.get(namespace)
+            && let Some(rec) = ns.records.get(id)
+            && is_visible(rec, self.store.now_unix, &opts)
+        {
+            return serde_json::to_string(rec).unwrap();
         }
         "null".to_string()
     }
@@ -474,7 +472,7 @@ impl WasmEngine {
                         warnings: vec![],
                         error: Some("invalid filter JSON".to_string()),
                     })
-                    .unwrap()
+                    .unwrap();
                 }
             }
         };
@@ -666,14 +664,14 @@ impl WasmEngine {
             if !is_visible(rec, self.store.now_unix, &opts) {
                 continue;
             }
-            if let Some(vec) = &rec.vector {
-                if vec.len() == expected_dims {
-                    let score = cosine_similarity(query_vec, vec);
-                    hits.push(SearchHit {
-                        id: rec.id.clone(),
-                        score,
-                    });
-                }
+            if let Some(vec) = &rec.vector
+                && vec.len() == expected_dims
+            {
+                let score = cosine_similarity(query_vec, vec);
+                hits.push(SearchHit {
+                    id: rec.id.clone(),
+                    score,
+                });
             }
         }
         hits.sort_by(|a, b| {
@@ -747,10 +745,12 @@ mod tests {
         };
         let (_, report) = WasmStore::from_snapshot(file, 0).unwrap();
         assert!(report.skipped >= 1);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.reason == "DimensionMismatch"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.reason == "DimensionMismatch")
+        );
     }
 
     #[test]
@@ -768,10 +768,12 @@ mod tests {
         };
         let (_, report) = WasmStore::from_snapshot(file, 0).unwrap();
         assert!(report.skipped >= 1);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.reason == "EmbeddingMismatch"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.reason == "EmbeddingMismatch")
+        );
     }
 
     #[test]

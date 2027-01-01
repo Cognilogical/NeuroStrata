@@ -17,16 +17,16 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::manifest::Trust;
 use super::outbox::{
-    is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
+    OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED, Outbox, OutboxEntry, is_shareable_memory_type,
 };
 use super::record::{
-    AppliedOrigin, Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship,
-    MESH_RECORD_SCHEMA_VERSION,
+    AppliedOrigin, Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, MeshRecord, RdfBlock,
+    Relationship,
 };
 use super::storage::MeshStorage;
 use crate::rdf::build_mesh_canonical_nquads;
@@ -180,15 +180,14 @@ pub fn drain_once(
                 )
             })
             .unwrap_or(false)
-    {
-        if let Err(e) = write_compressed_bundle(
+        && let Err(e) = write_compressed_bundle(
             &mesh.root().join("bundles"),
             &format!("drain-{}", Utc::now().timestamp_millis()),
             &committed_records,
-        ) {
-            report.bundle_error = Some(e.clone());
-            tracing::warn!("SynapticMesh compressed bundle write failed: {e}");
-        }
+        )
+    {
+        report.bundle_error = Some(e.clone());
+        tracing::warn!("SynapticMesh compressed bundle write failed: {e}");
     }
 
     // Mark committed AFTER the commit: a crash before this line leaves the
@@ -505,10 +504,10 @@ fn apply_one(
             return Ok((ApplyOutcome::AlreadyApplied, None));
         }
         if independent_collision {
-            if let Some((pkey, did, pubkey)) = &signing_keypair {
-                if let Err(e) = sign_record_with_keypair(&mut record, pkey, did, pubkey) {
-                    return Err(format!("SynapticMesh record signing failed: {e}"));
-                }
+            if let Some((pkey, did, pubkey)) = &signing_keypair
+                && let Err(e) = sign_record_with_keypair(&mut record, pkey, did, pubkey)
+            {
+                return Err(format!("SynapticMesh record signing failed: {e}"));
             }
             let reason = format!(
                 "independent {} record collision at {} (existing author '{}', incoming author '{}')",
@@ -566,10 +565,10 @@ fn apply_one(
     // was built before the watermark stamp (J7), so rebuild from the record's
     // own RDF block when there was no prior on-disk record.
     let rdf_template = existing_rdf.as_ref().or(record.rdf.as_ref());
-    if let Some(template) = rdf_template {
-        if let Some(new_rdf) = rebuild_rdf_block(&record, template) {
-            record.rdf = Some(new_rdf);
-        }
+    if let Some(template) = rdf_template
+        && let Some(new_rdf) = rebuild_rdf_block(&record, template)
+    {
+        record.rdf = Some(new_rdf);
     }
 
     // Seal the final stored form: every mutation above (lifecycle
@@ -577,10 +576,10 @@ fn apply_one(
     // signature covers exactly what is written and exported below. The
     // seal uses the SAME keypair the gate loaded and probed — it does
     // not load the key a second time.
-    if let Some((pkey, did, pubkey)) = &signing_keypair {
-        if let Err(e) = sign_record_with_keypair(&mut record, pkey, did, pubkey) {
-            return Err(format!("SynapticMesh record signing failed: {e}"));
-        }
+    if let Some((pkey, did, pubkey)) = &signing_keypair
+        && let Err(e) = sign_record_with_keypair(&mut record, pkey, did, pubkey)
+    {
+        return Err(format!("SynapticMesh record signing failed: {e}"));
     }
 
     // Oversized-record size cap: refuse records larger than 1 MiB to keep
@@ -597,27 +596,23 @@ fn apply_one(
     // RDF patch sidecar (spec: NEUROSTRATA_MESH_RDF_PATCH opt-in): rebuild a
     // Stream from the record's canonical N-Quads block and write its patch
     // serialization next to the record file. Fail-soft.
-    if let Some(ref rdf_block) = record.rdf {
-        if std::env::var("NEUROSTRATA_MESH_RDF_PATCH").is_ok() {
-            if let Ok(stream) = crate::streaming::Stream::from_nquads(
-                &rdf_block.quads,
-                crate::streaming::PatchOp::Add,
-            ) {
-                if !stream.is_empty() {
-                    let patch_path = path.with_extension("rdfpatch");
-                    match std::fs::write(&patch_path, stream.to_patch()) {
-                        Ok(()) => tracing::debug!(
-                            "SynapticMesh RDF patch ({} quads) written to {}",
-                            stream.len(),
-                            patch_path.display()
-                        ),
-                        Err(e) => tracing::warn!(
-                            "SynapticMesh RDF patch write to {} failed: {e}",
-                            patch_path.display()
-                        ),
-                    }
-                }
-            }
+    if let Some(ref rdf_block) = record.rdf
+        && std::env::var("NEUROSTRATA_MESH_RDF_PATCH").is_ok()
+        && let Ok(stream) =
+            crate::streaming::Stream::from_nquads(&rdf_block.quads, crate::streaming::PatchOp::Add)
+        && !stream.is_empty()
+    {
+        let patch_path = path.with_extension("rdfpatch");
+        match std::fs::write(&patch_path, stream.to_patch()) {
+            Ok(()) => tracing::debug!(
+                "SynapticMesh RDF patch ({} quads) written to {}",
+                stream.len(),
+                patch_path.display()
+            ),
+            Err(e) => tracing::warn!(
+                "SynapticMesh RDF patch write to {} failed: {e}",
+                patch_path.display()
+            ),
         }
     }
 
@@ -651,15 +646,14 @@ fn build_record(
     };
 
     let mut relationships: Vec<Relationship> = Vec::new();
-    if let Some(supersedes) = entry.metadata.get("supersedes").and_then(|v| v.as_str()) {
-        if let Some(target) =
+    if let Some(supersedes) = entry.metadata.get("supersedes").and_then(|v| v.as_str())
+        && let Some(target) =
             parse_or_derive_mesh_uuid(&entry.namespace, &entry.memory_type, supersedes)
-        {
-            relationships.push(Relationship {
-                kind: "supersedes".to_string(),
-                target,
-            });
-        }
+    {
+        relationships.push(Relationship {
+            kind: "supersedes".to_string(),
+            target,
+        });
     }
 
     // Build canonical RDF block (Phase 1 dual-write: always emit canonical payload)
@@ -873,12 +867,11 @@ pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, St
 /// the stripped fields are unauthenticated legacy hints. Never sign with it.
 pub(crate) fn legacy_signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
     // J4: an unknown scheme must never be offered the legacy payload.
-    if let Some(scheme) = record.signature_scheme {
-        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
-            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
-        {
-            return Err(format!("unknown signature_scheme {scheme}"));
-        }
+    if let Some(scheme) = record.signature_scheme
+        && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+        && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+    {
+        return Err(format!("unknown signature_scheme {scheme}"));
     }
     let mut val = serde_json::to_value(record).map_err(|e| e.to_string())?;
     if let Some(object) = val.as_object_mut() {
@@ -1217,7 +1210,7 @@ fn load_existing(path: &Path) -> Result<Option<MeshRecord>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synaptic_mesh::import::{verify_record_signature, SignatureDisposition};
+    use crate::synaptic_mesh::import::{SignatureDisposition, verify_record_signature};
     use crate::synaptic_mesh::outbox::outbox_dir_for;
     use std::process::Command;
 
@@ -1361,7 +1354,7 @@ mod tests {
         fn new() -> Self {
             let lock = BUNDLE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let prior = std::env::var_os("NEUROSTRATA_MESH_BUNDLE_ZSTD");
-            std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", "1");
+            unsafe { std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", "1") };
             Self { _lock: lock, prior }
         }
     }
@@ -1369,8 +1362,8 @@ mod tests {
     impl Drop for BundleEnvGuard {
         fn drop(&mut self) {
             match &self.prior {
-                Some(value) => std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", value),
-                None => std::env::remove_var("NEUROSTRATA_MESH_BUNDLE_ZSTD"),
+                Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", value) },
+                None => unsafe { std::env::remove_var("NEUROSTRATA_MESH_BUNDLE_ZSTD") },
             }
         }
     }
@@ -2184,11 +2177,13 @@ mod tests {
         assert_eq!(roundtrip[0], record);
 
         let loaded = &roundtrip[0];
-        assert!(loaded
-            .patch
-            .as_ref()
-            .map(|p| !p.is_empty())
-            .unwrap_or(false));
+        assert!(
+            loaded
+                .patch
+                .as_ref()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false)
+        );
     }
 
     // ---- issue #46: sign AFTER preservation + RDF rebuild -----------------

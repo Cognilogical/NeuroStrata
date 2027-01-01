@@ -6,7 +6,7 @@
 //! additive to `task_validate`; nothing computed here is ever copied into a
 //! gate `violations` array.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const W_GRAPH_NO_EXPANSION: &str = "W_GRAPH_NO_EXPANSION";
@@ -130,10 +130,10 @@ pub fn applicable_triggers_from_ledger(
         if !attributed(event, active_ids) {
             continue;
         }
-        if let Some(id) = event.get("trigger_id").and_then(Value::as_str) {
-            if is_trigger_id(id) {
-                found.insert(id.to_string());
-            }
+        if let Some(id) = event.get("trigger_id").and_then(Value::as_str)
+            && is_trigger_id(id)
+        {
+            found.insert(id.to_string());
         }
         if let Some(ids) = event.get("prescribed_action_ids").and_then(Value::as_array) {
             for value in ids {
@@ -266,10 +266,10 @@ fn merge_expected(map: &mut BTreeMap<String, Option<i64>>, id: &str, ts: Option<
         Some(slot) => {
             if slot.is_none() {
                 *slot = ts;
-            } else if let (Some(cur), Some(new)) = (*slot, ts) {
-                if new > cur {
-                    *slot = Some(new);
-                }
+            } else if let (Some(cur), Some(new)) = (*slot, ts)
+                && new > cur
+            {
+                *slot = Some(new);
             }
         }
         None => {
@@ -322,10 +322,10 @@ fn proof_proves(
             continue;
         }
         if let Some(prescribed_ts) = expected.get(value) {
-            if let (Some(real), Some(prescribed)) = (event_ts, *prescribed_ts) {
-                if real < prescribed {
-                    continue;
-                }
+            if let (Some(real), Some(prescribed)) = (event_ts, *prescribed_ts)
+                && real < prescribed
+            {
+                continue;
             }
             return true;
         }
@@ -362,10 +362,10 @@ pub fn compute_advisories(input: &AdvisoryInput<'_>) -> AdvisoryReport {
     // un-resolve a still-applicable prescription.
     let mut expected: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for signal in input.applicable_trigger_ids {
-        if let Some((prefix, _)) = signal.split_once(':') {
-            if is_trigger_id(prefix) {
-                merge_expected(&mut expected, signal, None);
-            }
+        if let Some((prefix, _)) = signal.split_once(':')
+            && is_trigger_id(prefix)
+        {
+            merge_expected(&mut expected, signal, None);
         }
     }
     for event in unique_events(input.ledger) {
@@ -375,10 +375,10 @@ pub fn compute_advisories(input: &AdvisoryInput<'_>) -> AdvisoryReport {
         let ts = receipt_ts(event);
         if let Some(ids) = event.get("prescribed_action_ids").and_then(Value::as_array) {
             for value in ids.iter().filter_map(Value::as_str) {
-                if let Some((prefix, _)) = value.split_once(':') {
-                    if is_trigger_id(prefix) {
-                        merge_expected(&mut expected, value, ts);
-                    }
+                if let Some((prefix, _)) = value.split_once(':')
+                    && is_trigger_id(prefix)
+                {
+                    merge_expected(&mut expected, value, ts);
                 }
             }
         }
@@ -488,9 +488,9 @@ pub fn compute_advisories(input: &AdvisoryInput<'_>) -> AdvisoryReport {
         genuine_lookup_coverage: !distinct_tools.is_empty(),
         distinct_graph_tools: distinct_tools.len(),
         high_blast_radius_unexplored: high_blast_unexplored,
-        diff_tour_recommended: diff_tour_recommended,
+        diff_tour_recommended,
         taxonomy_available: input.taxonomy_available,
-        strategic_context_detected: strategic_context_detected,
+        strategic_context_detected,
         concept_grounding_linked: input.concept_grounding_linked,
         recommendations,
         unresolved_trigger_ids,
@@ -612,28 +612,36 @@ mod tests {
         };
 
         let advise = report_for(&mk("advise"));
-        assert!(advise["recommendations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|w| w != W_ONTOLOGY_STRATEGIC_MISS));
-        assert!(advise["unresolved_trigger_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t != T_STRATEGIC));
+        assert!(
+            advise["recommendations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w != W_ONTOLOGY_STRATEGIC_MISS)
+        );
+        assert!(
+            advise["unresolved_trigger_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t != T_STRATEGIC)
+        );
 
         let tree = report_for(&mk("tree"));
-        assert!(tree["recommendations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w == W_ONTOLOGY_STRATEGIC_MISS));
-        assert!(tree["unresolved_trigger_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t == T_STRATEGIC));
+        assert!(
+            tree["recommendations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == W_ONTOLOGY_STRATEGIC_MISS)
+        );
+        assert!(
+            tree["unresolved_trigger_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == T_STRATEGIC)
+        );
     }
 
     // Task 13 P1-2: a prescribing receipt never resolves its own prescription.
@@ -820,14 +828,16 @@ mod tests {
             "hops >= 2 must normalize to the prescribed two-hop args"
         );
         assert_eq!(related.ids, vec!["seed".to_string()]);
-        assert!(dispatch_proof(
-            HIGH_BLAST_TOOL,
-            Some("related"),
-            Some(&json!({ "namespace": "NS", "id": "seed", "max_hops": 1 })),
-            Some(T_HIGH_BLAST),
-            "NS"
-        )
-        .is_none());
+        assert!(
+            dispatch_proof(
+                HIGH_BLAST_TOOL,
+                Some("related"),
+                Some(&json!({ "namespace": "NS", "id": "seed", "max_hops": 1 })),
+                Some(T_HIGH_BLAST),
+                "NS"
+            )
+            .is_none()
+        );
         assert!(
             dispatch_proof(
                 DIFF_TOOL,
@@ -1009,7 +1019,7 @@ mod tests {
             compute_advisories(&AdvisoryInput {
                 ledger,
                 active_task_ids: &active,
-                allowed_graph_tools: &vec![PATH_TOOL, TAXONOMY_TOOL],
+                allowed_graph_tools: &[PATH_TOOL, TAXONOMY_TOOL],
                 applicable_trigger_ids: &applicable,
                 taxonomy_available: true,
                 concept_grounding_linked: false,

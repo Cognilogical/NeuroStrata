@@ -2,7 +2,7 @@ use super::*;
 use crate::store::ladybug::tests::common::{
     create_form_scan_edge, create_form_scan_row, retired_test_payload, retired_test_store,
 };
-use crate::store::ladybug::tests::graph_read::support::{hop_links, one_hop_by_list_scan, HopRows};
+use crate::store::ladybug::tests::graph_read::support::{HopRows, hop_links, one_hop_by_list_scan};
 use serde_json::json;
 
 /// The first hop looks its start node up by key and reads the neighbor

@@ -6,7 +6,7 @@ pub mod service;
 pub mod source;
 
 pub use self::model::{
-    ContextItem, ContextRequest, EgressPolicy, SourceIdentity, CONTEXT_PLAN_SCHEMA_VERSION,
+    CONTEXT_PLAN_SCHEMA_VERSION, ContextItem, ContextRequest, EgressPolicy, SourceIdentity,
 };
 pub use self::plan::Budget;
 pub use self::render::render as render_plan_text;

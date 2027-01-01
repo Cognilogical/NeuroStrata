@@ -4,7 +4,7 @@
 //! ledger, with labeled tiers, component-disjoint splitting, and gold-standard
 //! partitions. Exported as `build_dedup_dataset` (Task 6 Step 5).
 
-use crate::learning::labels::{derive_labels, LabelRule, LabelTier};
+use crate::learning::labels::{LabelRule, LabelTier, derive_labels};
 use crate::learning::observation::{DecisionObservation, LearningOutcome, LearningOutcomeKind};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

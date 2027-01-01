@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    count_memory, insert_row, insert_row_with_location, memory_ddl, open, query_count, seed,
-    stored_namespace, FaultGuard,
+    FaultGuard, count_memory, insert_row, insert_row_with_location, memory_ddl, open, query_count,
+    seed, stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{
     memory_ddl_without_namespace, namespace_recovery_chunk_rows, namespace_recovery_payload,
@@ -173,11 +173,13 @@ async fn a_null_row_inserted_between_recovery_attempts_does_not_inherit_the_exce
         Some(QUARANTINE_NAMESPACE),
         "a row that appeared after the interruption is not covered"
     );
-    assert!(store
-        .get("alpha", "src/c.rs")
-        .await
-        .expect("alpha lookup")
-        .is_none());
+    assert!(
+        store
+            .get("alpha", "src/c.rs")
+            .await
+            .expect("alpha lookup")
+            .is_none()
+    );
 }
 
 /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the eligibility ledger is only
@@ -190,14 +192,14 @@ async fn a_foreign_namespace_recovery_ledger_is_refused_and_left_untouched() {
     let db = dir.path().join("legacy.lbug");
     let legacy_row = insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#);
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, payload STRING, PRIMARY KEY (id))",
-                "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', payload: 'user-data'})",
-                legacy_row.as_str(),
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, payload STRING, PRIMARY KEY (id))",
+            "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', payload: 'user-data'})",
+            legacy_row.as_str(),
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("the open never blocks");
@@ -451,14 +453,16 @@ async fn a_forged_owner_or_extra_ledger_row_is_refused_and_left_untouched() {
 
     // Subcase B: a correct sentinel plus a row this migration never writes.
     let db = dir.path().join("extra-row.lbug");
-    let statements = [forged_schema,
-            format!(
-                "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '{{\"has_namespace_column\":true,\"pristine_legacy_store\":true,\"saw_scoped_row\":false}}'}})"
-            ),
-            format!(
-                "CREATE (:LegacyNamespaceRecoveryState {{id: 'user-extra', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '[\"src/a.rs\"]'}})"
-            ),
-            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#)];
+    let statements = [
+        forged_schema,
+        format!(
+            "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '{{\"has_namespace_column\":true,\"pristine_legacy_store\":true,\"saw_scoped_row\":false}}'}})"
+        ),
+        format!(
+            "CREATE (:LegacyNamespaceRecoveryState {{id: 'user-extra', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '[\"src/a.rs\"]'}})"
+        ),
+        insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+    ];
     let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
     seed(&db, &memory_ddl("id"), &statement_refs);
     let store = open(&db);

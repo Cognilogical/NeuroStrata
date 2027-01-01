@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    retired_test_payload, retired_test_store, PROBE_SOURCE,
+    PROBE_SOURCE, retired_test_payload, retired_test_store,
 };
 use crate::store::ladybug::tests::files::support::fallback_corpus;
 use serde_json::json;

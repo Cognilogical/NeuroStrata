@@ -1,3 +1,5 @@
+use crate::store::ladybug::QUARANTINE_NAMESPACE;
+use crate::store::ladybug::RowResult;
 use crate::store::ladybug::escape_ladybug_string;
 #[cfg(test)]
 use crate::store::ladybug::fault_injection;
@@ -12,8 +14,6 @@ use crate::store::ladybug::row_is_qualified_identity;
 use crate::store::ladybug::row_logical_path;
 use crate::store::ladybug::superseded_metadata;
 use crate::store::ladybug::table_exists_checked;
-use crate::store::ladybug::RowResult;
-use crate::store::ladybug::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 use lbug::Connection;
 
@@ -220,14 +220,14 @@ pub(in crate::store::ladybug) fn reconcile_publication_journaled(
             staged_rows.push(id.clone());
         }
     }
-    if !staged_rows.is_empty() {
-        if let Err(error) = conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1") {
-            let message = error.to_string().to_lowercase();
-            if message.contains("does not exist") || message.contains("not found") {
-                migrate_legacy_id_aliases(conn)?;
-            } else {
-                return Err(error.into());
-            }
+    if !staged_rows.is_empty()
+        && let Err(error) = conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1")
+    {
+        let message = error.to_string().to_lowercase();
+        if message.contains("does not exist") || message.contains("not found") {
+            migrate_legacy_id_aliases(conn)?;
+        } else {
+            return Err(error.into());
         }
     }
     for scoped_id in staged_rows {

@@ -2,7 +2,7 @@
 //! shows a full page does not carry it, unless the page fell back from the
 //! asked domain after the scan reached its bound or a picked row was lost.
 
-use super::search_reader_tests::{payload, search_as, store_and_tilt, NO_KEYWORD, QUERY};
+use super::search_reader_tests::{NO_KEYWORD, QUERY, payload, search_as, store_and_tilt};
 use super::*;
 
 const LINE: &str = "search_scan: incomplete";

@@ -18,7 +18,7 @@ use crate::events::{
     MemorySubscriber, RecursionToken, SubscriberContext, SubscriberError, ThalamicPulse,
 };
 use crate::synaptic_mesh::outbox::{
-    is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
+    OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED, Outbox, OutboxEntry, is_shareable_memory_type,
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
@@ -169,15 +169,16 @@ impl MemorySubscriber for MeshOutbox {
         // after the project left that mesh must never publish the pending
         // mutation into the NEW mesh; refuse so the entry stays unacknowledged
         // for an operator instead of silently crossing the boundary.
-        if let Some(capture) = capture {
-            if mesh_id != Uuid::nil() && capture.mesh_id != mesh_id {
-                return Err(anyhow::anyhow!(
-                    "durable event {} was captured for mesh {} but this daemon publishes to {}",
-                    delivery.map(|d| d.seq).unwrap_or(0),
-                    capture.mesh_id,
-                    mesh_id
-                ));
-            }
+        if let Some(capture) = capture
+            && mesh_id != Uuid::nil()
+            && capture.mesh_id != mesh_id
+        {
+            return Err(anyhow::anyhow!(
+                "durable event {} was captured for mesh {} but this daemon publishes to {}",
+                delivery.map(|d| d.seq).unwrap_or(0),
+                capture.mesh_id,
+                mesh_id
+            ));
         }
         let stamp = CaptureStamp {
             ts: ctx.ts,
@@ -519,6 +520,9 @@ pub async fn shareable_rows_for_mesh(
         .collect())
 }
 
+// The module sits above the public handlers it exercises; moving them above
+// it would churn far more than this lint is worth.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,11 +1201,13 @@ mod tests {
             .await
             .expect_err("a missing row must not be acknowledged");
         assert!(err.to_string().contains("missing"));
-        assert!(Outbox::open(&outbox_dir)
-            .unwrap()
-            .pending()
-            .unwrap()
-            .is_empty());
+        assert!(
+            Outbox::open(&outbox_dir)
+                .unwrap()
+                .pending()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

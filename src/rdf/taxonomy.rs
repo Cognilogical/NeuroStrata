@@ -20,16 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::domain;
 use crate::formal_kernel::{
-    classify_epistemic_status, compute_epistemic_coverage_bps, compute_frontier_leverage_bps,
-    realization_status_gap_bps, validate_skos_disjointness, validate_taxonomy_dag, EpistemicStatus,
+    EpistemicStatus, classify_epistemic_status, compute_epistemic_coverage_bps,
+    compute_frontier_leverage_bps, realization_status_gap_bps, validate_skos_disjointness,
+    validate_taxonomy_dag,
 };
 use crate::rdf::action::{
-    is_active_payload, ActionError, ActionSecurityContext, ActionWriteSet, EdgeDelta,
-    EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+    ActionError, ActionSecurityContext, ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead,
+    StagedMemoryWrite, is_active_payload,
 };
 use crate::store::ladybug::LadybugStore;
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
@@ -559,27 +560,27 @@ fn apply_access_controls_to_metadata(
     access_policy: Option<&Value>,
     visible_to: Option<&Value>,
 ) {
-    if let Some(vt) = visible_to {
-        if !vt.is_null() {
-            meta["visible_to"] = vt.clone();
-        }
+    if let Some(vt) = visible_to
+        && !vt.is_null()
+    {
+        meta["visible_to"] = vt.clone();
     }
-    if let Some(ap) = access_policy {
-        if !ap.is_null() {
-            meta["access_policy"] = ap.clone();
-            if meta.get("visible_to").is_none() {
-                let dummy = json!({ "access_policy": ap });
-                if !is_public_access_policy(&dummy) {
-                    let mut users: Vec<Value> = ap
-                        .get("allowed_users")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if users.is_empty() && !principal.trim().is_empty() {
-                        users.push(json!(principal));
-                    }
-                    meta["visible_to"] = Value::Array(users);
+    if let Some(ap) = access_policy
+        && !ap.is_null()
+    {
+        meta["access_policy"] = ap.clone();
+        if meta.get("visible_to").is_none() {
+            let dummy = json!({ "access_policy": ap });
+            if !is_public_access_policy(&dummy) {
+                let mut users: Vec<Value> = ap
+                    .get("allowed_users")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if users.is_empty() && !principal.trim().is_empty() {
+                    users.push(json!(principal));
                 }
+                meta["visible_to"] = Value::Array(users);
             }
         }
     }
@@ -651,10 +652,10 @@ fn extract_locations_from_payload(payload: &MemoryPayload) -> Vec<String> {
                 if !s.trim().is_empty() {
                     locs.insert(s.trim().to_string());
                 }
-            } else if let Some(path) = item.get("path").and_then(|v| v.as_str()) {
-                if !path.trim().is_empty() {
-                    locs.insert(path.trim().to_string());
-                }
+            } else if let Some(path) = item.get("path").and_then(|v| v.as_str())
+                && !path.trim().is_empty()
+            {
+                locs.insert(path.trim().to_string());
             }
         }
     }
@@ -664,29 +665,28 @@ fn extract_locations_from_payload(payload: &MemoryPayload) -> Vec<String> {
 fn collect_active_interface_names(active_rows: &[(String, MemoryPayload)]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (_id, pl) in active_rows {
-        if pl.memory_type == "interface_def" {
-            if let Some(name) = pl
+        if pl.memory_type == "interface_def"
+            && let Some(name) = pl
                 .metadata
                 .get("interface_def")
                 .and_then(|i| i.get("name").or_else(|| i.get("interface_slug")))
                 .and_then(|v| v.as_str())
-            {
-                out.insert(name.trim().to_string());
-            }
+        {
+            out.insert(name.trim().to_string());
         }
-        if pl.memory_type == "digital_twin_schema" {
-            if let Some(ts) = pl.metadata.get("twin_schema") {
-                let is_iface = ts
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|k| k == "interface");
-                if is_iface {
-                    if let Some(s) = ts.get("interface_slug").and_then(|v| v.as_str()) {
-                        out.insert(s.trim().to_string());
-                    }
-                    if let Some(s) = ts.get("schema_id").and_then(|v| v.as_str()) {
-                        out.insert(s.trim().to_string());
-                    }
+        if pl.memory_type == "digital_twin_schema"
+            && let Some(ts) = pl.metadata.get("twin_schema")
+        {
+            let is_iface = ts
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|k| k == "interface");
+            if is_iface {
+                if let Some(s) = ts.get("interface_slug").and_then(|v| v.as_str()) {
+                    out.insert(s.trim().to_string());
+                }
+                if let Some(s) = ts.get("schema_id").and_then(|v| v.as_str()) {
+                    out.insert(s.trim().to_string());
                 }
             }
         }
@@ -697,15 +697,14 @@ fn collect_active_interface_names(active_rows: &[(String, MemoryPayload)]) -> BT
 fn collect_active_action_slugs(active_rows: &[(String, MemoryPayload)]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (_id, pl) in active_rows {
-        if pl.memory_type == "action_type" {
-            if let Some(slug) = pl
+        if pl.memory_type == "action_type"
+            && let Some(slug) = pl
                 .metadata
                 .get("action_type")
                 .and_then(|a| a.get("slug"))
                 .and_then(|v| v.as_str())
-            {
-                out.insert(slug.trim().to_string());
-            }
+        {
+            out.insert(slug.trim().to_string());
         }
     }
     out
@@ -791,20 +790,19 @@ pub fn build_principal_taxonomy_view(
     // Track latest active concept row per slug across all active rows first to know which slugs are restricted.
     let mut all_concepts_latest: BTreeMap<String, (i64, String, MemoryPayload)> = BTreeMap::new();
     for (id, payload) in active_rows {
-        if payload.memory_type == "concept" {
-            if let Some(spec) = ConceptSpec::from_payload(payload) {
-                let vf = payload
-                    .metadata
-                    .get("valid_from")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let replace = all_concepts_latest
-                    .get(&spec.slug)
-                    .is_none_or(|(old_vf, old_id, _)| (vf, id) >= (*old_vf, old_id));
-                if replace {
-                    all_concepts_latest
-                        .insert(spec.slug.clone(), (vf, id.clone(), payload.clone()));
-                }
+        if payload.memory_type == "concept"
+            && let Some(spec) = ConceptSpec::from_payload(payload)
+        {
+            let vf = payload
+                .metadata
+                .get("valid_from")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let replace = all_concepts_latest
+                .get(&spec.slug)
+                .is_none_or(|(old_vf, old_id, _)| (vf, id) >= (*old_vf, old_id));
+            if replace {
+                all_concepts_latest.insert(spec.slug.clone(), (vf, id.clone(), payload.clone()));
             }
         }
         if crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata) {
@@ -822,20 +820,20 @@ pub fn build_principal_taxonomy_view(
     // Resolve latest active visible thesis
     let mut latest_thesis: Option<(i64, String, ThesisSpec, bool)> = None;
     for (id, payload) in &visible_rows {
-        if payload.memory_type == "thesis" {
-            if let Some(t) = ThesisSpec::from_payload(payload) {
-                let vf = payload
-                    .metadata
-                    .get("valid_from")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let is_pub = is_public_access_policy(&payload.metadata);
-                if latest_thesis
-                    .as_ref()
-                    .is_none_or(|(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id))
-                {
-                    latest_thesis = Some((vf, id.clone(), t, is_pub));
-                }
+        if payload.memory_type == "thesis"
+            && let Some(t) = ThesisSpec::from_payload(payload)
+        {
+            let vf = payload
+                .metadata
+                .get("valid_from")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let is_pub = is_public_access_policy(&payload.metadata);
+            if latest_thesis
+                .as_ref()
+                .is_none_or(|(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id))
+            {
+                latest_thesis = Some((vf, id.clone(), t, is_pub));
             }
         }
     }
@@ -849,20 +847,20 @@ pub fn build_principal_taxonomy_view(
     let mut visible_concepts_raw: BTreeMap<String, (i64, String, MemoryPayload, ConceptSpec)> =
         BTreeMap::new();
     for (id, payload) in &visible_rows {
-        if payload.memory_type == "concept" {
-            if let Some(spec) = ConceptSpec::from_payload(payload) {
-                let vf = payload
-                    .metadata
-                    .get("valid_from")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let replace = visible_concepts_raw
-                    .get(&spec.slug)
-                    .is_none_or(|(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id));
-                if replace {
-                    visible_concepts_raw
-                        .insert(spec.slug.clone(), (vf, id.clone(), payload.clone(), spec));
-                }
+        if payload.memory_type == "concept"
+            && let Some(spec) = ConceptSpec::from_payload(payload)
+        {
+            let vf = payload
+                .metadata
+                .get("valid_from")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let replace = visible_concepts_raw
+                .get(&spec.slug)
+                .is_none_or(|(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id));
+            if replace {
+                visible_concepts_raw
+                    .insert(spec.slug.clone(), (vf, id.clone(), payload.clone(), spec));
             }
         }
     }
@@ -989,12 +987,12 @@ pub fn build_principal_taxonomy_view(
         let mut descendants = BTreeSet::new();
         let mut queue: VecDeque<String> = narrower.iter().cloned().collect();
         while let Some(child) = queue.pop_front() {
-            if descendants.insert(child.clone()) {
-                if let Some(grandchildren) = derived_narrower_map.get(&child) {
-                    for gc in grandchildren {
-                        if !descendants.contains(gc) {
-                            queue.push_back(gc.clone());
-                        }
+            if descendants.insert(child.clone())
+                && let Some(grandchildren) = derived_narrower_map.get(&child)
+            {
+                for gc in grandchildren {
+                    if !descendants.contains(gc) {
+                        queue.push_back(gc.clone());
                     }
                 }
             }
@@ -1176,19 +1174,19 @@ fn compute_axis_alignment_bps(scores: &BTreeMap<String, u32>, thesis: Option<&Th
     if scores.is_empty() {
         return 5000;
     }
-    if let Some(t) = thesis {
-        if !t.evaluation_axes.is_empty() {
-            let mut sum: u64 = 0;
-            let mut count: u64 = 0;
-            for axis in &t.evaluation_axes {
-                if let Some(&sc) = scores.get(axis) {
-                    sum += (sc.min(10000)) as u64;
-                    count += 1;
-                }
+    if let Some(t) = thesis
+        && !t.evaluation_axes.is_empty()
+    {
+        let mut sum: u64 = 0;
+        let mut count: u64 = 0;
+        for axis in &t.evaluation_axes {
+            if let Some(&sc) = scores.get(axis) {
+                sum += (sc.min(10000)) as u64;
+                count += 1;
             }
-            if let Some(avg) = sum.checked_div(count) {
-                return (avg as u32).min(10000);
-            }
+        }
+        if let Some(avg) = sum.checked_div(count) {
+            return (avg as u32).min(10000);
         }
     }
     let sum: u64 = scores.values().map(|&v| (v.min(10000)) as u64).sum();
@@ -1340,39 +1338,27 @@ pub async fn execute_taxonomy(
     );
 
     let mut res = match op.as_str() {
-        "set_thesis" => {
-            execute_set_thesis(store, embedder, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
+        "set_thesis" => execute_set_thesis(store, embedder, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
         "upsert_concept" => {
             execute_upsert_concept(store, embedder, &namespace, &req, &effective_principal).await
         }
-        "tree" => {
-            execute_tree(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "briefing" => {
-            execute_briefing(store, embedder, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "compare" => {
-            execute_compare(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "gaps" => {
-            execute_gaps(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "advise" => {
-            execute_advise(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
+        "tree" => execute_tree(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "briefing" => execute_briefing(store, embedder, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "compare" => execute_compare(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "gaps" => execute_gaps(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "advise" => execute_advise(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
         other => Err(TaxonomyError::NotCommitted(format!(
             "unknown taxonomy operation '{other}': expected set_thesis|upsert_concept|tree|briefing|compare|gaps|advise"
         ))),
@@ -2062,25 +2048,25 @@ async fn execute_upsert_concept(
     let mut other_concept_heads: Vec<(String, u64)> = Vec::new();
     let mut candidate_forest: BTreeMap<String, ConceptSpec> = BTreeMap::new();
     for (rid, pl) in &active_rows {
-        if pl.memory_type == "concept" {
-            if let Some(spec) = ConceptSpec::from_payload(pl) {
-                if spec.slug == slug {
-                    let ver = pl
-                        .metadata
-                        .get("concept_version")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(1);
-                    let vf = pl
-                        .metadata
-                        .get("valid_from")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    existing_for_slug.push((ver, vf, rid.clone(), pl.clone()));
-                } else {
-                    let fp = crate::rdf::scenario::fingerprint_live_row(Some(pl), now_ts);
-                    other_concept_heads.push((rid.clone(), fp));
-                    candidate_forest.insert(spec.slug.clone(), spec);
-                }
+        if pl.memory_type == "concept"
+            && let Some(spec) = ConceptSpec::from_payload(pl)
+        {
+            if spec.slug == slug {
+                let ver = pl
+                    .metadata
+                    .get("concept_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1);
+                let vf = pl
+                    .metadata
+                    .get("valid_from")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                existing_for_slug.push((ver, vf, rid.clone(), pl.clone()));
+            } else {
+                let fp = crate::rdf::scenario::fingerprint_live_row(Some(pl), now_ts);
+                other_concept_heads.push((rid.clone(), fp));
+                candidate_forest.insert(spec.slug.clone(), spec);
             }
         }
     }
@@ -2214,10 +2200,10 @@ async fn execute_upsert_concept(
     if !extracted_from.is_empty() {
         meta["extracted_from"] = json!(extracted_from);
     }
-    if let Some(locs) = &req.locations {
-        if !locs.is_empty() {
-            meta["locations"] = json!(locs);
-        }
+    if let Some(locs) = &req.locations
+        && !locs.is_empty()
+    {
+        meta["locations"] = json!(locs);
     }
     if let Some(sup_id) = &superseded_id {
         meta["supersedes"] = json!(sup_id);
@@ -2386,26 +2372,26 @@ fn build_tree_node(
     // a DAG node first reached by a longer path must be revisited when a
     // shorter path leaves more hops for its descendants (#334/C2 follow-up).
     let budget = remaining_hops.unwrap_or(usize::MAX);
-    if let Some(best) = visited.get(slug) {
-        if *best >= budget {
-            return None;
-        }
+    if let Some(best) = visited.get(slug)
+        && *best >= budget
+    {
+        return None;
     }
     visited.insert(slug.to_string(), budget);
     let c = concepts.get(slug)?;
     let mut children = Vec::new();
     if remaining_hops != Some(0) {
         for child_slug in &c.narrower {
-            if allowed_set.contains(child_slug) {
-                if let Some(child_node) = build_tree_node(
+            if allowed_set.contains(child_slug)
+                && let Some(child_node) = build_tree_node(
                     child_slug,
                     concepts,
                     allowed_set,
                     visited,
                     remaining_hops.map(|hops| hops.saturating_sub(1)),
-                ) {
-                    children.push(child_node);
-                }
+                )
+            {
+                children.push(child_node);
             }
         }
     }
@@ -2456,10 +2442,11 @@ async fn execute_tree(
                 // Include transitive narrower concepts under this domain root
                 let mut q: VecDeque<String> = c.narrower.iter().cloned().collect();
                 while let Some(child) = q.pop_front() {
-                    if view.concepts.contains_key(&child) && set.insert(child.clone()) {
-                        if let Some(cc) = view.concepts.get(&child) {
-                            q.extend(cc.narrower.iter().cloned());
-                        }
+                    if view.concepts.contains_key(&child)
+                        && set.insert(child.clone())
+                        && let Some(cc) = view.concepts.get(&child)
+                    {
+                        q.extend(cc.narrower.iter().cloned());
                     }
                 }
             }
@@ -2612,34 +2599,32 @@ async fn execute_briefing(
     }
 
     let mut rrf_boost_by_slug: BTreeMap<String, u32> = BTreeMap::new();
-    if !query_str.is_empty() {
-        if let Ok(q_vec) = embedder.embed(query_str).await {
-            if let Ok(rrf_out) = store
-                .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                    principal,
-                    namespace,
-                    vector: q_vec,
-                    limit: limit.saturating_mul(2).max(10),
-                    include_tasks: false,
-                    include_archived: false,
-                    include_code_ast: false,
-                    domains: &[],
-                    query_text: Some(query_str),
-                    exact: false,
-                    search_mode: crate::traits::SearchMode::Hybrid,
-                    shown: None,
-                    keeps: None,
-                })
-                .await
-            {
-                for (rank_idx, hit) in rrf_out.results.iter().enumerate() {
-                    let rrf_pts = (300usize.saturating_sub(rank_idx * 25)).max(25) as u32;
-                    for (slug, c) in &view.concepts {
-                        if c.id == hit.id || c.verified_grounding_ids.contains(&hit.id) {
-                            let entry = rrf_boost_by_slug.entry(slug.clone()).or_insert(0);
-                            *entry = (*entry).max(rrf_pts);
-                        }
-                    }
+    if !query_str.is_empty()
+        && let Ok(q_vec) = embedder.embed(query_str).await
+        && let Ok(rrf_out) = store
+            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                principal,
+                namespace,
+                vector: q_vec,
+                limit: limit.saturating_mul(2).max(10),
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: false,
+                domains: &[],
+                query_text: Some(query_str),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+                shown: None,
+                keeps: None,
+            })
+            .await
+    {
+        for (rank_idx, hit) in rrf_out.results.iter().enumerate() {
+            let rrf_pts = (300usize.saturating_sub(rank_idx * 25)).max(25) as u32;
+            for (slug, c) in &view.concepts {
+                if c.id == hit.id || c.verified_grounding_ids.contains(&hit.id) {
+                    let entry = rrf_boost_by_slug.entry(slug.clone()).or_insert(0);
+                    *entry = (*entry).max(rrf_pts);
                 }
             }
         }
@@ -2647,10 +2632,11 @@ async fn execute_briefing(
 
     let mut scored_seeds: Vec<(u32, u32, usize, String)> = Vec::new();
     for (slug, c) in &view.concepts {
-        if let Some(ref dom) = domain_filter {
-            if slug != dom && c.domain.as_deref() != Some(dom.as_str()) {
-                continue;
-            }
+        if let Some(ref dom) = domain_filter
+            && slug != dom
+            && c.domain.as_deref() != Some(dom.as_str())
+        {
+            continue;
         }
         let mut match_score = score_concept_match(c, query_str, &tokens);
         if ontology_matched_slugs.contains(slug) {
@@ -2833,17 +2819,16 @@ async fn execute_briefing(
 
     let mut epistemic_gaps: Vec<Value> = Vec::new();
     for slug in &retained_slugs {
-        if let Some(c) = view.concepts.get(slug) {
-            if matches!(c.epistemic_status.as_str(), "seed" | "defined")
-                || matches!(c.realization_status.as_str(), "unimplemented" | "partial")
-            {
-                epistemic_gaps.push(json!({
-                    "slug": c.slug,
-                    "epistemic_status": c.epistemic_status,
-                    "realization_status": c.realization_status,
-                    "current_limitations": c.current_limitations,
-                }));
-            }
+        if let Some(c) = view.concepts.get(slug)
+            && (matches!(c.epistemic_status.as_str(), "seed" | "defined")
+                || matches!(c.realization_status.as_str(), "unimplemented" | "partial"))
+        {
+            epistemic_gaps.push(json!({
+                "slug": c.slug,
+                "epistemic_status": c.epistemic_status,
+                "realization_status": c.realization_status,
+                "current_limitations": c.current_limitations,
+            }));
         }
     }
 
@@ -2874,12 +2859,12 @@ fn transitive_ancestors_of(
         queue.extend(c.broader.iter().cloned());
     }
     while let Some(p) = queue.pop_front() {
-        if ancestors.insert(p.clone()) {
-            if let Some(pc) = concepts.get(&p) {
-                for gp in &pc.broader {
-                    if !ancestors.contains(gp) {
-                        queue.push_back(gp.clone());
-                    }
+        if ancestors.insert(p.clone())
+            && let Some(pc) = concepts.get(&p)
+        {
+            for gp in &pc.broader {
+                if !ancestors.contains(gp) {
+                    queue.push_back(gp.clone());
                 }
             }
         }
@@ -3458,10 +3443,11 @@ async fn execute_advise(
         .concepts
         .values()
         .filter(|c| {
-            if let Some(ref dom) = domain_filter {
-                if &c.slug != dom && c.domain.as_deref() != Some(dom.as_str()) {
-                    return false;
-                }
+            if let Some(ref dom) = domain_filter
+                && &c.slug != dom
+                && c.domain.as_deref() != Some(dom.as_str())
+            {
+                return false;
             }
             true
         })
@@ -3649,25 +3635,26 @@ async fn execute_advise(
         }
     }
 
-    if view.thesis_is_public {
-        if let Some(ref t) = view.thesis {
-            let mapped: BTreeSet<String> = view
-                .concepts
-                .values()
-                .flat_map(|c| {
-                    let mut v = vec![c.slug.clone()];
-                    if let Some(ref d) = c.domain {
-                        v.push(d.clone());
-                    }
-                    v
-                })
-                .collect();
-            for pillar in &t.core_pillars {
-                if external_research_agenda.len() >= 5 {
-                    break;
+    if view.thesis_is_public
+        && let Some(ref t) = view.thesis
+    {
+        let mapped: BTreeSet<String> = view
+            .concepts
+            .values()
+            .flat_map(|c| {
+                let mut v = vec![c.slug.clone()];
+                if let Some(ref d) = c.domain {
+                    v.push(d.clone());
                 }
-                if !mapped.contains(pillar) {
-                    external_research_agenda.push(ResearchPrompt {
+                v
+            })
+            .collect();
+        for pillar in &t.core_pillars {
+            if external_research_agenda.len() >= 5 {
+                break;
+            }
+            if !mapped.contains(pillar) {
+                external_research_agenda.push(ResearchPrompt {
                         target_slug_or_domain: pillar.clone(),
                         reason: format!(
                             "Core thesis pillar '{pillar}' has no anchored SKOS concepts yet"
@@ -3679,7 +3666,6 @@ async fn execute_advise(
                         ),
                         public_safe: true,
                     });
-                }
             }
         }
     }
@@ -4634,13 +4620,12 @@ fn build_canonical_payload(
     {
         meta.insert("superseded_by".to_string(), json!(target));
     }
-    if let Some((latest, target)) = latest {
-        if row_version < latest
-            && (plan.known_existing_row_ids.contains(target) || target == canonical_id)
-        {
-            meta.insert("superseded_by".to_string(), json!(target));
-            meta.insert("valid_to".to_string(), json!(now_ts));
-        }
+    if let Some((latest, target)) = latest
+        && row_version < latest
+        && (plan.known_existing_row_ids.contains(target) || target == canonical_id)
+    {
+        meta.insert("superseded_by".to_string(), json!(target));
+        meta.insert("valid_to".to_string(), json!(now_ts));
     }
     Ok(canonical_payload)
 }
@@ -4786,23 +4771,21 @@ fn plan_legacy_taxonomy_migration(
                             .or_default()
                             .push((version, canonical));
                     }
-                } else if active {
-                    if let Some(spec) = ConceptSpec::from_payload(&row.payload) {
-                        let version = row
-                            .payload
-                            .metadata
-                            .get("concept_version")
-                            .and_then(|v| v.as_u64())
-                            .filter(|v| *v > 0)
-                            .unwrap_or(0);
-                        if version == 0 {
-                            continue;
-                        }
-                        concept_candidates
-                            .entry(spec.slug)
-                            .or_default()
-                            .push((version, row.id.clone()));
+                } else if active && let Some(spec) = ConceptSpec::from_payload(&row.payload) {
+                    let version = row
+                        .payload
+                        .metadata
+                        .get("concept_version")
+                        .and_then(|v| v.as_u64())
+                        .filter(|v| *v > 0)
+                        .unwrap_or(0);
+                    if version == 0 {
+                        continue;
                     }
+                    concept_candidates
+                        .entry(spec.slug)
+                        .or_default()
+                        .push((version, row.id.clone()));
                 }
             }
             _ => {}
@@ -4964,15 +4947,15 @@ fn legacy_edge_deltas(
             push(target, relation_for_metadata_ref_key(key));
         }
     }
-    if payload.memory_type == "concept" {
-        if let Some(concept_meta) = payload.metadata.get("concept") {
-            for key in CONCEPT_METADATA_REF_FIELDS {
-                let Some(value) = concept_meta.get(*key) else {
-                    continue;
-                };
-                for target in metadata_target_strings(value) {
-                    push(target, relation_for_metadata_ref_key(key));
-                }
+    if payload.memory_type == "concept"
+        && let Some(concept_meta) = payload.metadata.get("concept")
+    {
+        for key in CONCEPT_METADATA_REF_FIELDS {
+            let Some(value) = concept_meta.get(*key) else {
+                continue;
+            };
+            for target in metadata_target_strings(value) {
+                push(target, relation_for_metadata_ref_key(key));
             }
         }
     }
@@ -5003,10 +4986,10 @@ fn incoming_edge_deltas(
         }
         let source_row = row_by_id.get(source);
         // Do not rewrite edges owned by a foreign/restricted source row.
-        if let Some(src_row) = source_row {
-            if is_foreign_or_restricted_row(&src_row.payload) {
-                continue;
-            }
+        if let Some(src_row) = source_row
+            && is_foreign_or_restricted_row(&src_row.payload)
+        {
+            continue;
         }
         // Do not synthesize edges for a source that is a skipped/conflicting
         // sovereign legacy row (not in migration map / not actually migrated).
@@ -5127,10 +5110,10 @@ fn rewrite_ref_value(value: &mut Value, canonical_by_legacy: &BTreeMap<String, S
         Value::Object(obj) => {
             let mut changed = false;
             for key in OBJECT_REF_POINTER_KEYS {
-                if let Some(v) = obj.get_mut(*key) {
-                    if rewrite_ref_value(v, canonical_by_legacy) {
-                        changed = true;
-                    }
+                if let Some(v) = obj.get_mut(*key)
+                    && rewrite_ref_value(v, canonical_by_legacy)
+                {
+                    changed = true;
                 }
             }
             changed
@@ -5146,10 +5129,10 @@ fn rewrite_object_ref_keys(
 ) -> bool {
     let mut changed = false;
     for key in keys {
-        if let Some(v) = map.get_mut(*key) {
-            if rewrite_ref_value(v, canonical_by_legacy) {
-                changed = true;
-            }
+        if let Some(v) = map.get_mut(*key)
+            && rewrite_ref_value(v, canonical_by_legacy)
+        {
+            changed = true;
         }
     }
     changed
@@ -5163,10 +5146,10 @@ fn rewrite_legacy_refs_in_metadata(
         return false;
     };
     let mut changed = rewrite_object_ref_keys(metadata, METADATA_REF_FIELDS, canonical_by_legacy);
-    if let Some(concept) = metadata.get_mut("concept").and_then(|v| v.as_object_mut()) {
-        if rewrite_object_ref_keys(concept, CONCEPT_METADATA_REF_FIELDS, canonical_by_legacy) {
-            changed = true;
-        }
+    if let Some(concept) = metadata.get_mut("concept").and_then(|v| v.as_object_mut())
+        && rewrite_object_ref_keys(concept, CONCEPT_METADATA_REF_FIELDS, canonical_by_legacy)
+    {
+        changed = true;
     }
     changed
 }
@@ -7235,9 +7218,11 @@ mod tests {
         assert!(edges.iter().any(|(from, rel, to, _)| from == &source_legacy
             && rel == "RELATES_TO"
             && to == &target_legacy));
-        assert!(!edges
-            .iter()
-            .any(|(from, _, to, _)| from == &canonical_source && to == &canonical_target));
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, _, to, _)| from == &canonical_source && to == &canonical_target)
+        );
 
         let real = migrate_legacy_taxonomy_row_ids(&store, ns, false)
             .await
@@ -7248,11 +7233,13 @@ mod tests {
         assert!(store.get(ns, &canonical_source).await.unwrap().is_some());
         assert!(store.get(ns, &canonical_target).await.unwrap().is_some());
         let edges = store.list_edges(ns).await.expect("edges");
-        assert!(edges
-            .iter()
-            .any(|(from, rel, to, _)| from == &canonical_source
-                && rel == "RELATES_TO"
-                && to == &canonical_target));
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &canonical_source
+                    && rel == "RELATES_TO"
+                    && to == &canonical_target)
+        );
         assert!(
             !edges.iter().any(|(from, rel, to, _)| from == &source_legacy
                 && rel == "RELATES_TO"
@@ -7576,14 +7563,14 @@ mod tests {
             }
             let mut rows = VectorStore::list(self.inner, namespace, user_id, memory_type).await?;
             for rule in &self.rules {
-                if let MigrationFaultRule::ListReorder { occurrence: n, ids } = rule {
-                    if *n == occurrence {
-                        rows.sort_by_key(|row| {
-                            ids.iter()
-                                .position(|id| id == &row.id)
-                                .unwrap_or(usize::MAX)
-                        });
-                    }
+                if let MigrationFaultRule::ListReorder { occurrence: n, ids } = rule
+                    && *n == occurrence
+                {
+                    rows.sort_by_key(|row| {
+                        ids.iter()
+                            .position(|id| id == &row.id)
+                            .unwrap_or(usize::MAX)
+                    });
                 }
             }
             Ok(rows)
@@ -7644,10 +7631,9 @@ mod tests {
                     outer,
                     inner,
                 } = rule
+                    && *n == occurrence
                 {
-                    if *n == occurrence {
-                        return Err(fault_chain(outer, inner));
-                    }
+                    return Err(fault_chain(outer, inner));
                 }
             }
             VectorStore::list_edges(self.inner, namespace).await
@@ -7944,11 +7930,13 @@ mod tests {
         assert_eq!(canonical_id, "concept-team.2e.proj--core-concept-v1");
         assert!(store.get(ns, &canonical_id).await.unwrap().is_some());
         // The metadata slug never mints a canonical under a different identity.
-        assert!(store
-            .get(ns, &concept_row_id(ns, "memory-architecture", 1))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "memory-architecture", 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (_, old) = store
             .get(ns, "concept-team~2eproj--core-concept-v1")
             .await
@@ -8111,11 +8099,13 @@ mod tests {
             "thesis-team.2e.proj--v99"
         );
         assert!(retired.metadata.get("migrated_to_canonical_id").is_none());
-        assert!(store
-            .get(ns, &thesis_row_id(ns, 2))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &thesis_row_id(ns, 2))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8154,11 +8144,13 @@ mod tests {
             .unwrap();
         assert!(row.metadata.get("superseded_by").is_none());
         assert!(row.metadata.get("migrated_to_canonical_id").is_none());
-        assert!(store
-            .get(ns, &thesis_row_id(ns, 1))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &thesis_row_id(ns, 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8572,11 +8564,13 @@ mod tests {
         assert_eq!(report.sovereign_skipped, 1, "{:?}", report.details);
 
         // No canonical row was invented and the restricted row is untouched.
-        assert!(store
-            .get(ns, &thesis_row_id(ns, 1))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &thesis_row_id(ns, 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (_, row) = store.get(ns, legacy).await.unwrap().unwrap();
         assert!(row.metadata.get("superseded_by").is_none());
         assert!(row.metadata.get("migrated_to_canonical_id").is_none());
@@ -8786,27 +8780,35 @@ mod tests {
         .expect("dotted namespace upgrade");
         assert_eq!(dotted["thesis_id"], "thesis-team.2e.proj--v2");
         assert_ne!(literal["thesis_id"], dotted["thesis_id"]);
-        assert!(store
-            .get(literal_ns, "thesis-team-2e-proj--v2")
-            .await
-            .unwrap()
-            .is_some());
-        assert!(store
-            .get(dotted_ns, "thesis-team.2e.proj--v2")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get(literal_ns, "thesis-team-2e-proj--v2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get(dotted_ns, "thesis-team.2e.proj--v2")
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Neither upgrade touched the other namespace's row.
-        assert!(store
-            .get(dotted_ns, "thesis-team-2e-proj--v2")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get(literal_ns, "thesis-team.2e.proj--v2")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(dotted_ns, "thesis-team-2e-proj--v2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get(literal_ns, "thesis-team.2e.proj--v2")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8854,11 +8856,13 @@ mod tests {
                 .is_some(),
             "the owner's row stays intact"
         );
-        assert!(store
-            .get(intruder, "thesis-team~2eproj--v1")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(intruder, "thesis-team~2eproj--v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8894,11 +8898,13 @@ mod tests {
             err.to_string().contains("refusing to create"),
             "unexpected error: {err}"
         );
-        assert!(store
-            .get(ns, "thesis-team~2eproj--v1")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, "thesis-team~2eproj--v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -9223,11 +9229,13 @@ mod tests {
         assert!(domains.iter().any(|d| d == "existing"));
         assert!(domains.iter().any(|d| d == "graph-memory"));
         // canonical absent row must not be created as duplicate
-        assert!(store
-            .get(ns, &crate::registry::registry_row_id(ns))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &crate::registry::registry_row_id(ns))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -9776,9 +9784,11 @@ mod tests {
         )
         .await
         .expect("bob briefing");
-        assert!(!serde_json::to_string(&bob_briefing)
-            .unwrap()
-            .contains("secret-proprietary-algo"));
+        assert!(
+            !serde_json::to_string(&bob_briefing)
+                .unwrap()
+                .contains("secret-proprietary-algo")
+        );
 
         let bob_gaps = execute_taxonomy(
             &store,
@@ -9792,9 +9802,11 @@ mod tests {
         )
         .await
         .expect("bob gaps");
-        assert!(!serde_json::to_string(&bob_gaps)
-            .unwrap()
-            .contains("secret-proprietary-algo"));
+        assert!(
+            !serde_json::to_string(&bob_gaps)
+                .unwrap()
+                .contains("secret-proprietary-algo")
+        );
 
         // 3. Even when Alice calls advise, external_research_agenda never includes restricted concepts
         let alice_advise = execute_taxonomy(
@@ -9817,8 +9829,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn briefing_forward_expand_backward_prune_removes_ungrounded_outer_leaves_but_keeps_bridges(
-    ) {
+    async fn briefing_forward_expand_backward_prune_removes_ungrounded_outer_leaves_but_keeps_bridges()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
@@ -9904,8 +9916,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compare_and_advise_rank_frontier_leverage_and_report_insufficient_evidence_and_non_goals(
-    ) {
+    async fn compare_and_advise_rank_frontier_leverage_and_report_insufficient_evidence_and_non_goals()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
@@ -9927,7 +9939,7 @@ mod tests {
                     "local-sovereignty".to_string(),
                 ]),
                 non_goals: Some(vec![
-                    "distributed consensus cluster orchestration".to_string()
+                    "distributed consensus cluster orchestration".to_string(),
                 ]),
                 ..Default::default()
             },
@@ -9968,7 +9980,7 @@ mod tests {
                 broader: Some(vec!["retrieval".to_string()]),
                 contrasts_with: Some(vec!["distributed-cluster-index".to_string()]),
                 tradeoffs: Some(vec![
-                    "Higher indexing latency vs superior recall".to_string()
+                    "Higher indexing latency vs superior recall".to_string(),
                 ]),
                 references: Some(vec!["Formal et al. (2021) SPLADE SIGIR".to_string()]),
                 comparable_implementations: Some(vec![ComparableImplementation {
@@ -9981,7 +9993,7 @@ mod tests {
                 realization_status: Some("unimplemented".to_string()),
                 current_limitations: Some(vec!["BM25 lacks learned term expansion".to_string()]),
                 frontier_opportunities: Some(vec![
-                    "Add quantized sparse expansion postings".to_string()
+                    "Add quantized sparse expansion postings".to_string(),
                 ]),
                 evaluation_scores: Some(BTreeMap::from([
                     ("determinism".to_string(), 9500),
@@ -10139,9 +10151,11 @@ mod tests {
         .await
         .expect("concept without a thesis");
         assert!(namespace_has_taxonomy_rows(&store, ns).await);
-        assert!(render_snapshot_taxonomy_section(&store, ns)
-            .await
-            .contains("1 unrestricted concepts"));
+        assert!(
+            render_snapshot_taxonomy_section(&store, ns)
+                .await
+                .contains("1 unrestricted concepts")
+        );
     }
 
     #[tokio::test]
@@ -10856,12 +10870,14 @@ mod tests {
         )
         .expect("deterministic UUIDv5");
         assert_eq!(u1, u2);
-        assert!(crate::synaptic_mesh::worker::parse_or_derive_mesh_uuid(
-            "NeuroStrata",
-            "rule",
-            "not-a-uuid"
-        )
-        .is_none());
+        assert!(
+            crate::synaptic_mesh::worker::parse_or_derive_mesh_uuid(
+                "NeuroStrata",
+                "rule",
+                "not-a-uuid"
+            )
+            .is_none()
+        );
 
         // End-to-end ThalamicBus + CLI outbox tee -> drain_once -> apply_changed round-trip
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -11598,7 +11614,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_rewrites_metadata_refs_visible_in_object_view() {
-        use crate::graph_read::object_view::{hydrate_object_view, ObjectViewRequest};
+        use crate::graph_read::object_view::{ObjectViewRequest, hydrate_object_view};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
@@ -11960,11 +11976,13 @@ mod tests {
             "victim must not be migrated under attacker-controlled version: {victim:?}"
         );
         // Attacker must not have produced a canonical under victim-v99.
-        assert!(store
-            .get(ns, &concept_row_id(ns, "victim", 99))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "victim", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -12024,16 +12042,20 @@ mod tests {
             .expect("attacker row present");
         assert!(attacker.metadata.get("superseded_by").is_none());
         assert!(attacker.metadata.get("migrated_to_canonical_id").is_none());
-        assert!(store
-            .get(ns, &concept_row_id(ns, "victim", 99))
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get(ns, &concept_row_id(ns, "victim-concept", 99))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "victim", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "victim-concept", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -14344,9 +14366,7 @@ mod tests {
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![
-                        format!(
-                            "skip {inactive}: legacy row is inactive (retained/readable)"
-                        ),
+                        format!("skip {inactive}: legacy row is inactive (retained/readable)"),
                         format!(
                             "fail: get legacy {inactive} for metadata ref rewrite failed: outer-ref-legacy-get: inner-ref-legacy-get"
                         ),

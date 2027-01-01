@@ -73,10 +73,11 @@ pub fn extract_query_timestamp(query: &str) -> Option<i64> {
                         .unwrap_or(0),
                 );
             }
-        } else if tok.contains('T') && tok.len() >= 19 {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(tok) {
-                return Some(dt.timestamp());
-            }
+        } else if tok.contains('T')
+            && tok.len() >= 19
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(tok)
+        {
+            return Some(dt.timestamp());
         }
     }
     None
@@ -115,14 +116,11 @@ pub fn temporal_proximity_boost(query_ts: i64, metadata: &serde_json::Value) -> 
         Some(v)
     } else if let Some(v) = metadata.get("date").and_then(|v| v.as_str()) {
         parse_temporal(v).filter(|&t| t > 0)
-    } else if let Some(v) = metadata
-        .get("date")
-        .and_then(|v| v.as_i64())
-        .filter(|&n| n > 0)
-    {
-        Some(v)
     } else {
-        None
+        metadata
+            .get("date")
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n > 0)
     };
     match ts {
         Some(t) => {
@@ -187,10 +185,10 @@ pub fn is_temporally_active(
         return false;
     }
 
-    if let Some(at) = filter.as_of {
-        if at < lo || at > hi {
-            return false;
-        }
+    if let Some(at) = filter.as_of
+        && (at < lo || at > hi)
+    {
+        return false;
     }
 
     let requested_lo = filter.valid_from.unwrap_or(i64::MIN);

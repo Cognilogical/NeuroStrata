@@ -76,15 +76,14 @@ pub fn graph_tools_from_ledger(ledger: &Value, active_ids: &BTreeSet<String>) ->
             .get("event_id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
+            && !seen_event_ids.insert(event_id)
         {
-            if !seen_event_ids.insert(event_id) {
-                continue;
-            }
+            continue;
         }
-        if let Some(tool) = event.get("tool").and_then(Value::as_str) {
-            if GRAPH_TOOLS.contains(&tool) {
-                tools.insert(tool.to_string());
-            }
+        if let Some(tool) = event.get("tool").and_then(Value::as_str)
+            && GRAPH_TOOLS.contains(&tool)
+        {
+            tools.insert(tool.to_string());
         }
     }
     tools.into_iter().collect()

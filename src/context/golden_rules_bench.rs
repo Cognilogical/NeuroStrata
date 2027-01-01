@@ -23,7 +23,7 @@ use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
 use crate::server::as_principal;
 use crate::task::{golden_rule_entry, golden_rule_meta_key};
 use crate::traits::{Embedder, MemoryPayload, VectorStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
@@ -93,11 +93,13 @@ async fn open_store() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
     // The daemon's default pool (384 MiB), not the 64 MiB test default:
     // workload 4 writes thousands of tasks. Run this bench alone, since the
     // variables are process-wide.
-    std::env::set_var(
-        "NEUROSTRATA_TEST_BUFFER_POOL_SIZE",
-        (384u64 << 20).to_string(),
-    );
-    std::env::set_var("NEUROSTRATA_TEST_MAX_DB_SIZE", (8u64 << 30).to_string());
+    unsafe {
+        std::env::set_var(
+            "NEUROSTRATA_TEST_BUFFER_POOL_SIZE",
+            (384u64 << 20).to_string(),
+        );
+        std::env::set_var("NEUROSTRATA_TEST_MAX_DB_SIZE", (8u64 << 30).to_string());
+    };
     let tmp = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn VectorStore> =
         Arc::new(crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"));
@@ -124,7 +126,9 @@ async fn seed_real(store: &Arc<dyn VectorStore>) {
         }
     }
     for i in 0..150 {
-        let text = format!("Global fact {i}: the daemon keeps one delivered ledger per principal and session; facts like this one are listed but are not Golden Rules.");
+        let text = format!(
+            "Global fact {i}: the daemon keeps one delivered ledger per principal and session; facts like this one are listed but are not Golden Rules."
+        );
         upsert(
             store,
             "global",
@@ -136,7 +140,9 @@ async fn seed_real(store: &Arc<dyn VectorStore>) {
         .await;
     }
     for i in 0..400 {
-        let text = format!("Project fact {i}: src/context/golden_rules.rs reads the global rules and the pinned rows; this row is ordinary and unpinned.");
+        let text = format!(
+            "Project fact {i}: src/context/golden_rules.rs reads the global rules and the pinned rows; this row is ordinary and unpinned."
+        );
         upsert(
             store,
             REAL_NS,

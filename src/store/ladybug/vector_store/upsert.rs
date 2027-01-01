@@ -3,8 +3,11 @@ use crate::store::ladybug::fault_injection;
 #[cfg(test)]
 use crate::store::ladybug::pause_if_armed;
 use crate::store::ladybug::{
-    add_managed_ontology_graph_on_conn, alias_migration_complete, bind_unpinned_own_target,
-    cypher_float_array, drop_managed_ontology_graph_on_conn, edge_provenance_entry, edge_specs,
+    ALIAS_MIGRATION_STATE_TABLE, EdgeProvenanceSource, KnownIds, LadybugStore, MemoryPayload,
+    ONTOLOGY_MEMORY_TYPE, OntologyMetadata, RowResult, StagingMarkerState,
+    TRUSTED_VAULT_IMPORT_MARKER, WriteShapeWarning, add_managed_ontology_graph_on_conn,
+    alias_migration_complete, bind_unpinned_own_target, cypher_float_array,
+    drop_managed_ontology_graph_on_conn, edge_provenance_entry, edge_specs,
     emit_write_shape_warning, ensure_no_dependent_managed_imports_on_conn, escape_ladybug_string,
     estimate_upsert_write_bytes, exact_target_exists, exact_target_in_namespace_exists,
     has_exact_edge_targets, inspect_memory_columns, is_trusted_vault_import,
@@ -15,9 +18,7 @@ use crate::store::ladybug::{
     reject_embedded_namespace, reject_quarantine_namespace, resolve_target_on_write,
     retire_legacy_alias, rollback_or_report, staging_marker_state, strip_vault_provenance,
     table_exists_checked, validate_managed_payload, vector_from_value, write_shape_warnings,
-    zero_vector_str, EdgeProvenanceSource, KnownIds, LadybugStore, MemoryPayload, OntologyMetadata,
-    RowResult, StagingMarkerState, WriteShapeWarning, ALIAS_MIGRATION_STATE_TABLE,
-    ONTOLOGY_MEMORY_TYPE, TRUSTED_VAULT_IMPORT_MARKER,
+    zero_vector_str,
 };
 use anyhow::Result;
 use lbug::Connection;
@@ -231,10 +232,10 @@ impl LadybugStore {
                             } else if is_unpinned_own_target(&namespace, s) {
                                 // Already stored as `ns::path` (a re-save): the
                                 // same lookup finds the node it means now.
-                                if let Some(resolved) = known.resolve(s) {
-                                    if resolved != s {
-                                        rewritten_targets.insert(s.to_string(), resolved);
-                                    }
+                                if let Some(resolved) = known.resolve(s)
+                                    && resolved != s
+                                {
+                                    rewritten_targets.insert(s.to_string(), resolved);
                                 }
                             }
                         }
@@ -269,28 +270,24 @@ impl LadybugStore {
             crate::rdf::canonicalize_topology(topology, &ontology);
         }
         // Stamp topology_original if changed and not already present.
-        if !had_topology_original {
-            if let (Some(raw), Some(topo)) =
+        if !had_topology_original
+            && let (Some(raw), Some(topo)) =
                 (&raw_topology_original, payload.metadata.get("topology"))
-            {
-                // Determine if any field changed.
-                let mut changed = false;
-                if let (Some(raw_obj), Some(topo_obj)) = (raw.as_object(), topo.as_object()) {
-                    for key in ["component", "target_system"] {
-                        if let (Some(Value::String(r)), Some(Value::String(c))) =
-                            (raw_obj.get(key), topo_obj.get(key))
-                        {
-                            if r != c {
-                                changed = true;
-                            }
-                        }
+        {
+            // Determine if any field changed.
+            let mut changed = false;
+            if let (Some(raw_obj), Some(topo_obj)) = (raw.as_object(), topo.as_object()) {
+                for key in ["component", "target_system"] {
+                    if let (Some(Value::String(r)), Some(Value::String(c))) =
+                        (raw_obj.get(key), topo_obj.get(key))
+                        && r != c
+                    {
+                        changed = true;
                     }
                 }
-                if changed {
-                    if let Some(obj) = payload.metadata.as_object_mut() {
-                        obj.insert("topology_original".to_string(), raw.clone());
-                    }
-                }
+            }
+            if changed && let Some(obj) = payload.metadata.as_object_mut() {
+                obj.insert("topology_original".to_string(), raw.clone());
             }
         }
         if payload.metadata.is_object() {
@@ -305,106 +302,100 @@ impl LadybugStore {
         // Write-side concept_iri stamping (F20): if metadata.concept_iri absent
         // and metadata.domain resolves to v2 registry entry with concept_iri,
         // stamp metadata.concept_iri (string or string[] for multi-domain).
-        if payload.metadata.get("concept_iri").is_none() {
-            if let Some(domain_val) = payload.metadata.get("domain").cloned() {
-                let domains: Vec<String> = match &domain_val {
-                    serde_json::Value::String(s) => vec![s.clone()],
-                    serde_json::Value::Array(arr) => arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect(),
-                    _ => vec![],
-                };
-                // normalize slugs
-                let mut slugs: Vec<String> = domains
+        if payload.metadata.get("concept_iri").is_none()
+            && let Some(domain_val) = payload.metadata.get("domain").cloned()
+        {
+            let domains: Vec<String> = match &domain_val {
+                serde_json::Value::String(s) => vec![s.clone()],
+                serde_json::Value::Array(arr) => arr
                     .iter()
-                    .filter_map(|d| crate::domain::normalize_domain_slug(d))
-                    .collect();
-                slugs.sort();
-                slugs.dedup();
-                if !slugs.is_empty() {
-                    // read the stored registry row, wherever it lives (optional)
-                    let reg_payload_opt = match self.stored_registry_row(&namespace).await {
-                        Ok(p) => p,
-                        Err(e) => {
-                            tracing::warn!("registry lookup failed for '{namespace}': {e}");
-                            None
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect(),
+                _ => vec![],
+            };
+            // normalize slugs
+            let mut slugs: Vec<String> = domains
+                .iter()
+                .filter_map(|d| crate::domain::normalize_domain_slug(d))
+                .collect();
+            slugs.sort();
+            slugs.dedup();
+            if !slugs.is_empty() {
+                // read the stored registry row, wherever it lives (optional)
+                let reg_payload_opt = match self.stored_registry_row(&namespace).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!("registry lookup failed for '{namespace}': {e}");
+                        None
+                    }
+                };
+                let mut iris: Vec<String> = Vec::new();
+                if let Some((_, reg_payload)) = &reg_payload_opt {
+                    let entries = crate::registry::registry_domain_entries(&reg_payload.metadata);
+                    for slug in &slugs {
+                        for e in &entries {
+                            if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str())
+                                && let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
+                                && !iri.trim().is_empty()
+                                && !iris.contains(&iri.to_string())
+                            {
+                                iris.push(iri.to_string());
+                            }
                         }
+                    }
+                }
+
+                // Ontology grounding (F21): if registry did not provide iris, consult vocabulary.
+                let mut strict_missing = false;
+                if iris.is_empty() {
+                    let reg_meta = reg_payload_opt
+                        .as_ref()
+                        .map(|(_, p)| p.metadata.clone())
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Some(cfg) = crate::ontology_grounding::resolve_config(&reg_meta) {
+                        match crate::ontology_grounding::load_vocabulary(&cfg.path) {
+                            Ok(vocab) => {
+                                let v_iris =
+                                    crate::ontology_grounding::concept_iris_from_vocabulary(
+                                        &vocab, &slugs,
+                                    );
+                                if v_iris.is_empty() {
+                                    if cfg.mode == "strict" {
+                                        strict_missing = true;
+                                    }
+                                } else {
+                                    iris = v_iris;
+                                }
+                            }
+                            Err(_) => {
+                                // warnings handled by ontology_warnings surface
+                            }
+                        }
+                    }
+                }
+
+                if !iris.is_empty() {
+                    let val = if iris.len() == 1 {
+                        serde_json::json!(iris[0])
+                    } else {
+                        let mut s = iris.clone();
+                        s.sort();
+                        s.dedup();
+                        serde_json::json!(s)
                     };
-                    let mut iris: Vec<String> = Vec::new();
-                    if let Some((_, reg_payload)) = &reg_payload_opt {
-                        let entries =
-                            crate::registry::registry_domain_entries(&reg_payload.metadata);
-                        for slug in &slugs {
-                            for e in &entries {
-                                if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()) {
-                                    if let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
-                                    {
-                                        if !iri.trim().is_empty()
-                                            && !iris.contains(&iri.to_string())
-                                        {
-                                            iris.push(iri.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(obj) = payload.metadata.as_object_mut() {
+                        obj.insert("concept_iri".to_string(), val);
                     }
+                }
 
-                    // Ontology grounding (F21): if registry did not provide iris, consult vocabulary.
-                    let mut strict_missing = false;
-                    if iris.is_empty() {
-                        let reg_meta = reg_payload_opt
-                            .as_ref()
-                            .map(|(_, p)| p.metadata.clone())
-                            .unwrap_or(serde_json::Value::Null);
-                        if let Some(cfg) = crate::ontology_grounding::resolve_config(&reg_meta) {
-                            match crate::ontology_grounding::load_vocabulary(&cfg.path) {
-                                Ok(vocab) => {
-                                    let v_iris =
-                                        crate::ontology_grounding::concept_iris_from_vocabulary(
-                                            &vocab, &slugs,
-                                        );
-                                    if v_iris.is_empty() {
-                                        if cfg.mode == "strict" {
-                                            strict_missing = true;
-                                        }
-                                    } else {
-                                        iris = v_iris;
-                                    }
-                                }
-                                Err(_) => {
-                                    // warnings handled by ontology_warnings surface
-                                }
-                            }
-                        }
-                    }
-
-                    if !iris.is_empty() {
-                        let val = if iris.len() == 1 {
-                            serde_json::json!(iris[0])
-                        } else {
-                            let mut s = iris.clone();
-                            s.sort();
-                            s.dedup();
-                            serde_json::json!(s)
-                        };
-                        if let Some(obj) = payload.metadata.as_object_mut() {
-                            obj.insert("concept_iri".to_string(), val);
-                        }
-                    }
-
-                    if strict_missing {
-                        if let Some(obj) = payload.metadata.as_object_mut() {
-                            obj.insert(
-                                "validation_warning".to_string(),
-                                serde_json::json!(format!(
-                                    "ontology: no concept_iri for domain(s) {}",
-                                    slugs.join(", ")
-                                )),
-                            );
-                        }
-                    }
+                if strict_missing && let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.insert(
+                        "validation_warning".to_string(),
+                        serde_json::json!(format!(
+                            "ontology: no concept_iri for domain(s) {}",
+                            slugs.join(", ")
+                        )),
+                    );
                 }
             }
         }
@@ -576,11 +567,11 @@ impl LadybugStore {
             // pre-turn alias resolution but before this writer turn, so the
             // inner staging check has to re-decide freshness itself.
             #[cfg(test)]
-            if fault_injected!(StagingMarkerAfterAliasMatch) {
-                if let Some((scoped_namespace, generation, _)) =
+            if fault_injected!(StagingMarkerAfterAliasMatch)
+                && let Some((scoped_namespace, generation, _)) =
                     crate::parser::generation::split_scoped_id(&requested_id)
-                {
-                    if scoped_namespace == namespace {
+    && scoped_namespace == namespace {
+
                         conn.query(&format!(
                             "MERGE (s:StagingGeneration {{id: '{}::race'}}) SET s.namespace = '{}', s.source_key = 'race', s.generation = {generation}, s.base_generation = 0, s.created_at = {}",
                             escape_ladybug_string(&crate::parser::ingest::generation_key(
@@ -590,8 +581,6 @@ impl LadybugStore {
                             chrono::Utc::now().timestamp()
                         ))?;
                     }
-                }
-            }
             // Ownership and the in-place decision read the caller's canonical
             // identity and its raw spelling — never the alias resolved before
             // this turn, which a publication may have repointed since.
@@ -602,8 +591,9 @@ impl LadybugStore {
             };
             let canonical_owner = owner_of(conn, &canonical_id)?;
             for (candidate, owner) in [(&raw_id, &raw_owner), (&canonical_id, &canonical_owner)] {
-                if let Some(existing_ns) = owner {
-                    if existing_ns != &namespace {
+                if let Some(existing_ns) = owner
+    && existing_ns != &namespace {
+
                         anyhow::bail!(
                             "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
                             candidate,
@@ -611,7 +601,6 @@ impl LadybugStore {
                             namespace
                         );
                     }
-                }
             }
             // A differently-spelled row that already lives in this namespace is
             // updated in place: forking a second row under the new spelling
@@ -694,8 +683,9 @@ impl LadybugStore {
                 write_id = canonical_id.clone();
                 write_owner = owner_of(conn, &write_id)?;
             }
-            if let Some(existing_ns) = &write_owner {
-                if existing_ns != &namespace {
+            if let Some(existing_ns) = &write_owner
+    && existing_ns != &namespace {
+
                     anyhow::bail!(
                         "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
                         write_id,
@@ -703,7 +693,6 @@ impl LadybugStore {
                         namespace
                     );
                 }
-            }
             let row_exists = write_owner.is_some();
             let id = write_id;
             // The final id decides managed validation: alias/staging/legacy
@@ -1209,10 +1198,11 @@ impl LadybugStore {
                 );
                 if let Ok(mut res) = conn.query(&read_q) {
                     // Disposition: mirror this read's failure handling (skipped on query failure; a failed row reads as no row).
-                    if let Some(Ok(row)) = res.next().map(|r| r.row_result()) {
-                        if let lbug::Value::String(meta_str) = &row[0] {
-                            if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
-                                if let Some(obj) = meta.as_object_mut() {
+                    if let Some(Ok(row)) = res.next().map(|r| r.row_result())
+                        && let lbug::Value::String(meta_str) = &row[0]
+                            && let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str)
+    && let Some(obj) = meta.as_object_mut() {
+
                                     obj.insert("edge_sources".to_string(), edge_sources);
                                     let new_meta = serde_json::to_string(&meta).unwrap_or_default();
                                     let safe_new_meta = escape_ladybug_string(&new_meta);
@@ -1226,9 +1216,6 @@ impl LadybugStore {
                                         tracing::warn!("edge_sources provenance update failed for '{namespace}:{id}': {e}");
                                     }
                                 }
-                            }
-                        }
-                    }
                 }
             }
 

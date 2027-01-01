@@ -14,8 +14,8 @@ use crate::traits::{
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// One stored row: the namespace it belongs to, its id, its vector, its payload.
 #[derive(Clone)]
@@ -800,14 +800,12 @@ impl VectorStore for MockStore {
             .lock()
             .expect("mock store lock")
             .as_ref()
-        {
-            if failing
+            && failing
                 .iter()
                 .map(String::as_str)
                 .eq(namespaces.iter().copied())
-            {
-                return Err(anyhow::anyhow!("MockStore get_many configured to fail"));
-            }
+        {
+            return Err(anyhow::anyhow!("MockStore get_many configured to fail"));
         }
         let mut out = Vec::new();
         for namespace in namespaces {

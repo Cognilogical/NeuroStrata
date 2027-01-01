@@ -262,16 +262,16 @@ impl WorkflowConnector for GitWorkflowConnector {
                 }
             }
         }
-        if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"]) {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).split('\0') {
-                    if line.len() < 4 {
-                        continue;
-                    }
-                    let norm = normalize_path(&line[3..]);
-                    if !norm.is_empty() {
-                        paths.insert(norm);
-                    }
+        if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"])
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).split('\0') {
+                if line.len() < 4 {
+                    continue;
+                }
+                let norm = normalize_path(&line[3..]);
+                if !norm.is_empty() {
+                    paths.insert(norm);
                 }
             }
         }
@@ -520,19 +520,19 @@ impl WorkflowConnector for ManifestWorkflowConnector {
 pub fn resolve_workflow_connector(root: &Path) -> Box<dyn WorkflowConnector> {
     if let Ok(env_path) = std::env::var("NEUROSTRATA_WORKFLOW_CONNECTOR_FILE") {
         let env_path = PathBuf::from(env_path);
-        if env_path.is_file() {
-            if let Ok(connector) = ManifestWorkflowConnector::from_file(&env_path) {
-                return Box::new(connector);
-            }
+        if env_path.is_file()
+            && let Ok(connector) = ManifestWorkflowConnector::from_file(&env_path)
+        {
+            return Box::new(connector);
         }
     }
     let mut path = root.to_path_buf();
     for _ in 0..4 {
         let candidate = path.join(".NeuroStrata").join("workflow-connector.json");
-        if candidate.is_file() {
-            if let Ok(connector) = ManifestWorkflowConnector::from_file(root) {
-                return Box::new(connector);
-            }
+        if candidate.is_file()
+            && let Ok(connector) = ManifestWorkflowConnector::from_file(root)
+        {
+            return Box::new(connector);
         }
         path.pop();
     }
@@ -587,10 +587,12 @@ mod tests {
 
         let report = connector.install_triggers(root).unwrap();
         assert_eq!(report.connector_id, "manifest");
-        assert!(report
-            .installed_paths
-            .iter()
-            .any(|p| p.ends_with("workflow-triggers.json")));
+        assert!(
+            report
+                .installed_paths
+                .iter()
+                .any(|p| p.ends_with("workflow-triggers.json"))
+        );
 
         let changed = connector.changed_paths(root);
         assert_eq!(changed, vec!["src/workflow/mod.rs".to_string()]);
@@ -789,13 +791,17 @@ mod tests {
         assert_eq!(report.connector_id, "git");
         assert!(hooks_dir.join("pre-push").is_file());
         assert!(hooks_dir.join("pre-commit").is_file());
-        assert!(report
-            .installed_paths
-            .iter()
-            .any(|p| p.ends_with("pre-push")));
-        assert!(report
-            .installed_paths
-            .iter()
-            .any(|p| p.ends_with("pre-commit")));
+        assert!(
+            report
+                .installed_paths
+                .iter()
+                .any(|p| p.ends_with("pre-push"))
+        );
+        assert!(
+            report
+                .installed_paths
+                .iter()
+                .any(|p| p.ends_with("pre-commit"))
+        );
     }
 }

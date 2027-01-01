@@ -89,8 +89,8 @@ fn an_older_config_without_the_key_gets_the_default() {
 #[test]
 fn a_full_pool_error_names_the_setting_and_other_errors_pass_through() {
     let full = anyhow::anyhow!(
-            "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!"
-        );
+        "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!"
+    );
     let text = explain_engine_error(full).to_string();
     assert!(text.contains("The buffer pool is full"), "{text}");
     assert!(text.contains("store.buffer_pool_bytes"), "{text}");

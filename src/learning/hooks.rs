@@ -11,21 +11,21 @@
 
 use crate::judgment::laya_onnx::LayaOnnxProvider;
 use crate::judgment::{DeduplicationChecker, JudgmentProvider};
-use crate::learning::reflection::{apply_negative_outcome, apply_positive_outcome, NegativeKind};
+use crate::learning::reflection::{NegativeKind, apply_negative_outcome, apply_positive_outcome};
 use crate::learning::trajectory::{
-    candidate_to_action_type, candidate_to_memory, is_receipt_reverted, mine_procedures,
-    TaskEvidence, TrajectoryStep,
+    TaskEvidence, TrajectoryStep, candidate_to_action_type, candidate_to_memory,
+    is_receipt_reverted, mine_procedures,
 };
 use crate::rdf::action::{
-    current_action_timestamp, is_active_payload, ActionApplyOutcome, ActionError,
-    ActionReceiptPayload, ActionRevertOutcome, ActionTypeDefinition, ActionWriteSet, ExpectedHead,
-    StagedMemoryWrite,
+    ActionApplyOutcome, ActionError, ActionReceiptPayload, ActionRevertOutcome,
+    ActionTypeDefinition, ActionWriteSet, ExpectedHead, StagedMemoryWrite,
+    current_action_timestamp, is_active_payload,
 };
 use crate::rdf::scenario::{fingerprint_live_row, sha256_fingerprint};
 use crate::store::ladybug::LadybugStore;
 use crate::task::machine::Status;
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,17 +95,17 @@ fn recorded_trigger(task: &MemoryPayload, receipts: &[ActionReceiptPayload]) -> 
         task.metadata.get("trigger"),
         task_obj.and_then(|t| t.get("trigger")),
     ] {
-        if let Some(s) = v.and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+        if let Some(s) = v.and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
         }
     }
     for r in receipts {
-        if let Some(s) = r.params.get("trigger").and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+        if let Some(s) = r.params.get("trigger").and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
         }
     }
     String::new()
@@ -257,10 +257,10 @@ fn referenced_ids_from_ledger(
         if attributed.is_empty() {
             continue;
         }
-        if let Some(tid) = task_id {
-            if attributed != tid {
-                continue;
-            }
+        if let Some(tid) = task_id
+            && attributed != tid
+        {
+            continue;
         }
         for key in [
             "returned_ids",
@@ -1135,10 +1135,12 @@ mod tests {
             task_id: id.to_string(),
             status: Status::Done,
             extracted_memory_ids: vec![format!("{id}-m")],
-            receipts: vec![ActionReceiptPayload::from_payload(
-                &receipt_row(&format!("r{id}"), id, "do-thing", reverted).payload,
-            )
-            .unwrap()],
+            receipts: vec![
+                ActionReceiptPayload::from_payload(
+                    &receipt_row(&format!("r{id}"), id, "do-thing", reverted).payload,
+                )
+                .unwrap(),
+            ],
             steps: vec![s.clone()],
         };
         let evidence = vec![mk("1", false), mk("2", true), mk("3", false)];
@@ -1310,12 +1312,11 @@ mod tests {
 
         // Non-completed task delta: no positive.
         let mut r = receipt_row("r1", "t1", "do-thing", false);
-        if let Some(ar) = r.payload.metadata.get_mut("action_receipt") {
-            if let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut()) {
-                if let Some(d) = deltas.first_mut() {
-                    d["after_status"] = j!("in_progress");
-                }
-            }
+        if let Some(ar) = r.payload.metadata.get_mut("action_receipt")
+            && let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut())
+            && let Some(d) = deltas.first_mut()
+        {
+            d["after_status"] = j!("in_progress");
         }
         let outcome = ActionApplyOutcome::Applied {
             receipt_id: "r1".to_string(),
@@ -1509,8 +1510,8 @@ mod tests {
             fn drop(&mut self) {
                 for (name, value) in &self.previous {
                     match value {
-                        Some(v) => std::env::set_var(name, v),
-                        None => std::env::remove_var(name),
+                        Some(v) => unsafe { std::env::set_var(name, v) },
+                        None => unsafe { std::env::remove_var(name) },
                     }
                 }
             }
@@ -1533,8 +1534,8 @@ mod tests {
                 ),
             ],
         };
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root);
-        std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root) };
+        unsafe { std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir) };
         // Pre-existing legacy queue files: the hook must neither append to
         // them nor delete them. Nothing in production consumes the queue any
         // more, but deleting an operator's file is a purge decision, not a
@@ -1796,9 +1797,11 @@ mod tests {
         store.init("ns-e").await.unwrap();
         let def = valid_action_definition("learned-active");
         let task_ids = vec!["t1".to_string()];
-        assert!(surface_action_candidate(&store, "ns-e", &def, &task_ids, 4)
-            .await
-            .unwrap());
+        assert!(
+            surface_action_candidate(&store, "ns-e", &def, &task_ids, 4)
+                .await
+                .unwrap()
+        );
         assert!(
             !surface_action_candidate(&store, "ns-e", &def, &task_ids, 4)
                 .await

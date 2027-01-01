@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The `ruling_nudge` reply field of `task_update`: a note that reads like a
 /// decision is only in the task's history, which search never reads, so the

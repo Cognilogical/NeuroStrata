@@ -227,15 +227,17 @@ async fn bounded_prefilter_matches_full_scan_and_falls_back_over_cap() {
         outcome.results.iter().map(|r| r.id.clone()).collect()
     };
     assert_eq!(ids(&filtered), ids(&baseline));
-    assert!(filtered
-        .results
-        .iter()
-        .any(
-            |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
-                .derivation
-                .iter()
-                .any(|d| d.contains("exact_dot_prefilter"))))
-        ));
+    assert!(
+        filtered
+            .results
+            .iter()
+            .any(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("exact_dot_prefilter"))))
+            )
+    );
 
     // Large fixture above the cap: the prefilter query is bounded to
     // cap + 1 rows, declines, and the exact scan returns the same top-k.
@@ -270,15 +272,17 @@ async fn bounded_prefilter_matches_full_scan_and_falls_back_over_cap() {
         .await
         .unwrap();
     assert_eq!(ids(&filtered), ids(&baseline));
-    assert!(filtered
-        .results
-        .iter()
-        .all(
-            |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
-                .derivation
-                .iter()
-                .any(|d| d.contains("ladybug_array_distance_scan"))))
-        ));
+    assert!(
+        filtered
+            .results
+            .iter()
+            .all(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("ladybug_array_distance_scan"))))
+            )
+    );
 }
 
 #[tokio::test]
@@ -329,13 +333,15 @@ async fn prefilter_accepts_exactly_at_scan_cap() {
         outcome.results.iter().map(|r| r.id.clone()).collect()
     };
     assert_eq!(ids(&filtered), ids(&baseline));
-    assert!(filtered
-        .results
-        .iter()
-        .all(
-            |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
-                .derivation
-                .iter()
-                .any(|d| d.contains("exact_dot_prefilter"))))
-        ));
+    assert!(
+        filtered
+            .results
+            .iter()
+            .all(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("exact_dot_prefilter"))))
+            )
+    );
 }

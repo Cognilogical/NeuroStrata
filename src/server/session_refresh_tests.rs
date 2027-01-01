@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::events::ThalamicBus;
-use crate::handlers::archive_memory::{archive_memory, ArchiveOutcome};
+use crate::handlers::archive_memory::{ArchiveOutcome, archive_memory};
 use crate::traits::{Embedder, VectorStore};
 use std::sync::Arc;
 

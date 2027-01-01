@@ -116,7 +116,7 @@ pub(super) async fn drop_unreadable_evidence(
 mod tests {
     use super::*;
     use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn payload(content: &str, metadata: Value) -> MemoryPayload {
         MemoryPayload {

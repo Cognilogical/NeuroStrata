@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    publish_fixture_generation, retired_test_payload, seed_foreign_prefixed_row, PROBE_SOURCE,
+    PROBE_SOURCE, publish_fixture_generation, retired_test_payload, seed_foreign_prefixed_row,
 };
 use serde_json::json;
 
@@ -89,14 +89,16 @@ async fn delete_generation_is_namespace_scoped() {
 
     let deleted = store.delete_generation("gen", first).await.unwrap();
     assert!(deleted > 0, "the superseded generation is deleted");
-    assert!(store
-        .get(
-            "gen",
-            &crate::parser::ingest::generation_scoped_id("gen", first, "src/a.rs")
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get(
+                "gen",
+                &crate::parser::ingest::generation_scoped_id("gen", first, "src/a.rs")
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         store.get("other", &foreign_id).await.unwrap().is_some(),
         "a foreign row with the same prefix survives"

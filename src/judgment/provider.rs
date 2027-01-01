@@ -41,15 +41,15 @@ impl JudgmentProvider for HeuristicJudgmentProvider {
                 .ok()
                 .filter(|k| !k.is_empty());
 
-            if let (Some(new_key), Some(cand_key)) = (&new_key, &cand_key) {
-                if new_key == cand_key {
-                    judgments.push(DuplicateJudgment {
-                        existing_memory_id: cand.id.clone(),
-                        confidence: 1.0,
-                        reason: Some("canonical-key-match".to_string()),
-                    });
-                    continue;
-                }
+            if let (Some(new_key), Some(cand_key)) = (&new_key, &cand_key)
+                && new_key == cand_key
+            {
+                judgments.push(DuplicateJudgment {
+                    existing_memory_id: cand.id.clone(),
+                    confidence: 1.0,
+                    reason: Some("canonical-key-match".to_string()),
+                });
+                continue;
             }
 
             // Compute token-set Jaccard similarity
@@ -141,14 +141,19 @@ mod tests {
             payload: mem.clone(),
             evidence: None,
         };
-        let res = p.judge_duplicates(&mem, &[cand.clone()]).await.unwrap();
+        let res = p
+            .judge_duplicates(&mem, std::slice::from_ref(&cand))
+            .await
+            .unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].confidence, 1.0);
-        assert!(res[0]
-            .reason
-            .as_ref()
-            .unwrap()
-            .contains("canonical-key-match"));
+        assert!(
+            res[0]
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains("canonical-key-match")
+        );
     }
 
     #[tokio::test]

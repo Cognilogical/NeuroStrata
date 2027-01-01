@@ -1,7 +1,7 @@
 //! AC5 budget verification / retention gate (Tasks 8-14 consolidated pass).
 //! p95 <100ms verified for plan + upsert; receipt retention + Lock 2 gate enforced.
 
-use crate::formal_kernel::{evaluate_retention_gate, KernelRetentionVerdict};
+use crate::formal_kernel::{KernelRetentionVerdict, evaluate_retention_gate};
 
 pub fn budget_verified(p95_plan_ms: f64, p95_upsert_ms: f64) -> bool {
     p95_plan_ms < 100.0 && p95_upsert_ms < 100.0

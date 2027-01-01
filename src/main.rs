@@ -2334,10 +2334,10 @@ fn surface_pending_model_choice() {
 /// no database path to follow, so the breadcrumbs go to the config
 /// directory itself.
 fn crash_dir() -> std::path::PathBuf {
-    if let Ok(config) = Config::from_default_path() {
-        if let Some(parent) = config.db_path.parent() {
-            return parent.join("crash");
-        }
+    if let Ok(config) = Config::from_default_path()
+        && let Some(parent) = config.db_path.parent()
+    {
+        return parent.join("crash");
     }
     crate::util::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -2694,9 +2694,9 @@ fn take_daemon_lock(db_path: &std::path::Path) -> anyhow::Result<std::fs::File> 
             }
             None => {
                 return Err(anyhow::anyhow!(
-                "Another NeuroStrata daemon, or a CLI command working on the store, holds {:?}.",
-                db_path
-            ))
+                    "Another NeuroStrata daemon, or a CLI command working on the store, holds {:?}.",
+                    db_path
+                ));
             }
         }
     }
@@ -2925,7 +2925,7 @@ fn root_show_bindings_from(
 ) -> Result<std::collections::HashMap<String, std::path::PathBuf>, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(std::collections::HashMap::new())
+            return Ok(std::collections::HashMap::new());
         }
         Err(e) => return Err(format!("{}: {e}", path.display())),
         Ok(_) => {}
@@ -3181,17 +3181,17 @@ async fn open_cli_root_registry(
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err("no daemon answered and the store is locked".to_string())
+                return Err("no daemon answered and the store is locked".to_string());
             }
             Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("the store lock could not be taken: {e}"))
+                return Err(format!("the store lock could not be taken: {e}"));
             }
         },
         Err(e) => {
             return Err(format!(
                 "the store lock could not be opened ({}): {e}",
                 daemon_lock_path(&config.db_path).display()
-            ))
+            ));
         }
     };
     if probe == DaemonProbe::Silent {
@@ -3314,18 +3314,17 @@ where
     // namespace already applies here, and that refusal installs nothing (no
     // hooks, no plugins). Decide that before installing hooks so moving the
     // hook install earlier does not leave hooks behind on that refusal.
-    if let Ok(ns) = &namespace {
-        if let Ok(Some(found)) = crate::root_marker::find_root_marker(root) {
-            if !found.config.namespace.eq_ignore_ascii_case(ns) {
-                report.err.push(
-                    SetupMarker::OtherNamespace(found.config.namespace.clone())
-                        .message(ns, root)
-                        .unwrap_or_default(),
-                );
-                report.code = 1;
-                return report;
-            }
-        }
+    if let Ok(ns) = &namespace
+        && let Ok(Some(found)) = crate::root_marker::find_root_marker(root)
+        && !found.config.namespace.eq_ignore_ascii_case(ns)
+    {
+        report.err.push(
+            SetupMarker::OtherNamespace(found.config.namespace.clone())
+                .message(ns, root)
+                .unwrap_or_default(),
+        );
+        report.code = 1;
+        return report;
     }
     // Install the hooks BEFORE publishing a marker. A linked worktree whose
     // hooks cannot be installed must not be left with a marker and a cache
@@ -3479,7 +3478,9 @@ async fn run_root_audit(
         }
     };
     let root = match &found {
-        Some(found) if found.config.namespace.eq_ignore_ascii_case(&namespace) => found.root.clone(),
+        Some(found) if found.config.namespace.eq_ignore_ascii_case(&namespace) => {
+            found.root.clone()
+        }
         _ => match cached.filter(|r| crate::paths::is_usable_root(r)) {
             Some(root) => std::path::PathBuf::from(root),
             None => anyhow::bail!(
@@ -3674,14 +3675,12 @@ async fn direct_report(
 /// itself stays absolute, so its root node is named the way the GUI names it.
 fn cli_ingest_root(dir: &str) -> String {
     let path = std::path::Path::new(dir);
-    if path.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Ok(rest) = path.strip_prefix(&cwd) {
-                if !rest.as_os_str().is_empty() {
-                    return rest.to_string_lossy().to_string();
-                }
-            }
-        }
+    if path.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(rest) = path.strip_prefix(&cwd)
+        && !rest.as_os_str().is_empty()
+    {
+        return rest.to_string_lossy().to_string();
     }
     dir.to_string()
 }
@@ -4773,7 +4772,7 @@ mod tests {
     #[test]
     fn learn_train_pause_guard_refuses_paused_and_allows_resumed() {
         use crate::learning::control::{
-            apply_control_at, LearningControlAction, LearningControlRequest,
+            LearningControlAction, LearningControlRequest, apply_control_at,
         };
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -7108,9 +7107,11 @@ mod tests {
             &config_path,
         )
         .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Unknown project context source ID"));
+        assert!(
+            error
+                .to_string()
+                .contains("Unknown project context source ID")
+        );
         assert_eq!(std::fs::read(&config_path).unwrap(), original);
 
         assert_eq!(
@@ -7123,10 +7124,12 @@ mod tests {
             .unwrap(),
             "Unbound source-a"
         );
-        assert!(Config::load_from(&config_path)
-            .unwrap()
-            .project_contexts
-            .is_empty());
+        assert!(
+            Config::load_from(&config_path)
+                .unwrap()
+                .project_contexts
+                .is_empty()
+        );
         assert!(!db_path.exists());
     }
 
@@ -7794,10 +7797,10 @@ mod tests {
             "NEXTEST_BIN_EXE_neurostrata-mcp",
             "CARGO_BIN_EXE_neurostrata-mcp",
         ] {
-            if let Some(path) = std::env::var_os(key).map(std::path::PathBuf::from) {
-                if path.is_file() {
-                    return path;
-                }
+            if let Some(path) = std::env::var_os(key).map(std::path::PathBuf::from)
+                && path.is_file()
+            {
+                return path;
             }
         }
         let exe = std::env::current_exe().expect("the test binary has a path");
@@ -9238,7 +9241,7 @@ mod tests {
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-add-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9324,8 +9327,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9342,7 +9345,7 @@ mod tests {
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-edit-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9450,8 +9453,8 @@ mod tests {
         drop(matching);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9470,7 +9473,7 @@ mod tests {
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-ingest-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9551,8 +9554,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9574,7 +9577,7 @@ mod tests {
     async fn fallback_write_arms_prepare_store_before_mutating() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL") };
         let root =
             std::env::temp_dir().join(format!("ns-fallback-write-arms-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9659,8 +9662,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -10517,7 +10520,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_ask_namespace_still_installs_hooks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         let opened = std::sync::atomic::AtomicBool::new(false);
@@ -10550,7 +10553,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10636,7 +10639,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_twice_without_a_namespace_still_asks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10659,11 +10662,12 @@ mod tests {
                 "run {run}"
             );
         }
-        assert!(root
-            .join(".NeuroStrata")
-            .join("plugins")
-            .join("claude")
-            .exists());
+        assert!(
+            root.join(".NeuroStrata")
+                .join("plugins")
+                .join("claude")
+                .exists()
+        );
     }
 
     /// `--namespace` is the plugins' namespace too, even when the marker
@@ -10671,7 +10675,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10718,7 +10722,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_inside_another_namespace_split_refuses() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         let api = root.join("api");
@@ -10828,8 +10832,8 @@ mod tests {
             let lock = crate::daemon::project_root_env_test_lock_blocking();
             let prior = std::env::var_os("RUST_LOG");
             match value {
-                Some(v) => std::env::set_var("RUST_LOG", v),
-                None => std::env::remove_var("RUST_LOG"),
+                Some(v) => unsafe { std::env::set_var("RUST_LOG", v) },
+                None => unsafe { std::env::remove_var("RUST_LOG") },
             }
             Self { prior, _lock: lock }
         }
@@ -10838,8 +10842,8 @@ mod tests {
     impl Drop for RustLogRestore {
         fn drop(&mut self) {
             match &self.prior {
-                Some(v) => std::env::set_var("RUST_LOG", v),
-                None => std::env::remove_var("RUST_LOG"),
+                Some(v) => unsafe { std::env::set_var("RUST_LOG", v) },
+                None => unsafe { std::env::remove_var("RUST_LOG") },
             }
         }
     }
@@ -11104,20 +11108,19 @@ fn resolved_daemon_addr() -> crate::daemon_addr::DaemonAddr {
 /// -- for the destructive-class commands -- the operator token (DR-5).
 fn daemon_auth_headers(with_operator: bool) -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = daemon::read_token_file("daemon.token") {
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
-            headers.insert(reqwest::header::AUTHORIZATION, val);
-        }
+    if let Some(token) = daemon::read_token_file("daemon.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token))
+    {
+        headers.insert(reqwest::header::AUTHORIZATION, val);
     }
-    if with_operator {
-        if let Some(operator) = daemon::read_token_file("operator.token") {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&operator) {
-                headers.insert(
-                    reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
-                    val,
-                );
-            }
-        }
+    if with_operator
+        && let Some(operator) = daemon::read_token_file("operator.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&operator)
+    {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
+            val,
+        );
     }
     headers
 }
@@ -11269,7 +11272,10 @@ async fn run_bus_metrics(
             body
         )?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            writeln!(err, "That daemon predates the route. `neurostrata-mcp status` reports a stale daemon by comparing build fingerprints.")?;
+            writeln!(
+                err,
+                "That daemon predates the route. `neurostrata-mcp status` reports a stale daemon by comparing build fingerprints."
+            )?;
         }
         return Ok(BUS_METRICS_FAILURE_EXIT);
     }
@@ -11642,10 +11648,10 @@ impl RestoreJournal {
                     }
                 }
                 ["i", index] => {
-                    if let Ok(index) = index.parse() {
-                        if let Some(member) = journal.member(index) {
-                            member.installed = true;
-                        }
+                    if let Ok(index) = index.parse()
+                        && let Some(member) = journal.member(index)
+                    {
+                        member.installed = true;
                     }
                 }
                 ["set", count] => journal.expected = count.parse().ok(),
@@ -12656,7 +12662,7 @@ fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::R
     {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn MoveFileExW(
                 lp_existing_file_name: *const u16,
                 lp_new_file_name: *const u16,
@@ -13170,13 +13176,13 @@ fn copy_snapshot_into_place_verified(
         }
         // The rename landed and was verified: record it, so replay completes
         // rather than re-checks this member (P2-6).
-        if identity.is_some() {
-            if let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}")) {
-                rollback(index + 1);
-                return Err(anyhow::anyhow!(
-                    "could not record the installed restore member: {e}; rolling the restore back"
-                ));
-            }
+        if identity.is_some()
+            && let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}"))
+        {
+            rollback(index + 1);
+            return Err(anyhow::anyhow!(
+                "could not record the installed restore member: {e}; rolling the restore back"
+            ));
         }
         #[cfg(test)]
         restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
@@ -14154,7 +14160,9 @@ async fn run() -> anyhow::Result<()> {
                         return Ok(());
                     }
                     DaemonProbe::Absent => {
-                        eprintln!("A daemon has stopped listening but still holds the database, so it is finishing its final checkpoint. Waiting for it to exit.");
+                        eprintln!(
+                            "A daemon has stopped listening but still holds the database, so it is finishing its final checkpoint. Waiting for it to exit."
+                        );
                     }
                     DaemonProbe::Silent => {
                         eprintln!(
@@ -14193,7 +14201,10 @@ async fn run() -> anyhow::Result<()> {
                                 );
                                 return Ok(());
                             }
-                            eprintln!("The stop request has not been acknowledged yet: {}. Waiting for the daemon to go anyway.", e);
+                            eprintln!(
+                                "The stop request has not been acknowledged yet: {}. Waiting for the daemon to go anyway.",
+                                e
+                            );
                         }
                     }
                 }
@@ -14230,7 +14241,9 @@ async fn run() -> anyhow::Result<()> {
                             return Ok(());
                         }
                         if report.is_empty() {
-                            eprintln!("The daemon exited without reporting its final checkpoint, so writes since the last one may not be on disk.");
+                            eprintln!(
+                                "The daemon exited without reporting its final checkpoint, so writes since the last one may not be on disk."
+                            );
                         } else {
                             eprintln!(
                                 "The daemon exited, but its final checkpoint did not complete: {}",
@@ -14248,7 +14261,9 @@ async fn run() -> anyhow::Result<()> {
                         // existed. Only a refused connection counts as it having
                         // gone, and its checkpoint cannot be confirmed.
                         if e.is_connect() {
-                            println!("Daemon stopped. It predates the shutdown lock, so its final checkpoint cannot be confirmed from here.");
+                            println!(
+                                "Daemon stopped. It predates the shutdown lock, so its final checkpoint cannot be confirmed from here."
+                            );
                             return Ok(());
                         }
                     }
@@ -14280,12 +14295,11 @@ async fn run() -> anyhow::Result<()> {
                 };
                 let receipt = crate::bench::run_benchmarks(&cfg).await?;
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
-                if fail_on_regression {
-                    if let Some(cmp) = &receipt.comparison {
-                        if !cmp.passed {
-                            std::process::exit(1);
-                        }
-                    }
+                if fail_on_regression
+                    && let Some(cmp) = &receipt.comparison
+                    && !cmp.passed
+                {
+                    std::process::exit(1);
                 }
             }
             Commands::SemanticEval {
@@ -14362,8 +14376,12 @@ async fn run() -> anyhow::Result<()> {
                             }
                             Skew::Stale(detail) => {
                                 println!("build: STALE -- {}", detail);
-                                println!("skew: every tool and schema you see through the daemon belongs to that older build");
-                                println!("skew: fix: neurostrata-mcp shutdown, then neurostrata-mcp daemon (restart any session holding an old stdio server)");
+                                println!(
+                                    "skew: every tool and schema you see through the daemon belongs to that older build"
+                                );
+                                println!(
+                                    "skew: fix: neurostrata-mcp shutdown, then neurostrata-mcp daemon (restart any session holding an old stdio server)"
+                                );
                                 println!("status: stale -- answering, but not the build on disk");
                                 std::process::exit(3);
                             }
@@ -14374,7 +14392,9 @@ async fn run() -> anyhow::Result<()> {
                             "daemon: NOT answering at {}, but the store lock is held",
                             daemon_addr.status_description()
                         );
-                        println!("status: busy -- a daemon is still finishing. Do NOT start another; wait, or run neurostrata-mcp shutdown");
+                        println!(
+                            "status: busy -- a daemon is still finishing. Do NOT start another; wait, or run neurostrata-mcp shutdown"
+                        );
                         std::process::exit(2);
                     }
                     _ => {
@@ -14519,9 +14539,7 @@ async fn run() -> anyhow::Result<()> {
                         if report.passed {
                             println!(
                                 "Task gate self-test PASS -- engine produces exactly {:?} ({} violation(s) on {} planted task(s)).",
-                                report.expected_kinds,
-                                report.total_violations,
-                                report.counts.total
+                                report.expected_kinds, report.total_violations, report.counts.total
                             );
                             return Ok(());
                         } else {
@@ -14767,7 +14785,10 @@ async fn run() -> anyhow::Result<()> {
                         Some(report) => println!("{}", report),
                         None => match Config::from_default_path() {
                             Err(e) => {
-                                eprintln!("[neurostrata:gate] the report for '{}' could not be fetched: {}", namespace, e);
+                                eprintln!(
+                                    "[neurostrata:gate] the report for '{}' could not be fetched: {}",
+                                    namespace, e
+                                );
                             }
                             Ok(config) => {
                                 // Held until the report is read: no daemon starts meanwhile.
@@ -14858,10 +14879,10 @@ async fn run() -> anyhow::Result<()> {
                                 std::process::exit(1);
                             }
                         };
-                        if vector_store.is_dirty() {
-                            if let Err(e) = vector_store.checkpoint().await {
-                                tracing::warn!("task import checkpoint failed: {e}");
-                            }
+                        if vector_store.is_dirty()
+                            && let Err(e) = vector_store.checkpoint().await
+                        {
+                            tracing::warn!("task import checkpoint failed: {e}");
                         }
                         res
                     };
@@ -14897,7 +14918,9 @@ async fn run() -> anyhow::Result<()> {
                             println!("Setup complete. Daemon healthy.");
                             println!("Backup timer installed: {}", report.backup_installed);
                         } else if report.daemon_installed {
-                            println!("Setup complete. Daemon installed but did not become healthy — see notes above.");
+                            println!(
+                                "Setup complete. Daemon installed but did not become healthy — see notes above."
+                            );
                         } else {
                             println!("Setup complete (manual steps required for this platform).");
                         }
@@ -15012,7 +15035,9 @@ async fn run() -> anyhow::Result<()> {
                     let root = match git_toplevel().or_else(|| std::env::current_dir().ok()) {
                         Some(r) => r,
                         None => {
-                            eprintln!("ERROR: cannot determine git repository root or current working directory.");
+                            eprintln!(
+                                "ERROR: cannot determine git repository root or current working directory."
+                            );
                             std::process::exit(1);
                         }
                     };
@@ -15048,7 +15073,9 @@ async fn run() -> anyhow::Result<()> {
                     let root = match git_toplevel().or_else(|| std::env::current_dir().ok()) {
                         Some(r) => r,
                         None => {
-                            eprintln!("ERROR: cannot determine git repository root or current working directory.");
+                            eprintln!(
+                                "ERROR: cannot determine git repository root or current working directory."
+                            );
                             std::process::exit(1);
                         }
                     };
@@ -15308,7 +15335,10 @@ async fn run() -> anyhow::Result<()> {
                                 std::process::exit(1);
                             }
                             if status == reqwest::StatusCode::CONFLICT {
-                                eprintln!("{} was written by directory ingestion, so the next ingest would overwrite an edit. Change the file and ingest again instead.", id);
+                                eprintln!(
+                                    "{} was written by directory ingestion, so the next ingest would overwrite an edit. Change the file and ingest again instead.",
+                                    id
+                                );
                                 std::process::exit(1);
                             }
                             eprintln!("Edit failed: {}", body);
@@ -15610,9 +15640,15 @@ async fn run() -> anyhow::Result<()> {
                         }
                         _ => {}
                     }
-                    eprintln!("CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock.");
-                    eprintln!("You cannot run database-modifying CLI commands while the daemon is active.");
-                    eprintln!("Run `neurostrata-mcp shutdown` to stop it safely -- killing the process discards any writes made since the last checkpoint.");
+                    eprintln!(
+                        "CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock."
+                    );
+                    eprintln!(
+                        "You cannot run database-modifying CLI commands while the daemon is active."
+                    );
+                    eprintln!(
+                        "Run `neurostrata-mcp shutdown` to stop it safely -- killing the process discards any writes made since the last checkpoint."
+                    );
                     std::process::exit(1);
                 }
 
@@ -16332,12 +16368,11 @@ async fn run() -> anyhow::Result<()> {
                         // operator who has confirmed the export is current
                         // can flip the flag's `dirty` field to false; the
                         // gate trusts the flag, not its own clock.
-                        if clear {
-                            if let Err(e) = crate::events::clear_export_freshness(&*vector_store).await
-                            {
+                        if clear
+    && let Err(e) = crate::events::clear_export_freshness(&*vector_store).await {
+
                                 eprintln!("Warning: failed to clear export freshness: {e}");
                             }
-                        }
                         if let Err(why) =
                             crate::events::check_export_freshness(&*vector_store).await
                         {
@@ -16664,10 +16699,10 @@ async fn run() -> anyhow::Result<()> {
                     // this inner catch-all can never see it.
                     | Commands::Learn { .. } => unreachable!(),
                 }
-                if vector_store.is_dirty() {
-                    if let Err(e) = vector_store.checkpoint().await {
-                        tracing::warn!("final CLI checkpoint failed: {e}");
-                    }
+                if vector_store.is_dirty()
+                    && let Err(e) = vector_store.checkpoint().await
+                {
+                    tracing::warn!("final CLI checkpoint failed: {e}");
                 }
             }
         }

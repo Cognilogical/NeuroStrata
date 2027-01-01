@@ -28,10 +28,10 @@ use crate::events::{
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `memory_type` that marks a row as a guard audit record rather than a
 /// memory, so a reader can find the trail without guessing from the content.
@@ -144,10 +144,10 @@ impl GuardEventLog {
         if counted.seen.insert(id.to_string()) {
             self.namespace_mismatch_drops.fetch_add(1, Ordering::SeqCst);
             counted.order.push_back(id.to_string());
-            if counted.order.len() > MAX_COUNTED_DROPS {
-                if let Some(oldest) = counted.order.pop_front() {
-                    counted.seen.remove(&oldest);
-                }
+            if counted.order.len() > MAX_COUNTED_DROPS
+                && let Some(oldest) = counted.order.pop_front()
+            {
+                counted.seen.remove(&oldest);
             }
         }
     }
@@ -2144,9 +2144,11 @@ mod tests {
             assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::0"));
             assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::15"));
             assert!(counted.seen.contains("ctx-ns::guard_event_drop::1::16"));
-            assert!(counted
-                .seen
-                .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1)));
+            assert!(
+                counted
+                    .seen
+                    .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1))
+            );
             assert_eq!(
                 counted.order.front().cloned(),
                 Some("ctx-ns::guard_event_drop::1::16".to_string()),

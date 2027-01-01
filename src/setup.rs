@@ -6,7 +6,6 @@
 //! flow, not just manual instructions.
 
 use anyhow::{Context, Result};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Result of a successful setup run.
@@ -91,6 +90,8 @@ fn run_setup_linux(
     addr: &crate::daemon_addr::DaemonAddr,
     addr_flag: Option<&str>,
 ) -> Result<SetupReport> {
+    use std::fs;
+
     let unit_dir = unit_dir_linux()?;
     fs::create_dir_all(&unit_dir).with_context(|| format!("create {}", unit_dir.display()))?;
 
@@ -120,7 +121,9 @@ fn run_setup_linux(
     if verified {
         run_systemctl(&["enable", "--now", "neurostrata-backup.timer"])?;
     } else {
-        eprintln!("Skipping backup timer: daemon not healthy. Run `neurostrata-mcp setup` again once it's up.");
+        eprintln!(
+            "Skipping backup timer: daemon not healthy. Run `neurostrata-mcp setup` again once it's up."
+        );
     }
 
     println!();
@@ -176,10 +179,9 @@ fn wait_for_healthy_linux(
         if let Ok(status) = std::process::Command::new("curl")
             .args(["-s", "-f", &url])
             .status()
+            && status.success()
         {
-            if status.success() {
-                return Ok(true);
-            }
+            return Ok(true);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -191,6 +193,7 @@ fn daemon_unit_template(bin: &Path) -> String {
     daemon_unit_template_for(bin, None)
 }
 
+#[allow(dead_code)]
 fn daemon_unit_template_for(bin: &Path, addr_flag: Option<&str>) -> String {
     let addr_arg = addr_flag
         .map(|addr| format!(" --addr {addr}"))
@@ -217,6 +220,7 @@ fn daemon_unit_template_for(bin: &Path, addr_flag: Option<&str>) -> String {
     )
 }
 
+#[allow(dead_code)]
 fn backup_service_template(script: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -232,6 +236,7 @@ fn backup_service_template(script: &Path) -> String {
     )
 }
 
+#[allow(dead_code)]
 fn backup_timer_template() -> String {
     "[Unit]\n\
      Description=Schedule NeuroStrata DB backup at noon and midnight\n\
@@ -401,10 +406,9 @@ fn wait_for_healthy_macos(
         if let Ok(status) = std::process::Command::new("curl")
             .args(["-s", "-f", &url])
             .status()
+            && status.success()
         {
-            if status.success() {
-                return Ok(true);
-            }
+            return Ok(true);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -531,7 +535,9 @@ fn run_setup_windows(
     if schtasks.success() {
         println!("Task Scheduler backup registered (daily 12:00).");
     } else {
-        println!("Note: Task Scheduler backup not registered (may require admin). Run manually if needed.");
+        println!(
+            "Note: Task Scheduler backup not registered (may require admin). Run manually if needed."
+        );
     }
 
     // Verify

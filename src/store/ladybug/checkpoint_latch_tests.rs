@@ -583,7 +583,7 @@ async fn a_close_with_a_storage_latch_does_not_checkpoint() {
 /// ladybug.db and its shadow file. A wait for open transactions does not.
 #[test]
 fn storage_and_disk_failures_latch_but_transaction_waits_do_not() {
-    use super::checkpoint::{latching_failure, LatchingFailure};
+    use super::checkpoint::{LatchingFailure, latching_failure};
     assert_eq!(
         latching_failure(&pool_error().to_string()),
         Some(LatchingFailure::PoolFull)
@@ -982,7 +982,7 @@ async fn stderr_child_latches_a_store() {
     // The daemon's checkpoint warnings write to the same stderr: first on the
     // reopened store, which is not latched, then on one latched here.
     {
-        use crate::daemon::checkpoint_notes::{final_failure, PeriodicNotes};
+        use crate::daemon::checkpoint_notes::{PeriodicNotes, final_failure};
         use std::time::Duration;
         let busy = anyhow::anyhow!("timeout waiting for active transactions");
         let backoff: fn(u32) -> Duration = |_| Duration::from_secs(1);

@@ -4,17 +4,20 @@
 //! crate-free `task::routing` module from its real path -- the same pattern
 //! `tests/graph_read/memories_for_file_test.rs` uses for its ranking helpers.
 
+#[allow(dead_code)]
 #[path = "../src/task/graph_advisories.rs"]
 mod graph_advisories;
 use neurostrata_core::graph_read::memories_for_file;
 #[path = "../src/task/routing.rs"]
 mod routing;
+#[allow(dead_code)]
 #[path = "../src/task/snapshot_readiness.rs"]
 mod snapshot_readiness;
+#[allow(dead_code)]
 #[path = "../src/task/tool_receipts.rs"]
 mod tool_receipts;
 
-use routing::{agent_routing_contract_json, evaluate_triggers, TaskContext};
+use routing::{TaskContext, agent_routing_contract_json, evaluate_triggers};
 use serde_json::Value;
 
 const TRIGGER_TOOLS: [(&str, &str); 7] = [
@@ -160,7 +163,7 @@ fn routing_evaluates_all_triggers_in_table_order() {
 /// tools when the trigger did not carry a seed.
 #[test]
 fn routing_next_action_shape_is_deterministic_and_binds_ids() {
-    use routing::{next_action, RouteTrigger};
+    use routing::{RouteTrigger, next_action};
     use serde_json::json;
 
     let trigger = RouteTrigger {
@@ -193,10 +196,12 @@ fn routing_next_action_shape_is_deterministic_and_binds_ids() {
     assert_eq!(action["trigger_id"], "T_HIGH_BLAST");
     assert_eq!(action["tool"], "neurostrata_related");
     assert_eq!(action["args"]["id"], "mem-42");
-    assert!(action["action_id"]
-        .as_str()
-        .unwrap()
-        .starts_with("T_HIGH_BLAST:"));
+    assert!(
+        action["action_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("T_HIGH_BLAST:")
+    );
     assert!(action["expected_decision"].as_str().unwrap().len() > 10);
     assert_eq!(action, next_action(&trigger, &ids));
     assert_ne!(
@@ -358,8 +363,8 @@ fn memories_for_file_escalation_constants_match_routing_contract() {
 #[test]
 fn snapshot_readiness_excludes_restricted_taxonomy() {
     use snapshot_readiness::{
-        compute_readiness, render_readiness_section, ReadinessConcept, ReadinessInput,
-        MAX_RECOMMENDED_READS, SECTION_HEADING,
+        MAX_RECOMMENDED_READS, ReadinessConcept, ReadinessInput, SECTION_HEADING,
+        compute_readiness, render_readiness_section,
     };
 
     let input = ReadinessInput {
@@ -405,7 +410,7 @@ fn snapshot_readiness_excludes_restricted_taxonomy() {
 /// R5.2: zero thesis/concept rows emit exactly the prescribed hint line.
 #[test]
 fn snapshot_readiness_zero_concept_hint_is_exact() {
-    use snapshot_readiness::{render_readiness_section, ReadinessInput, ZERO_CONCEPT_HINT};
+    use snapshot_readiness::{ReadinessInput, ZERO_CONCEPT_HINT, render_readiness_section};
 
     let empty = ReadinessInput {
         concepts: vec![],
@@ -434,8 +439,8 @@ fn snapshot_readiness_zero_concept_hint_is_exact() {
 #[test]
 fn snapshot_readiness_diversity_distinct_and_reads_capped() {
     use snapshot_readiness::{
-        compute_readiness, render_readiness_section, ReadinessConcept, ReadinessInput,
-        MAX_RECOMMENDED_READS,
+        MAX_RECOMMENDED_READS, ReadinessConcept, ReadinessInput, compute_readiness,
+        render_readiness_section,
     };
 
     let input = ReadinessInput {
@@ -485,10 +490,12 @@ fn snapshot_readiness_diversity_distinct_and_reads_capped() {
     let capped = compute_readiness(&low_diversity);
     assert_eq!(capped.recommended_reads.len(), MAX_RECOMMENDED_READS);
     assert!(capped.recommended_reads.iter().any(|r| r.contains("gaps")));
-    assert!(capped
-        .recommended_reads
-        .iter()
-        .any(|r| r.contains("memories_for_file")));
+    assert!(
+        capped
+            .recommended_reads
+            .iter()
+            .any(|r| r.contains("memories_for_file"))
+    );
 }
 
 /// Fix round 1 / finding 1: legacy `queries[]` rows are excluded from quality
@@ -526,7 +533,7 @@ fn snapshot_readiness_legacy_ledger_rows_never_count() {
 /// A done task's attributed receipt must not count; unknown statuses neither.
 #[test]
 fn snapshot_readiness_done_task_receipts_excluded() {
-    use snapshot_readiness::{active_task_ids, graph_tools_from_ledger, ACTIVE_TASK_STATUSES};
+    use snapshot_readiness::{ACTIVE_TASK_STATUSES, active_task_ids, graph_tools_from_ledger};
 
     assert_eq!(ACTIVE_TASK_STATUSES, &["open", "in_progress", "blocked"]);
     let ids = active_task_ids(&[
@@ -632,14 +639,14 @@ fn precommit_no_longer_fabricates_ledger_rows() {
     // Git's hook runner puts its usr/bin (mkdir, grep, sed, ...) on PATH. A
     // bare bash.exe launch does not, so mirror `run_pre_commit` in
     // src/task/mod.rs and add the same utility directory here.
-    if cfg!(windows) {
-        if let Some(bin) = bash.parent() {
-            let mut paths = vec![bin.to_path_buf()];
-            paths.extend(std::env::split_paths(
-                &std::env::var_os("PATH").unwrap_or_default(),
-            ));
-            hook_cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
-        }
+    if cfg!(windows)
+        && let Some(bin) = bash.parent()
+    {
+        let mut paths = vec![bin.to_path_buf()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        hook_cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
     }
     let out = hook_cmd.output().expect("run pre-commit hook");
     assert!(
@@ -782,7 +789,7 @@ fn receipt_tool_invocations_are_additive_only() {
 /// so a SynapticMesh export over all candidate rows contains zero of them.
 #[test]
 fn receipts_are_private_and_digest_only() {
-    use tool_receipts::{mesh_exportable_rows, RECEIPT_FIELD_NAMES};
+    use tool_receipts::{RECEIPT_FIELD_NAMES, mesh_exportable_rows};
 
     let receipt = sample_receipt("query with secret text", "content with secret text").to_value();
     let obj = receipt.as_object().expect("receipt must be a JSON object");
@@ -820,7 +827,7 @@ fn receipts_are_private_and_digest_only() {
 /// failed response must carry that status — never a hardcoded Success.
 #[test]
 fn receipt_status_reflects_real_outcome_not_dispatch_time() {
-    use tool_receipts::{build_dispatch_receipt, ReceiptStatus};
+    use tool_receipts::{ReceiptStatus, build_dispatch_receipt};
 
     let mk = |text: &str, is_error: bool| {
         build_dispatch_receipt(
@@ -864,7 +871,7 @@ fn receipt_status_reflects_real_outcome_not_dispatch_time() {
 #[test]
 fn every_graph_tool_has_post_dispatch_receipt_path() {
     use std::collections::BTreeSet;
-    use tool_receipts::{build_dispatch_receipt, route_class, RECEIPT_FIELD_NAMES};
+    use tool_receipts::{RECEIPT_FIELD_NAMES, build_dispatch_receipt, route_class};
 
     let response = serde_json::json!({ "memories": [ { "id": "m1" } ] }).to_string();
     let mut covered = BTreeSet::new();
@@ -941,7 +948,7 @@ fn append_event_bounds_manual_returned_ids() {
 /// `W_GRAPH_NO_EXPANSION`; the old `graph_queries_count == 0` nudge is gone.
 #[test]
 fn validate_warns_only_on_unresolved_applicable_triggers() {
-    use graph_advisories::{compute_advisories, AdvisoryInput, W_GRAPH_NO_EXPANSION};
+    use graph_advisories::{AdvisoryInput, W_GRAPH_NO_EXPANSION, compute_advisories};
     use std::collections::BTreeSet;
 
     let active: BTreeSet<String> = ["t-active".to_string()].into_iter().collect();
@@ -977,10 +984,12 @@ fn validate_warns_only_on_unresolved_applicable_triggers() {
         clean["recommendations"].as_array().unwrap().is_empty(),
         "a genuine one-hop lookup must not warn"
     );
-    assert!(clean["unresolved_trigger_ids"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        clean["unresolved_trigger_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Applicable T_HIGH_BLAST with no genuine related receipt: the prescribed
     // action was emitted, but the escalation dispatch failed. The one-hop
@@ -1041,7 +1050,7 @@ fn validate_warns_only_on_unresolved_applicable_triggers() {
 /// falsely resolve a high-blast advisory on a seed-expansion follow).
 #[test]
 fn c32_hintless_related_proof_abstains() {
-    use graph_advisories::{dispatch_proof, HIGH_BLAST_TOOL};
+    use graph_advisories::{HIGH_BLAST_TOOL, dispatch_proof};
     assert!(
         dispatch_proof(
             HIGH_BLAST_TOOL,
@@ -1061,7 +1070,7 @@ fn c32_hintless_related_proof_abstains() {
 /// through a normalized digest; a hops=1 call is not even minted.
 #[test]
 fn dispatch_proof_hops_superset_matches_prescription_digest() {
-    use graph_advisories::{dispatch_proof, HIGH_BLAST_TOOL};
+    use graph_advisories::{HIGH_BLAST_TOOL, dispatch_proof};
     let ns = "NeuroStrata";
     let seed = "mem-seed-42";
     let prescribed = routing::action_id(

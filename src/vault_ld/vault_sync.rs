@@ -14,7 +14,7 @@ use crate::rebac;
 use crate::secrets::SecretScanner;
 use crate::traits::{Embedder, SearchResult, VectorStore};
 use crate::vault_ld::{
-    CanvasDocument, CanvasNode, VaultNote, FINGERPRINT_VERSION, VAULT_LD_SHAPES_V1, YAML_LD_CONTEXT,
+    CanvasDocument, CanvasNode, FINGERPRINT_VERSION, VAULT_LD_SHAPES_V1, VaultNote, YAML_LD_CONTEXT,
 };
 
 /// Configuration for a vault sync operation
@@ -1405,10 +1405,10 @@ pub async fn import_vault_with_limits(
                 // Rebinding mutates edges, so an untouched head still needs
                 // the same sovereignty gate as a changed one. A protected head
                 // stays a silent no-op, exactly as the unchanged path was before.
-                if writable_prior(principal, prior).is_ok() {
-                    if let Some(declared) = vault_declared_targets(prior) {
-                        unchanged_declarers.push((effective_id.clone(), declared));
-                    }
+                if writable_prior(principal, prior).is_ok()
+                    && let Some(declared) = vault_declared_targets(prior)
+                {
+                    unchanged_declarers.push((effective_id.clone(), declared));
                 }
                 continue;
             }
@@ -1582,21 +1582,21 @@ pub async fn import_vault_with_limits(
                 // fallback can hide that from the deferred report: retry after
                 // every head exists whenever the preferred binding was not yet
                 // stored.
-                if !report.deferred_edges.is_empty() || keep.pending_preferred {
-                    if let Some((payload, vector)) = retry {
-                        deferred_retry.push((effective_id, vector, payload));
-                    }
+                if (!report.deferred_edges.is_empty() || keep.pending_preferred)
+                    && let Some((payload, vector)) = retry
+                {
+                    deferred_retry.push((effective_id, vector, payload));
                 }
             }
             Err(e) => {
                 // Never leave a head-without-history outcome: roll back the
                 // history row staged for this note.
-                if let Some(history_id) = cleanup_id {
-                    if let Err(cleanup_err) = store.delete(&config.namespace, &history_id).await {
-                        let msg = cleanup_orphan_error(&history_id, &cleanup_err.to_string());
-                        warn!("{}", msg);
-                        errors.push(msg);
-                    }
+                if let Some(history_id) = cleanup_id
+                    && let Err(cleanup_err) = store.delete(&config.namespace, &history_id).await
+                {
+                    let msg = cleanup_orphan_error(&history_id, &cleanup_err.to_string());
+                    warn!("{}", msg);
+                    errors.push(msg);
                 }
                 errors.push(format!("Failed to upsert {}: {}", item.id, e));
             }
@@ -1709,41 +1709,40 @@ pub async fn handle_vault_sync_with_auth(
         allowed_external_dirs,
     };
 
-    let result =
-        match action {
-            "export" => match export_vault(config, store).await {
-                Ok(r) => serde_json::to_string(&r)
-                    .unwrap_or_else(|e| format!("Serialization error: {}", e)),
-                Err(e) => serde_json::to_string(&VaultExportResult {
-                    success: false,
-                    message: e,
-                    notes_exported: 0,
-                    topology_exported: false,
-                    canvas_path: None,
-                    errors: Vec::new(),
-                })
-                .unwrap(),
-            },
-            "import" => match import_vault(config, store, embedder).await {
-                Ok(r) => serde_json::to_string(&r)
-                    .unwrap_or_else(|e| format!("Serialization error: {}", e)),
-                Err(e) => serde_json::to_string(&VaultImportResult {
-                    success: false,
-                    message: e,
-                    notes_imported: 0,
-                    topology_imported: false,
-                    errors: Vec::new(),
-                })
-                .unwrap(),
-            },
-            _ => serde_json::json!({
-                "success": false,
-                "message": format!("Unknown action: {}. Use 'export' or 'import'.", action),
+    match action {
+        "export" => match export_vault(config, store).await {
+            Ok(r) => {
+                serde_json::to_string(&r).unwrap_or_else(|e| format!("Serialization error: {}", e))
+            }
+            Err(e) => serde_json::to_string(&VaultExportResult {
+                success: false,
+                message: e,
+                notes_exported: 0,
+                topology_exported: false,
+                canvas_path: None,
+                errors: Vec::new(),
             })
-            .to_string(),
-        };
-
-    result
+            .unwrap(),
+        },
+        "import" => match import_vault(config, store, embedder).await {
+            Ok(r) => {
+                serde_json::to_string(&r).unwrap_or_else(|e| format!("Serialization error: {}", e))
+            }
+            Err(e) => serde_json::to_string(&VaultImportResult {
+                success: false,
+                message: e,
+                notes_imported: 0,
+                topology_imported: false,
+                errors: Vec::new(),
+            })
+            .unwrap(),
+        },
+        _ => serde_json::json!({
+            "success": false,
+            "message": format!("Unknown action: {}. Use 'export' or 'import'.", action),
+        })
+        .to_string(),
+    }
 }
 
 pub async fn handle_vault_sync(
@@ -2548,10 +2547,11 @@ mod tests {
         .await;
         let out: VaultImportResult = serde_json::from_str(&res).expect("valid result");
         assert!(!out.success);
-        assert!(out
-            .errors
-            .iter()
-            .any(|e| e.to_lowercase().contains("secret")));
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.to_lowercase().contains("secret"))
+        );
         assert!(store.list(ns, None, None).await.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

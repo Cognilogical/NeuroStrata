@@ -500,10 +500,11 @@ fn main_checkout_of_common(common: &Path) -> Option<PathBuf> {
     // Ask git which checkout owns this git dir. It honours `core.bare` from
     // included config and reports the actual main worktree, so unrelated files
     // beside a separate git dir are never mistaken for a checkout.
-    if let Some(main) = git_main_worktree(common) {
-        if main != common && main.is_dir() {
-            return Some(main);
-        }
+    if let Some(main) = git_main_worktree(common)
+        && main != common
+        && main.is_dir()
+    {
+        return Some(main);
     }
     // A separate git dir with no core.worktree makes git call the gitdir itself
     // the worktree; synthetic dirs and hosts without git answer nothing at all.
@@ -657,19 +658,19 @@ fn parse_core_config(path: &Path, out: &mut CoreConfig, section: &mut ConfigSect
             None => (line, None),
         };
         if *section == ConfigSection::Include {
-            if key.eq_ignore_ascii_case("path") {
-                if let Some(inc_path) = raw.and_then(git_config_value) {
-                    let include = if is_absolute_any(&inc_path) {
-                        host_path(&inc_path)
-                    } else {
-                        path.parent().and_then(|parent| {
-                            let combined = parent.join(&inc_path).to_string_lossy().to_string();
-                            host_path(&combined)
-                        })
-                    };
-                    if let Some(include) = include {
-                        parse_core_config(&include, out, section, depth + 1);
-                    }
+            if key.eq_ignore_ascii_case("path")
+                && let Some(inc_path) = raw.and_then(git_config_value)
+            {
+                let include = if is_absolute_any(&inc_path) {
+                    host_path(&inc_path)
+                } else {
+                    path.parent().and_then(|parent| {
+                        let combined = parent.join(&inc_path).to_string_lossy().to_string();
+                        host_path(&combined)
+                    })
+                };
+                if let Some(include) = include {
+                    parse_core_config(&include, out, section, depth + 1);
                 }
             }
             continue;
@@ -819,26 +820,25 @@ pub fn to_project_relative(
             // spelling. Keep that spelling as an alternate — only when the
             // root resolves the file and is not vetoed by a nested foreign
             // checkout — without changing the primary resolution.
-            if source == RootSource::ProjectRoot {
-                if let Some(reg_root) = registry_root.filter(|r| is_usable_root(r)) {
-                    let marker = find_git_root(&input);
-                    let marker_rel = marker.as_deref().and_then(|m| relative_to(&input, m));
-                    if let Some((reg_resolved_root, reg_rel, _)) = resolve_candidate_root(
+            if source == RootSource::ProjectRoot
+                && let Some(reg_root) = registry_root.filter(|r| is_usable_root(r))
+            {
+                let marker = find_git_root(&input);
+                let marker_rel = marker.as_deref().and_then(|m| relative_to(&input, m));
+                if let Some((reg_resolved_root, reg_rel, _)) = resolve_candidate_root(
+                    &input,
+                    reg_root,
+                    RootSource::RegistryRoot,
+                    &marker,
+                    &marker_rel,
+                ) && depth(&reg_rel) < depth(&rel)
+                {
+                    alternates.push(with_disk_spelling(
                         &input,
-                        reg_root,
-                        RootSource::RegistryRoot,
-                        &marker,
-                        &marker_rel,
-                    ) {
-                        if depth(&reg_rel) < depth(&rel) {
-                            alternates.push(with_disk_spelling(
-                                &input,
-                                &reg_resolved_root,
-                                reg_rel.clone(),
-                            ));
-                            alternates.push(reg_rel);
-                        }
-                    }
+                        &reg_resolved_root,
+                        reg_rel.clone(),
+                    ));
+                    alternates.push(reg_rel);
                 }
             }
             let mut seen = std::collections::HashSet::new();
@@ -1082,10 +1082,9 @@ pub fn lookup_forms(raw: &str, lookup: &LookupPath, known_root: Option<&str>) ->
                     if let Some(rel) = known_root
                         .filter(|r| is_usable_root(r))
                         .and_then(|root| relative_to(&joined, root))
+                        && rel != raw
                     {
-                        if rel != raw {
-                            forms.push(rel);
-                        }
+                        forms.push(rel);
                     }
                 }
                 forms.push(joined);
@@ -1296,10 +1295,11 @@ pub fn resolve_in_scope_forms(
         });
     }
     let mut lookup = to_project_relative(raw, project_root, registry_root);
-    if lookup.source == RootSource::Outside && scope == PathResolutionScope::Prefix {
-        if let Some(root_lookup) = resolve_prefix_root_lookup(raw, project_root, registry_root) {
-            lookup = root_lookup;
-        }
+    if lookup.source == RootSource::Outside
+        && scope == PathResolutionScope::Prefix
+        && let Some(root_lookup) = resolve_prefix_root_lookup(raw, project_root, registry_root)
+    {
+        lookup = root_lookup;
     }
     if lookup.source == RootSource::Outside {
         return Err(unresolvable_absolute_path_error(
@@ -1310,42 +1310,38 @@ pub fn resolve_in_scope_forms(
     }
     let known_root = project_root.or(registry_root.filter(|r| is_usable_root(r)));
     let mut forms = lookup_forms_for_scope(raw, &lookup, known_root, scope);
-    if lookup.source == RootSource::Relative {
-        if let (Some(project), Some(reg)) =
+    if lookup.source == RootSource::Relative
+        && let (Some(project), Some(reg)) =
             (project_root, registry_root.filter(|r| is_usable_root(r)))
+        && reg != project
+    {
+        let has_parent_traversal = raw.split(['/', '\\']).any(|c| c == "..");
+        let joined_raw = format!(
+            "{}/{}",
+            reg.trim_end_matches('/'),
+            raw.trim_start_matches('/')
+        );
+        let joined = if has_parent_traversal {
+            follow_parent_components(&joined_raw)
+        } else {
+            joined_raw
+        };
+        if let Some(joined) = parse_absolute(&joined).map(|p| p.to_path_string())
+            && ((scope == PathResolutionScope::Prefix
+                && !has_parent_traversal
+                && same_location(&joined, reg))
+                || relative_to(&joined, reg).is_some())
         {
-            if reg != project {
-                let has_parent_traversal = raw.split(['/', '\\']).any(|c| c == "..");
-                let joined_raw = format!(
-                    "{}/{}",
-                    reg.trim_end_matches('/'),
-                    raw.trim_start_matches('/')
-                );
-                let joined = if has_parent_traversal {
-                    follow_parent_components(&joined_raw)
-                } else {
-                    joined_raw
-                };
-                if let Some(joined) = parse_absolute(&joined).map(|p| p.to_path_string()) {
-                    if (scope == PathResolutionScope::Prefix
-                        && !has_parent_traversal
-                        && same_location(&joined, reg))
-                        || relative_to(&joined, reg).is_some()
-                    {
-                        if has_parent_traversal {
-                            if let Some(rel) = relative_to(&joined, reg) {
-                                if rel != raw {
-                                    forms.push(rel);
-                                }
-                            }
-                        }
-                        forms.push(joined);
-                    }
-                }
-                let mut seen = std::collections::HashSet::new();
-                forms.retain(|f| seen.insert(crate::parser::ingest::normalize_node_path(f)));
+            if has_parent_traversal
+                && let Some(rel) = relative_to(&joined, reg)
+                && rel != raw
+            {
+                forms.push(rel);
             }
+            forms.push(joined);
         }
+        let mut seen = std::collections::HashSet::new();
+        forms.retain(|f| seen.insert(crate::parser::ingest::normalize_node_path(f)));
     }
     let canonical_form = forms
         .first()
@@ -2160,10 +2156,12 @@ mod tests {
         )
         .expect("in-scope prefix");
         assert_eq!(resolved.lookup.source, RootSource::ProjectRoot);
-        assert!(resolved
-            .forms
-            .iter()
-            .any(|f| f == "src/graph" || f == "src/graph/"));
+        assert!(
+            resolved
+                .forms
+                .iter()
+                .any(|f| f == "src/graph" || f == "src/graph/")
+        );
         assert!(resolved.forms.iter().any(
             |f| f == &format!("{}/src/graph", root_s) || f == &format!("{}/src/graph/", root_s)
         ));
@@ -2185,8 +2183,8 @@ mod tests {
     }
 
     #[test]
-    fn to_project_relative_retains_deeper_valid_registry_relative_alternate_when_broader_project_root_wins(
-    ) {
+    fn to_project_relative_retains_deeper_valid_registry_relative_alternate_when_broader_project_root_wins()
+     {
         let tmp = std::env::temp_dir().join("ns-v1190-alternates");
         let project = tmp.join("repo");
         let registry = project.join("platform");
@@ -2256,13 +2254,10 @@ mod tests {
         }
 
         // Foreign checkout root stays vetoed when a project_root or registry_root is configured.
-        assert!(resolve_in_scope_forms(
-            &foreign_s,
-            Some(&root_s),
-            None,
-            PathResolutionScope::Prefix,
-        )
-        .is_err());
+        assert!(
+            resolve_in_scope_forms(&foreign_s, Some(&root_s), None, PathResolutionScope::Prefix,)
+                .is_err()
+        );
 
         // File scope still rejects the root directory itself.
         assert!(

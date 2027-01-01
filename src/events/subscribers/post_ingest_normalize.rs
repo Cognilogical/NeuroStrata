@@ -92,14 +92,14 @@ pub(crate) fn normalize_payload_metadata(
         };
         for item in arr.iter_mut() {
             let Value::String(s) = item else { continue };
-            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s) {
-                if own == namespace {
-                    if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
-                        *item = Value::String(unpinned);
-                        changed = true;
-                    }
-                    continue;
+            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s)
+                && own == namespace
+            {
+                if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
+                    *item = Value::String(unpinned);
+                    changed = true;
                 }
+                continue;
             }
             if known.contains(s.as_str()) {
                 continue;
@@ -337,7 +337,12 @@ mod tests {
         assert!(normalize_payload_metadata(&known, "ns", &mut meta));
         assert_eq!(
             meta["governs"],
-            serde_json::json!(["ns::src/hello.rs", "ns::src/hello.rs", "ns::src/hello.rs", "other::1::src/x.rs"]),
+            serde_json::json!([
+                "ns::src/hello.rs",
+                "ns::src/hello.rs",
+                "ns::src/hello.rs",
+                "other::1::src/x.rs"
+            ]),
             "a resolved target and a pinned one in this namespace both lose the generation;              another namespace's id is left alone"
         );
         assert!(

@@ -47,12 +47,14 @@ async fn lexical_search_ranks_symbols_filters_namespaces_and_rebuilds() {
         .expect("lexical search");
     assert_eq!(outcome.results.len(), 1);
     assert_eq!(outcome.results[0].id, "rule-1");
-    assert!(outcome.results[0]
-        .evidence
-        .as_ref()
-        .unwrap()
-        .iter()
-        .any(|e| e.derivation.iter().any(|d| d == "lexical-inhouse")));
+    assert!(
+        outcome.results[0]
+            .evidence
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|e| e.derivation.iter().any(|d| d == "lexical-inhouse"))
+    );
 
     let rebuilt = store
         .rebuild_lexical_index(Some("probe"))
@@ -96,21 +98,23 @@ async fn lexical_mutations_keep_a_loaded_index_in_step() {
         .upsert("probe", "rule-1", vec![0.0; 4], payload)
         .await
         .unwrap();
-    assert!(store
-        .search_lexical(crate::traits::LexicalSearchRequest {
-            namespace: "probe",
-            query: "alpha",
-            limit: 10,
-            include_tasks: false,
-            include_archived: false,
-            domains: &[],
-            principal: "admin",
-            fuzzy_max_distance: 2
-        })
-        .await
-        .unwrap()
-        .results
-        .is_empty());
+    assert!(
+        store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "alpha",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2
+            })
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
     assert_eq!(
         store
             .search_lexical(crate::traits::LexicalSearchRequest {
@@ -131,21 +135,23 @@ async fn lexical_mutations_keep_a_loaded_index_in_step() {
     );
 
     store.delete("probe", "rule-1").await.unwrap();
-    assert!(store
-        .search_lexical(crate::traits::LexicalSearchRequest {
-            namespace: "probe",
-            query: "beta",
-            limit: 10,
-            include_tasks: false,
-            include_archived: false,
-            domains: &[],
-            principal: "admin",
-            fuzzy_max_distance: 2
-        })
-        .await
-        .unwrap()
-        .results
-        .is_empty());
+    assert!(
+        store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "beta",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2
+            })
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
 }
 
 /// Two searches can load a namespace at the same time. The later load must

@@ -92,22 +92,22 @@ fn for_testing_guard_rejects_missing_system_config_call() {
 #[test]
 fn for_testing_guard_excludes_test_modules_and_finds_moved_production() {
     let tree = write_temp_ladybug_tree(
-            "relocated-for-testing",
-            &[
-                (
-                    "ladybug.rs",
-                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    mod fake;\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
-                ),
-                (
-                    "ladybug/limits.rs",
-                    "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {\n    let max_db_size = 4;\n    let buffer_pool_size = 4;\n    let cfg = SystemConfig::default()\n        .max_db_size(max_db_size)\n        .buffer_pool_size(buffer_pool_size);\n    Self::with_system_config(local_path, cfg, dimensions)\n}\n",
-                ),
-                (
-                    "ladybug/tests/fake.rs",
-                    "pub fn for_testing() { Self::with_system_config(); }\n",
-                ),
-            ],
-        );
+        "relocated-for-testing",
+        &[
+            (
+                "ladybug.rs",
+                "pub mod limits;\n#[cfg(test)]\nmod tests {\n    mod fake;\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
+            ),
+            (
+                "ladybug/limits.rs",
+                "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {\n    let max_db_size = 4;\n    let buffer_pool_size = 4;\n    let cfg = SystemConfig::default()\n        .max_db_size(max_db_size)\n        .buffer_pool_size(buffer_pool_size);\n    Self::with_system_config(local_path, cfg, dimensions)\n}\n",
+            ),
+            (
+                "ladybug/tests/fake.rs",
+                "pub fn for_testing() { Self::with_system_config(); }\n",
+            ),
+        ],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     check_for_testing_uses_small_max_db_size(&production)
@@ -118,26 +118,26 @@ fn for_testing_guard_excludes_test_modules_and_finds_moved_production() {
 #[test]
 fn for_testing_guard_ignores_test_only_tokens() {
     let tree = write_temp_ladybug_tree(
-            "test-only-overrides",
-            &[
-                (
-                    "ladybug.rs",
-                    "pub mod limits;\n#[cfg(test)]\nmod inline_tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n#[cfg(test)]\nmod tests;\n",
-                ),
-                (
-                    "ladybug/limits.rs",
-                    "pub fn for_testing() {\n    Self::with_system_config();\n}\n",
-                ),
-                (
-                    "ladybug/tests.rs",
-                    "mod nested;\npub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
-                ),
-                (
-                    "ladybug/tests/nested.rs",
-                    "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
-                ),
-            ],
-        );
+        "test-only-overrides",
+        &[
+            (
+                "ladybug.rs",
+                "pub mod limits;\n#[cfg(test)]\nmod inline_tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "ladybug/limits.rs",
+                "pub fn for_testing() {\n    Self::with_system_config();\n}\n",
+            ),
+            (
+                "ladybug/tests.rs",
+                "mod nested;\npub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+            ),
+            (
+                "ladybug/tests/nested.rs",
+                "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+            ),
+        ],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     assert!(
@@ -157,8 +157,8 @@ fn for_testing_guard_ignores_test_only_tokens() {
 fn for_testing_guard_requires_exact_function_identifier() {
     for renamed in ["for_testing_helper", "for_testing2"] {
         let helper_only = format!(
-                "pub fn {renamed}() {{\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}}\n"
-            );
+            "pub fn {renamed}() {{\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}}\n"
+        );
         let error = check_for_testing_uses_small_max_db_size(&helper_only)
             .expect_err("renamed helper must not satisfy for_testing guard");
         assert!(
@@ -183,12 +183,12 @@ fn for_testing_guard_requires_exact_function_identifier() {
 #[test]
 fn comment_only_for_testing_body_does_not_satisfy_guard() {
     let tree = write_temp_ladybug_tree(
-            "comment-only-for-testing",
-            &[(
-                "ladybug.rs",
-                "pub fn other() {}\n// pub fn for_testing() {\n//     Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n// }\n",
-            )],
-        );
+        "comment-only-for-testing",
+        &[(
+            "ladybug.rs",
+            "pub fn other() {}\n// pub fn for_testing() {\n//     Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n// }\n",
+        )],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     let error = check_for_testing_uses_small_max_db_size(&production)

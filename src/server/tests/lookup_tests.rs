@@ -1,7 +1,7 @@
 //! File-touch and memories_for_file lookup handler tests.
 
 use super::super::*;
-use super::{payload, recording_bus, store_with_one_rule, StubEmbedder};
+use super::{StubEmbedder, payload, recording_bus, store_with_one_rule};
 
 /// Regression for #383: a successful memories_for_file lookup must write a
 /// queries[] row (the pre-commit Graph-First check reads only queries[]).

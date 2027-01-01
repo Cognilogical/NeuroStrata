@@ -1,3 +1,6 @@
+use crate::store::ladybug::QUARANTINE_NAMESPACE;
+use crate::store::ladybug::RowResult;
+use crate::store::ladybug::STAGING_TTL_SECS;
 use crate::store::ladybug::catalog_tables;
 use crate::store::ladybug::escape_ladybug_string;
 #[cfg(test)]
@@ -10,9 +13,6 @@ use crate::store::ladybug::row_is_protected;
 use crate::store::ladybug::row_is_qualified_identity;
 use crate::store::ladybug::row_logical_path;
 use crate::store::ladybug::table_exists_checked;
-use crate::store::ladybug::RowResult;
-use crate::store::ladybug::QUARANTINE_NAMESPACE;
-use crate::store::ladybug::STAGING_TTL_SECS;
 use anyhow::Result;
 use lbug::Connection;
 use std::collections::HashSet;
@@ -249,11 +249,11 @@ pub(in crate::store::ladybug) fn migrate_legacy_id_aliases(conn: &Connection) ->
     set_alias_migration_state(conn, "in_progress")?;
     if let Err(error) = conn.query(
         "CREATE NODE TABLE LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))",
-    ) {
-        if !format!("{error}").to_lowercase().contains("already exists") {
+    )
+    && !format!("{error}").to_lowercase().contains("already exists") {
+
             return Err(error.into());
         }
-    }
 
     let mut existing: HashSet<String> = HashSet::new();
     for row in conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id")? {
@@ -554,10 +554,10 @@ fn legacy_alias_in_conn_inner(
 ) -> Result<Option<String>> {
     if let Some((scoped_namespace, generation, _)) =
         crate::parser::generation::split_scoped_id(requested_id)
+        && scoped_namespace == namespace
+        && generation_is_closed(conn, namespace, generation)?
     {
-        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let canonical_id = crate::parser::ingest::qualified_id(
         namespace,

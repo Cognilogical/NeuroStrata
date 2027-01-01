@@ -999,7 +999,7 @@ mod tests {
     fn rejects_prohibited_competitor_filename() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let docs_dir = tmp_dir.path().join("docs");
-        std::fs::create_dir_all(&docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
         let bad_token_a = concat!("cog", "nee");
         let bad_token_b = concat!("oxi", "rs");
         let bad_name = format!("design-{}", bad_token_a);
@@ -1550,12 +1550,13 @@ mod tests {
         let module = head_sha(root);
         run_git(root, &["checkout", "-q", "-f", &base_branch]);
         let (copy, _) = committed_docs_copy(root, &module).unwrap().unwrap();
-        assert!(copy
-            .path()
-            .join("docs")
-            .join("vision")
-            .join("target_doc.md")
-            .is_dir());
+        assert!(
+            copy.path()
+                .join("docs")
+                .join("vision")
+                .join("target_doc.md")
+                .is_dir()
+        );
         let found = kinds(&module);
         assert!(
             found.contains(&"missing_target_doc".to_string()),

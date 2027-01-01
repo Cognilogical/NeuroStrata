@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparesults::QueryResultsFormat;
 
-use crate::formal_kernel::{evaluate_insight_define, is_memory_valid_at, InsightDefineDecision};
+use crate::formal_kernel::{InsightDefineDecision, evaluate_insight_define, is_memory_valid_at};
 use crate::rebac::{can_read_memory, resolve_principal};
 use crate::registry::{registry_content, registry_metadata, registry_row_id};
 use crate::telemetry::anomaly::MetricKind;
@@ -819,41 +819,37 @@ async fn evaluate_custom_insight(
             let valid_by_id: HashMap<&str, &SearchResult> =
                 valid_rows.iter().map(|r| (r.id.as_str(), *r)).collect();
 
-            if as_of.is_none() {
-                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+            if as_of.is_none()
+                && let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
                     .downcast_ref::<crate::store::LadybugStore>()
-                {
-                    if let Ok(hits) = ls
-                        .search_lexical(crate::traits::LexicalSearchRequest {
-                            namespace,
-                            query: &def.query,
-                            limit: 500,
-                            include_tasks: false,
-                            include_archived: false,
-                            domains: &[],
-                            principal,
-                            fuzzy_max_distance: 0,
-                        })
-                        .await
-                    {
-                        for hit in hits.results {
-                            if let Some(r) = valid_by_id.get(hit.id.as_str()) {
-                                if !prefix_forms.is_empty() {
-                                    let p = extract_node_path(r).unwrap_or_default();
-                                    if !crate::search::row_matches_prefix_forms(
-                                        &p,
-                                        &r.payload.metadata,
-                                        prefix_forms,
-                                    ) {
-                                        continue;
-                                    }
-                                }
-                                if matched_ids.insert(r.id.clone()) && offenders.len() < 10 {
-                                    let label =
-                                        extract_node_path(r).unwrap_or_else(|| r.id.clone());
-                                    offenders.push(label);
-                                }
+                && let Ok(hits) = ls
+                    .search_lexical(crate::traits::LexicalSearchRequest {
+                        namespace,
+                        query: &def.query,
+                        limit: 500,
+                        include_tasks: false,
+                        include_archived: false,
+                        domains: &[],
+                        principal,
+                        fuzzy_max_distance: 0,
+                    })
+                    .await
+            {
+                for hit in hits.results {
+                    if let Some(r) = valid_by_id.get(hit.id.as_str()) {
+                        if !prefix_forms.is_empty() {
+                            let p = extract_node_path(r).unwrap_or_default();
+                            if !crate::search::row_matches_prefix_forms(
+                                &p,
+                                &r.payload.metadata,
+                                prefix_forms,
+                            ) {
+                                continue;
                             }
+                        }
+                        if matched_ids.insert(r.id.clone()) && offenders.len() < 10 {
+                            let label = extract_node_path(r).unwrap_or_else(|| r.id.clone());
+                            offenders.push(label);
                         }
                     }
                 }
@@ -982,26 +978,20 @@ async fn evaluate_custom_insight(
                 config,
             )
             .await?;
-            if let Ok(parsed) = serde_json::from_str::<Value>(&json_str) {
-                if let Some(bindings) = parsed
+            if let Ok(parsed) = serde_json::from_str::<Value>(&json_str)
+                && let Some(bindings) = parsed
                     .get("results")
                     .and_then(|r| r.get("bindings"))
                     .and_then(|b| b.as_array())
-                {
-                    if let Some(first) = bindings.first() {
-                        if let Some(val_str) = first
-                            .get("value")
-                            .and_then(|v| v.get("value"))
-                            .and_then(|v| v.as_str())
-                        {
-                            if let Ok(num) = val_str.parse::<f64>() {
-                                if num.is_finite() {
-                                    return Ok((num, Vec::new()));
-                                }
-                            }
-                        }
-                    }
-                }
+                && let Some(first) = bindings.first()
+                && let Some(val_str) = first
+                    .get("value")
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                && let Ok(num) = val_str.parse::<f64>()
+                && num.is_finite()
+            {
+                return Ok((num, Vec::new()));
             }
             Ok((count as f64, Vec::new()))
         }
@@ -1072,7 +1062,7 @@ async fn build_series_report(
             .await
         {
             for s in samples {
-                let gen = s
+                let generation_no = s
                     .labels
                     .get("generation")
                     .and_then(|g| g.parse::<u64>().ok());
@@ -1080,7 +1070,7 @@ async fn build_series_report(
                     s.ts,
                     InsightPoint {
                         ts: s.ts,
-                        generation: gen,
+                        generation: generation_no,
                         value: s.value,
                     },
                 );
@@ -1193,8 +1183,8 @@ pub async fn sample_insights_after_ingest(
         .collect();
 
     let mut labels = BTreeMap::new();
-    if let Some(gen) = generation {
-        labels.insert("generation".to_string(), gen.to_string());
+    if let Some(generation_no) = generation {
+        labels.insert("generation".to_string(), generation_no.to_string());
     }
     let now_ts = Utc::now().timestamp();
 
@@ -1311,10 +1301,7 @@ pub async fn execute_insights(
             let query_kind = request
                 .query_kind
                 .ok_or_else(|| "query_kind ('sparql' | 'lexical' | 'ast_calls') is required for action 'define'".to_string())?;
-            let query = request
-                .query
-                .clone()
-                .unwrap_or_default();
+            let query = request.query.clone().unwrap_or_default();
             let def = InsightDefinition {
                 name: raw_name.to_string(),
                 title: request
@@ -1418,10 +1405,10 @@ pub async fn execute_insights(
             let mut series = Vec::new();
             let no_prefix_forms: Vec<String> = Vec::new();
             for (slug, title) in BUILTIN_INSIGHTS {
-                if let Some(target) = filter_name {
-                    if target != slug {
-                        continue;
-                    }
+                if let Some(target) = filter_name
+                    && target != slug
+                {
+                    continue;
                 }
                 let report = build_series_report(
                     store,
@@ -1444,10 +1431,10 @@ pub async fn execute_insights(
             }
 
             for def in &custom_defs {
-                if let Some(target) = filter_name {
-                    if target != def.name {
-                        continue;
-                    }
+                if let Some(target) = filter_name
+                    && target != def.name
+                {
+                    continue;
                 }
                 let prefix_forms = resolve_insight_prefix_forms(
                     def,
@@ -1474,12 +1461,12 @@ pub async fn execute_insights(
                 series.push(report);
             }
 
-            if let Some(target) = filter_name {
-                if series.is_empty() {
-                    return Err(format!(
-                        "unknown insight '{target}' in namespace '{namespace}'"
-                    ));
-                }
+            if let Some(target) = filter_name
+                && series.is_empty()
+            {
+                return Err(format!(
+                    "unknown insight '{target}' in namespace '{namespace}'"
+                ));
             }
 
             crate::task::record_graph_query(
@@ -1619,10 +1606,11 @@ mod tests {
             .find(|s| s.name == "governance_coverage_pct")
             .unwrap();
         assert!((cov.current_value - 50.0).abs() < 1e-6);
-        assert!(cov
-            .top_offenders
-            .iter()
-            .any(|o| o.contains("src/legacy.rs")));
+        assert!(
+            cov.top_offenders
+                .iter()
+                .any(|o| o.contains("src/legacy.rs"))
+        );
 
         let debt = snap
             .series
@@ -1789,9 +1777,11 @@ mod tests {
         assert!(quota_err.contains("maximum of 16 custom insights"));
 
         // Removing one frees a slot and sample_insights_after_ingest records generation label
-        assert!(remove_custom_insight(&store, ns, "custom-metric-15")
-            .await
-            .unwrap());
+        assert!(
+            remove_custom_insight(&store, ns, "custom-metric-15")
+                .await
+                .unwrap()
+        );
         sample_insights_after_ingest(&store, ns, Some(7)).await;
 
         let series_req = InsightsRequest {
@@ -1812,10 +1802,12 @@ mod tests {
             .await
             .expect("series after ingest sample");
         assert_eq!(series_resp.series.len(), 1);
-        assert!(series_resp.series[0]
-            .points
-            .iter()
-            .any(|p| p.generation == Some(7)));
+        assert!(
+            series_resp.series[0]
+                .points
+                .iter()
+                .any(|p| p.generation == Some(7))
+        );
     }
 
     /// Custom-insight writers read, change and upsert the registry row, so

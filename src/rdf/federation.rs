@@ -323,10 +323,11 @@ pub async fn project_federated_sparql_dataset_async(
         }
 
         // Retired: valid_to > 0 and <= now
-        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64()) {
-            if v > 0 && v <= now {
-                continue;
-            }
+        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64())
+            && v > 0
+            && v <= now
+        {
+            continue;
         }
 
         // Archived

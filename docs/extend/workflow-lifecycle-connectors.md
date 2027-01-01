@@ -98,3 +98,18 @@ impl WorkflowConnector for MyCustomConnector {
 `resolve_workflow_connector` inspects `.NeuroStrata/workflow-connector.json` (or falls back to `git`), constructs the appropriate connector, and returns it for non-trust uses such as `workflow status` display. The connector is **not** used by the workflow state machine: `src/workflow/machine.rs` and `src/workflow/connector.rs` never reference each other, and the machine is evaluated only through `evaluate_workflow_transition` (for example by the `workflow transitions` CLI sample). Trust-bearing consumers — receipt binding (`compute_worktree_state`), retention re-verification, gate scope (`GateScope::capture`), and the documentation gate's changed set — use `GitWorkflowConnector` directly, so a manifest connector cannot attest the state those consumers bind to. When `committed_diff_range` resolves a range but `committed_changed_paths` fails, `GitWorkflowConnector::changed_paths` logs an error and runs conservative fallbacks (`git diff-tree --name-only -r HEAD`, then `git show --name-only`) instead of silently returning an empty committed diff set.
 
 Source of truth: `src/workflow/connector.rs` and `src/workflow/machine.rs`.
+
+## Verification Note — Rust Edition 2024
+
+The workspace moved from Rust edition 2021 to edition 2024. `src/workflow/connector.rs`
+has nested `if`s merged into `let` chains and the tree is reformatted, so the
+`WorkflowConnector` trait, the `WorkflowStage` transition table and connector
+resolution keep the shapes documented above. `src/workflow/machine.rs` changed only
+in formatting: its sole diff is the order of names inside one `use`.
+
+`src/workflow/mod.rs` is the other visible change: commit 522dcf3c dropped the
+module's unused re-exports. `WorkflowConnector`, `GitWorkflowConnector`,
+`ManifestWorkflowConnector`, `TriggerInstallReport`, `WorkflowEdgeSpec` and
+`WorkflowTransitionOutcome` are no longer re-exported from `workflow`; read them
+from `workflow::connector` and `workflow::machine`. A third-party connector written
+against the earlier revision does not compile unchanged.

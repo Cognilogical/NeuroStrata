@@ -59,11 +59,7 @@ pub mod domain {
                 separator_pending = true;
             }
         }
-        if slug.is_empty() {
-            None
-        } else {
-            Some(slug)
-        }
+        if slug.is_empty() { None } else { Some(slug) }
     }
 }
 
@@ -146,7 +142,7 @@ pub mod store {
                                 format!(
                                     "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
                                 ),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -346,14 +342,15 @@ pub mod rdf {
                     if let (Some(gb), Some(vb)) = (
                         resolve_str(metadata, "generated_by"),
                         resolve_str(metadata, "verified_by"),
-                    ) {
-                        if !gb.trim().is_empty() && !vb.trim().is_empty() && gb == vb {
-                            warnings.push(ProvenanceWarning {
+                    ) && !gb.trim().is_empty()
+                        && !vb.trim().is_empty()
+                        && gb == vb
+                    {
+                        warnings.push(ProvenanceWarning {
                                 target: "metadata".to_string(),
                                 field: "verified_by".to_string(),
                                 message: "autonomous agent claim requires generated_by != verified_by (self-verification rejected)".to_string(),
                             });
-                        }
                     }
                 }
                 EpistemicTier::Unverified => {}
@@ -410,16 +407,16 @@ pub mod rdf {
 
             // Freshness SLA: a malformed stale_after is a validation warning (the
             // gate separately skips it as advisory rather than coercing epoch 0).
-            if let Some(value) = resolve_field(metadata, "stale_after") {
-                if stale_after_parse(value, 0).is_none() {
-                    warnings.push(ProvenanceWarning {
-                        target: "metadata".to_string(),
-                        field: "stale_after".to_string(),
-                        message:
-                            "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"
-                                .to_string(),
-                    });
-                }
+            if let Some(value) = resolve_field(metadata, "stale_after")
+                && stale_after_parse(value, 0).is_none()
+            {
+                warnings.push(ProvenanceWarning {
+                    target: "metadata".to_string(),
+                    field: "stale_after".to_string(),
+                    message:
+                        "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"
+                            .to_string(),
+                });
             }
 
             warnings
@@ -590,9 +587,11 @@ fn test_memory_shacl_memory_type_validation() {
         .iter()
         .find(|v| v.field == "memory_type")
         .expect("Should have memory_type violation");
-    assert!(memory_type_violation
-        .why
-        .contains("memory_type must be non-empty"));
+    assert!(
+        memory_type_violation
+            .why
+            .contains("memory_type must be non-empty")
+    );
 }
 
 #[test]
@@ -618,9 +617,11 @@ fn test_memory_shacl_metadata_object_validation() {
         .iter()
         .find(|v| v.field == "metadata")
         .expect("Should have metadata violation");
-    assert!(metadata_violation
-        .why
-        .contains("metadata must be an object or null"));
+    assert!(
+        metadata_violation
+            .why
+            .contains("metadata must be an object or null")
+    );
 }
 
 #[test]
@@ -638,9 +639,11 @@ fn test_memory_shacl_rule_source_validation() {
         .iter()
         .find(|v| v.field == "metadata.source")
         .expect("Should have source violation");
-    assert!(source_violation
-        .why
-        .contains("source is required for a rule"));
+    assert!(
+        source_violation
+            .why
+            .contains("source is required for a rule")
+    );
 }
 
 #[test]

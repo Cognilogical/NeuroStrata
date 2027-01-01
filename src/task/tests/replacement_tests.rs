@@ -166,8 +166,8 @@ async fn completing_a_superseded_rule_is_not_sent_to_its_replacement() {
 /// row is unchanged and nothing is extracted.
 #[test]
 fn a_task_replaced_after_the_early_read_is_not_completed() {
-    // The serial guard is taken outside the runtime, so no lock is held
-    // across an await.
+    // The hook is keyed by the runtime that installs it, so this test needs no
+    // process-wide serial guard.
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -252,8 +252,8 @@ async fn replaced_after_the_early_read() {
 #[tokio::test]
 async fn a_transition_action_does_not_reach_a_replaced_task() {
     use crate::rdf::action::{
-        apply_action, revert_action, ActionApplyOutcome, ActionError, ActionInvocation,
-        ActionSecurityContext, RevertInvocation,
+        ActionApplyOutcome, ActionError, ActionInvocation, ActionSecurityContext, RevertInvocation,
+        apply_action, revert_action,
     };
     let store = store_with_namespace("MyProj").await;
     let ladybug = VectorStore::as_any(&*store)

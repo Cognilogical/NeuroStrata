@@ -608,6 +608,16 @@ Tests in the CLI binary that mutate process environment variables share a poison
 
 The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
 
+## Verification Note — Rust Edition 2024
+
+The `src/main.rs` change in the edition migration moves the crate to Rust edition
+2024 without touching the command surface: every command, flag, default and exit
+code in the command reference above is unchanged, and no output text or envelope
+field moved. Only source form changed — the Windows `MoveFileExW` `extern` block is
+now `unsafe extern`, environment mutations in the CLI tests are wrapped in `unsafe`,
+nested `if`s are merged into `let` chains, other lint fixes are applied, and the
+tree is reformatted with rustfmt's 2024 style edition.
+
 ## Test-Only CLI Binary Path Resolution
 
 The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurostrata-mcp` and `CARGO_BIN_EXE_neurostrata-mcp` first and then resolves `<profile>/neurostrata-mcp` from either `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>` layout (including extracted nextest archives). No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.

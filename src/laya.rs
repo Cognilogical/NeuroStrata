@@ -2,7 +2,7 @@
 //! `laya_pair_v1` feature schema, hand-rolled ONNX graph encoding/validation,
 //! and active-manifest lookup. Keeping it outside both modules avoids a
 //! judgment↔learning dependency and single-sources the feature names.
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 
 /// Canonical name of the 6-feature pairwise schema. A calibration file that
@@ -58,10 +58,10 @@ pub fn is_minimal_whitespace_tokenizer_json(value: &serde_json::Value) -> bool {
 
 /// The local learning root: env override first, then the per-user data dir.
 pub fn default_learning_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("NEUROSTRATA_LEARNING_DIR") {
-        if !dir.trim().is_empty() {
-            return Path::new(&dir).to_path_buf();
-        }
+    if let Ok(dir) = std::env::var("NEUROSTRATA_LEARNING_DIR")
+        && !dir.trim().is_empty()
+    {
+        return Path::new(&dir).to_path_buf();
     }
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)

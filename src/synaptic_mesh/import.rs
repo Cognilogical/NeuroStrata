@@ -40,18 +40,18 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::Context as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::conflict::{self, ConflictKind};
 
-use crate::formal_kernel::{evaluate_import_precheck, KernelImportPrecheck};
+use crate::formal_kernel::{KernelImportPrecheck, evaluate_import_precheck};
 
 use super::manifest::Trust;
 use super::record::{
-    Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship, MESH_RECORD_SCHEMA_VERSION,
+    Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, MeshRecord, RdfBlock, Relationship,
 };
-use super::storage::{run, run_ok, MeshStorage};
+use super::storage::{MeshStorage, run, run_ok};
 use crate::traits::{Embedder, MemoryPayload, VectorStore};
 
 /// The on-disk schema version of the accepted-head cursor file.
@@ -759,13 +759,13 @@ pub fn changed_paths(
         // commit (rewritten or divergent history falls through to the
         // validated full-tree reconciliation; nothing is blindly applied).
         let approach = format!("{cursor}^{{commit}}");
-        if run_ok(mesh_root, &["cat-file", "-e", &approach]).is_ok() {
-            if let Ok(out) = run_ok(
+        if run_ok(mesh_root, &["cat-file", "-e", &approach]).is_ok()
+            && let Ok(out) = run_ok(
                 mesh_root,
                 &["diff", "--name-only", "-z", &format!("{cursor}..{head}")],
-            ) {
-                return Ok((split_nul(&out.stdout), false));
-            }
+            )
+        {
+            return Ok((split_nul(&out.stdout), false));
         }
     }
     Ok((tracked_paths(mesh_root)?, true))
@@ -958,13 +958,13 @@ fn validate_parsed_record(
             served.join(", ")
         ));
     }
-    if let Some(candidate) = candidate {
-        if record.namespace != candidate.namespace {
-            return Err(format!(
-                "record namespace {} does not match its path namespace {}",
-                record.namespace, candidate.namespace
-            ));
-        }
+    if let Some(candidate) = candidate
+        && record.namespace != candidate.namespace
+    {
+        return Err(format!(
+            "record namespace {} does not match its path namespace {}",
+            record.namespace, candidate.namespace
+        ));
     }
     if !SHAREABLE_MEMORY_TYPES.contains(&record.memory_type.as_str()) {
         return Err(format!(
@@ -973,13 +973,13 @@ fn validate_parsed_record(
             SHAREABLE_MEMORY_TYPES.join(", ")
         ));
     }
-    if let Some(candidate) = candidate {
-        if record.id.to_string() != candidate.file_stem {
-            return Err(format!(
-                "record id {} does not match its filename {}",
-                record.id, candidate.file_stem
-            ));
-        }
+    if let Some(candidate) = candidate
+        && record.id.to_string() != candidate.file_stem
+    {
+        return Err(format!(
+            "record id {} does not match its filename {}",
+            record.id, candidate.file_stem
+        ));
     }
     let whole =
         serde_json::to_value(&record).map_err(|e| format!("unparseable MeshRecord ({e})"))?;
@@ -998,23 +998,22 @@ fn validate_parsed_record(
     // signature verification over the canonical bytes runs over the record
     // exactly as it arrived — no metadata mutation before verify_record_signature.
     let mut diagnostic = None;
-    if let Some(ref rdf_block) = record.rdf {
-        if let Err(violations) =
+    if let Some(ref rdf_block) = record.rdf
+        && let Err(violations) =
             crate::rdf::dataset_canonical::validate_canonical_rdf(&record, rdf_block)
-        {
-            // Phase 1: emit diagnostic (spec §5.3 warn-first); record is still
-            // applied. The violation is carried out-of-band for later attachment.
-            tracing::warn!(
-                target: "neurostrata::import::rdf",
-                "canonical RDF violation on {} (ns={}) — Phase 1 apply-with-diagnostic: {}",
-                record.id, record.namespace,
-                violations.join("; ")
-            );
-            diagnostic = Some(RdfDiagnostic {
-                violations,
-                phase: "1".to_string(),
-            });
-        }
+    {
+        // Phase 1: emit diagnostic (spec §5.3 warn-first); record is still
+        // applied. The violation is carried out-of-band for later attachment.
+        tracing::warn!(
+            target: "neurostrata::import::rdf",
+            "canonical RDF violation on {} (ns={}) — Phase 1 apply-with-diagnostic: {}",
+            record.id, record.namespace,
+            violations.join("; ")
+        );
+        diagnostic = Some(RdfDiagnostic {
+            violations,
+            phase: "1".to_string(),
+        });
     }
     // Secret scan (J15, import leg): the same scanner every local write
     // path answers to, run over the record's content and metadata before
@@ -1027,14 +1026,14 @@ fn validate_parsed_record(
     // Scan metadata AS IT WOULD BE after diagnostic attachment, so secret
     // scan coverage of diagnostic text is preserved.
     let mut metadata_for_scan = record.metadata.clone();
-    if let Some(ref diag) = diagnostic {
-        if let Some(obj) = metadata_for_scan.as_object_mut() {
-            obj.insert(
-                "rdf_diagnostic_violations".to_string(),
-                json!(diag.violations),
-            );
-            obj.insert("rdf_diagnostic_phase".to_string(), json!(diag.phase));
-        }
+    if let Some(ref diag) = diagnostic
+        && let Some(obj) = metadata_for_scan.as_object_mut()
+    {
+        obj.insert(
+            "rdf_diagnostic_violations".to_string(),
+            json!(diag.violations),
+        );
+        obj.insert("rdf_diagnostic_phase".to_string(), json!(diag.phase));
     }
     let content_scan_text = serde_json::to_string(&record.content)
         .map_err(|e| format!("unparseable MeshRecord content ({e})"))?;
@@ -1066,8 +1065,8 @@ fn validate_parsed_record(
 ///   future, so a validator refuses what it does not understand rather than
 ///   silently accepting it.
 pub fn epoch_gate(candidate_epoch: u32, manifest_epoch: u32) -> Result<(), String> {
-    use crate::formal_kernel::epoch_gate_decision;
     use crate::formal_kernel::KernelEpochDecision;
+    use crate::formal_kernel::epoch_gate_decision;
     match epoch_gate_decision(candidate_epoch, manifest_epoch) {
         KernelEpochDecision::Apply => Ok(()),
         KernelEpochDecision::QuarantineOld => Err(format!(
@@ -1132,10 +1131,10 @@ fn pre_apply_gate(
             // it would discard authenticated data.
             record.bus_generation = None;
             record.applied_origins.clear();
-            if let Some(existing_rdf) = record.rdf.clone() {
-                if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
-                    record.rdf = Some(new_rdf);
-                }
+            if let Some(existing_rdf) = record.rdf.clone()
+                && let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf)
+            {
+                record.rdf = Some(new_rdf);
             }
             SignatureDisposition::VerifiedLegacyV1
         }
@@ -1147,10 +1146,10 @@ fn pre_apply_gate(
             record.bus_generation = None;
             record.bus_seq = None;
             record.applied_origins.clear();
-            if let Some(existing_rdf) = record.rdf.clone() {
-                if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
-                    record.rdf = Some(new_rdf);
-                }
+            if let Some(existing_rdf) = record.rdf.clone()
+                && let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf)
+            {
+                record.rdf = Some(new_rdf);
             }
             SignatureDisposition::Unsigned
         }
@@ -1168,14 +1167,14 @@ fn pre_apply_gate(
     // Attach the RDF diagnostic AFTER signature verification, so the
     // canonical signing bytes used for verification are over the record
     // EXACTLY as it arrived — no metadata mutation beforehand.
-    if let Some(diag) = rdf_diagnostic {
-        if let Some(obj) = record.metadata.as_object_mut() {
-            obj.insert(
-                "rdf_diagnostic_violations".to_string(),
-                json!(diag.violations),
-            );
-            obj.insert("rdf_diagnostic_phase".to_string(), json!(diag.phase));
-        }
+    if let Some(diag) = rdf_diagnostic
+        && let Some(obj) = record.metadata.as_object_mut()
+    {
+        obj.insert(
+            "rdf_diagnostic_violations".to_string(),
+            json!(diag.violations),
+        );
+        obj.insert("rdf_diagnostic_phase".to_string(), json!(diag.phase));
     }
     Some((record, disposition))
 }
@@ -1542,9 +1541,11 @@ fn apply_lifecycle_markers(
             metadata.insert("archived".to_string(), json!(true));
             metadata.insert(
                 "archived_at".to_string(),
-                json!(archived_at
-                    .map(|t| t.timestamp())
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp())),
+                json!(
+                    archived_at
+                        .map(|t| t.timestamp())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+                ),
             );
         }
         LifecycleState::Tombstoned => {
@@ -1555,9 +1556,11 @@ fn apply_lifecycle_markers(
             metadata.insert("tombstoned".to_string(), json!(true));
             metadata.insert(
                 "tombstoned_at".to_string(),
-                json!(tombstoned_at
-                    .map(|t| t.timestamp())
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp())),
+                json!(
+                    tombstoned_at
+                        .map(|t| t.timestamp())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+                ),
             );
         }
         LifecycleState::Superseded => {
@@ -1752,13 +1755,13 @@ async fn apply_one(
                     .ok()
                     .and_then(|u| update_id_v7_millis(&u));
                 let candidate_v7 = update_id_v7_millis(&record.update_id);
-                if let (Some(accepted_ts), Some(candidate_ts)) = (accepted_v7, candidate_v7) {
-                    if candidate_ts < accepted_ts {
-                        return Disposition::Ignored(format!(
-                            "{id}: stale bundle revision refused — candidate update_id {} predates accepted {accepted}",
-                            record.update_id
-                        ));
-                    }
+                if let (Some(accepted_ts), Some(candidate_ts)) = (accepted_v7, candidate_v7)
+                    && candidate_ts < accepted_ts
+                {
+                    return Disposition::Ignored(format!(
+                        "{id}: stale bundle revision refused — candidate update_id {} predates accepted {accepted}",
+                        record.update_id
+                    ));
                 }
             }
         }
@@ -1940,10 +1943,10 @@ async fn apply_effective(
     // preserved-edit embryo (which force-stamps "untrusted" in
     // `preserved_edit_record`) generalized to the main apply path: the
     // funnel decides, the sender doesn't.
-    if record.memory_type == "procedure" {
-        if let Some(policy) = trust_stamp {
-            metadata.insert("trust".to_string(), json!(policy.to_string()));
-        }
+    if record.memory_type == "procedure"
+        && let Some(policy) = trust_stamp
+    {
+        metadata.insert("trust".to_string(), json!(policy.to_string()));
     }
 
     // F7: an attached `.rdfpatch` sidecar (loaded after signature
@@ -1951,48 +1954,48 @@ async fn apply_effective(
     // row here: `references` / `related_to` deltas land on the metadata
     // arrays the edge tables read, fail-soft per delta, and the delta count
     // is recorded so a no-op sidecar is distinguishable from an absent one.
-    if let Some(ref stream) = record.patch {
-        if !stream.is_empty() {
-            metadata.insert("rdf_patch_quad_count".to_string(), json!(stream.len()));
-            for delta in &stream.events {
-                let predicate = delta
-                    .predicate
-                    .trim_start_matches('<')
-                    .trim_end_matches('>');
-                let key = if predicate.ends_with("references") {
-                    "references"
-                } else if predicate.ends_with("related_to") {
-                    "related_to"
-                } else {
-                    continue;
-                };
-                let object = delta
-                    .object
-                    .trim_start_matches('<')
-                    .trim_end_matches('>')
-                    .to_string();
-                let mut targets: Vec<String> = metadata
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                match delta.op {
-                    crate::streaming::PatchOp::Add => {
-                        if !object.is_empty() && !targets.iter().any(|t| t == &object) {
-                            targets.push(object);
-                        }
-                    }
-                    crate::streaming::PatchOp::Delete => {
-                        targets.retain(|t| *t != object);
+    if let Some(ref stream) = record.patch
+        && !stream.is_empty()
+    {
+        metadata.insert("rdf_patch_quad_count".to_string(), json!(stream.len()));
+        for delta in &stream.events {
+            let predicate = delta
+                .predicate
+                .trim_start_matches('<')
+                .trim_end_matches('>');
+            let key = if predicate.ends_with("references") {
+                "references"
+            } else if predicate.ends_with("related_to") {
+                "related_to"
+            } else {
+                continue;
+            };
+            let object = delta
+                .object
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string();
+            let mut targets: Vec<String> = metadata
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match delta.op {
+                crate::streaming::PatchOp::Add => {
+                    if !object.is_empty() && !targets.iter().any(|t| t == &object) {
+                        targets.push(object);
                     }
                 }
-                metadata.insert(key.to_string(), json!(targets));
+                crate::streaming::PatchOp::Delete => {
+                    targets.retain(|t| *t != object);
+                }
             }
+            metadata.insert(key.to_string(), json!(targets));
         }
     }
     let mut mesh_prov = mesh_provenance(
@@ -2015,27 +2018,27 @@ async fn apply_effective(
     // no verified stamp in either branch — neither
     // `signature_verified`/`verified_signer_did` nor
     // `rdf_signature_verified`/`rdf_verified_signer_did`.
-    if stored_is_signed_candidate && record.signature.is_some() {
-        if let Some(ref did) = record.signer_did {
-            if let Some(obj) = mesh_prov.as_object_mut() {
-                match signature_disposition {
-                    SignatureDisposition::Verified => {
-                        obj.insert("verified_signer_did".to_string(), json!(did));
-                        obj.insert("signature_verified".to_string(), json!(true));
-                    }
-                    SignatureDisposition::VerifiedRdfOnly => {
-                        // 54-A: NOT `verified_signer_did` — rebac derives
-                        // the resource owner from that key and the owner
-                        // is always allowed, so it is owner-grade signer
-                        // attribution. An RDF-only signature attests only
-                        // to the lossy RDF payload, not the full record;
-                        // its signer provenance is RDF-branch only.
-                        obj.insert("rdf_verified_signer_did".to_string(), json!(did));
-                        obj.insert("rdf_signature_verified".to_string(), json!(true));
-                    }
-                    _ => {}
-                }
+    if stored_is_signed_candidate
+        && record.signature.is_some()
+        && let Some(ref did) = record.signer_did
+        && let Some(obj) = mesh_prov.as_object_mut()
+    {
+        match signature_disposition {
+            SignatureDisposition::Verified => {
+                obj.insert("verified_signer_did".to_string(), json!(did));
+                obj.insert("signature_verified".to_string(), json!(true));
             }
+            SignatureDisposition::VerifiedRdfOnly => {
+                // 54-A: NOT `verified_signer_did` — rebac derives
+                // the resource owner from that key and the owner
+                // is always allowed, so it is owner-grade signer
+                // attribution. An RDF-only signature attests only
+                // to the lossy RDF payload, not the full record;
+                // its signer provenance is RDF-branch only.
+                obj.insert("rdf_verified_signer_did".to_string(), json!(did));
+                obj.insert("rdf_signature_verified".to_string(), json!(true));
+            }
+            _ => {}
         }
     }
     metadata.insert("mesh".to_string(), mesh_prov);
@@ -2064,80 +2067,78 @@ async fn apply_effective(
         }
     };
 
-    if !already_imported {
-        if let Some(concept_val) = metadata.get("concept_iri").cloned() {
-            let iris: Vec<String> = match &concept_val {
-                Value::String(s) => vec![s.clone()],
-                Value::Array(arr) => arr
+    if !already_imported && let Some(concept_val) = metadata.get("concept_iri").cloned() {
+        let iris: Vec<String> = match &concept_val {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => vec![],
+        };
+        let entries =
+            match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+                Ok(Some((_, _, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
+                Ok(None) => vec![],
+                Err(e) => {
+                    let msg = crate::registry::registry_error_message(namespace, &e);
+                    tracing::warn!("[neurostrata:mesh] registry row unreadable: {msg}");
+                    vec![]
+                }
+            };
+        let mut matched_slugs: Vec<String> = Vec::new();
+        for iri in &iris {
+            let matches: Vec<String> = entries
+                .iter()
+                .filter_map(|e| {
+                    if e.get("concept_iri").and_then(|v| v.as_str()) == Some(iri.as_str()) {
+                        e.get("slug")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            match matches.len() {
+                0 => {}
+                1 => {
+                    if !matched_slugs.contains(&matches[0]) {
+                        matched_slugs.push(matches[0].clone());
+                    }
+                }
+                n => {
+                    // ambiguous
+                    tracing::warn!(
+                        "[neurostrata:mesh] ambiguous concept_iri {} matches {} local domains",
+                        iri,
+                        n
+                    );
+                }
+            }
+        }
+        if !matched_slugs.is_empty() {
+            let mut existing: Vec<String> = match metadata.get("domain") {
+                Some(Value::String(s)) => vec![s.clone()],
+                Some(Value::Array(a)) => a
                     .iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))
                     .collect(),
                 _ => vec![],
             };
-            let entries =
-                match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
-                    Ok(Some((_, _, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
-                    Ok(None) => vec![],
-                    Err(e) => {
-                        let msg = crate::registry::registry_error_message(namespace, &e);
-                        tracing::warn!("[neurostrata:mesh] registry row unreadable: {msg}");
-                        vec![]
-                    }
-                };
-            let mut matched_slugs: Vec<String> = Vec::new();
-            for iri in &iris {
-                let matches: Vec<String> = entries
-                    .iter()
-                    .filter_map(|e| {
-                        if e.get("concept_iri").and_then(|v| v.as_str()) == Some(iri.as_str()) {
-                            e.get("slug")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                match matches.len() {
-                    0 => {}
-                    1 => {
-                        if !matched_slugs.contains(&matches[0]) {
-                            matched_slugs.push(matches[0].clone());
-                        }
-                    }
-                    n => {
-                        // ambiguous
-                        tracing::warn!(
-                            "[neurostrata:mesh] ambiguous concept_iri {} matches {} local domains",
-                            iri,
-                            n
-                        );
-                    }
+            for s in &matched_slugs {
+                if !existing.contains(s) {
+                    existing.push(s.clone());
                 }
             }
-            if !matched_slugs.is_empty() {
-                let mut existing: Vec<String> = match metadata.get("domain") {
-                    Some(Value::String(s)) => vec![s.clone()],
-                    Some(Value::Array(a)) => a
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect(),
-                    _ => vec![],
-                };
-                for s in &matched_slugs {
-                    if !existing.contains(s) {
-                        existing.push(s.clone());
-                    }
-                }
-                existing.sort();
-                existing.dedup();
-                let val = if existing.len() == 1 {
-                    json!(existing[0].clone())
-                } else {
-                    json!(existing)
-                };
-                metadata.insert("domain".to_string(), val);
-            }
+            existing.sort();
+            existing.dedup();
+            let val = if existing.len() == 1 {
+                json!(existing[0].clone())
+            } else {
+                json!(existing)
+            };
+            metadata.insert("domain".to_string(), val);
         }
     }
 
@@ -2165,15 +2166,12 @@ async fn apply_effective(
     }
     // Union the imported record's domain into the local registry (a cache).
     // A failure here is a warning, never a refusal: the row is already stored.
-    if let Some(domain) = imported_domain {
-        if let Some(warning) =
+    if let Some(domain) = imported_domain
+        && let Some(warning) =
             crate::registry::write_registry(&store, &emb, namespace, std::slice::from_ref(&domain))
                 .await
-        {
-            tracing::warn!(
-                "registry union failed for imported record {id} in {namespace}: {warning}"
-            );
-        }
+    {
+        tracing::warn!("registry union failed for imported record {id} in {namespace}: {warning}");
     }
     Disposition::Applied
 }
@@ -2619,12 +2617,11 @@ pub fn verify_record_signature(
     // (J4) instead of falling through to the legacy path.
     let is_v2 = record.signature_scheme
         == Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
-    if let Some(scheme) = record.signature_scheme {
-        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
-            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
-        {
-            return SignatureDisposition::Invalid(format!("unknown signature_scheme {scheme}"));
-        }
+    if let Some(scheme) = record.signature_scheme
+        && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+        && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+    {
+        return SignatureDisposition::Invalid(format!("unknown signature_scheme {scheme}"));
     }
     let payload_json_legacy = if is_v2 {
         None
@@ -2990,9 +2987,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use uuid::Uuid;
 
     /// Mirrors server.rs's established StubEmbedder (1.8.0 lesson): the
@@ -7921,7 +7918,7 @@ mod tests {
     #[test]
     fn current_head_is_bounded_by_the_shared_git_timeout() {
         use crate::synaptic_mesh::storage::git_test_support::{
-            assert_reaped, read_pid, EnvRestore, GitShim,
+            EnvRestore, GitShim, assert_reaped, read_pid,
         };
         use std::time::{Duration, Instant};
 

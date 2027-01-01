@@ -224,37 +224,37 @@ fn cfg_test_path_attribute_modules_fail_closed() {
     assert!(error.contains("path"), "error must name path: {error}");
 
     let cases = [
-            (
-                "path before cfg(test)",
-                "#[path = \"ladybug/custom.rs\"]\n#[cfg(test)]\nmod tests;\n",
-                "path",
-            ),
-            (
-                "raw r#path attribute",
-                "#[cfg(test)]\n#[r#path = \"ladybug/custom.rs\"]\nmod tests;\n",
-                "path",
-            ),
-            (
-                "cfg_attr path",
-                "#[cfg(test)]\n#[cfg_attr(all(), path = \"ladybug/custom.rs\")]\nmod tests;\n",
-                "cfg_attr",
-            ),
-            (
-                "inline cfg(test) mod with path",
-                "#[cfg(test)]\nmod tests {\n    #[path = \"custom.rs\"]\n    mod sub;\n}\n",
-                "path",
-            ),
-            (
-                "inline cfg(test) mod with cfg_attr path",
-                "#[cfg(test)]\nmod tests {\n    #[cfg_attr(all(), path = \"custom.rs\")]\n    mod sub;\n}\n",
-                "path",
-            ),
-            (
-                "parent module with path",
-                "#[path = \"other/mod.rs\"]\nmod helper {\n    #[cfg(test)]\n    mod tests;\n}\n",
-                "path",
-            ),
-        ];
+        (
+            "path before cfg(test)",
+            "#[path = \"ladybug/custom.rs\"]\n#[cfg(test)]\nmod tests;\n",
+            "path",
+        ),
+        (
+            "raw r#path attribute",
+            "#[cfg(test)]\n#[r#path = \"ladybug/custom.rs\"]\nmod tests;\n",
+            "path",
+        ),
+        (
+            "cfg_attr path",
+            "#[cfg(test)]\n#[cfg_attr(all(), path = \"ladybug/custom.rs\")]\nmod tests;\n",
+            "cfg_attr",
+        ),
+        (
+            "inline cfg(test) mod with path",
+            "#[cfg(test)]\nmod tests {\n    #[path = \"custom.rs\"]\n    mod sub;\n}\n",
+            "path",
+        ),
+        (
+            "inline cfg(test) mod with cfg_attr path",
+            "#[cfg(test)]\nmod tests {\n    #[cfg_attr(all(), path = \"custom.rs\")]\n    mod sub;\n}\n",
+            "path",
+        ),
+        (
+            "parent module with path",
+            "#[path = \"other/mod.rs\"]\nmod helper {\n    #[cfg(test)]\n    mod tests;\n}\n",
+            "path",
+        ),
+    ];
     for (label, root_source, expected) in cases {
         let modules = vec![
             ("ladybug.rs".to_string(), root_source.to_string()),
@@ -286,53 +286,53 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
 
     // Exact Codex Review 12 repro + reversed order + raw idents + nested inline module.
     for (label, root_src, child_rel) in [
-            (
-                "not(test) then test",
-                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod shared;\n"),
-                "ladybug/shared.rs",
+        (
+            "not(test) then test",
+            format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod shared;\n"),
+            "ladybug/shared.rs",
+        ),
+        (
+            "test then not(test)",
+            format!("{valid_wal}\n#[cfg(test)] pub mod shared;\n#[cfg(not(test))] mod shared;\n"),
+            "ladybug/shared.rs",
+        ),
+        (
+            "raw not(test) then plain test",
+            format!("{valid_wal}\n#[cfg(not(test))] mod r#shared;\n#[cfg(test)] pub mod shared;\n"),
+            "ladybug/shared.rs",
+        ),
+        (
+            "plain not(test) then raw test",
+            format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod r#shared;\n"),
+            "ladybug/shared.rs",
+        ),
+        (
+            "nested inline mutually exclusive",
+            format!(
+                "{valid_wal}\nmod inner {{\n    #[cfg(not(test))] mod shared;\n    #[cfg(test)] pub mod shared;\n}}\n"
             ),
-            (
-                "test then not(test)",
-                format!("{valid_wal}\n#[cfg(test)] pub mod shared;\n#[cfg(not(test))] mod shared;\n"),
-                "ladybug/shared.rs",
-            ),
-            (
-                "raw not(test) then plain test",
-                format!("{valid_wal}\n#[cfg(not(test))] mod r#shared;\n#[cfg(test)] pub mod shared;\n"),
-                "ladybug/shared.rs",
-            ),
-            (
-                "plain not(test) then raw test",
-                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod r#shared;\n"),
-                "ladybug/shared.rs",
-            ),
-            (
-                "nested inline mutually exclusive",
-                format!(
-                    "{valid_wal}\nmod inner {{\n    #[cfg(not(test))] mod shared;\n    #[cfg(test)] pub mod shared;\n}}\n"
-                ),
-                "ladybug/inner/shared.rs",
-            ),
-        ] {
-            let bad_modules = vec![
-                ("ladybug.rs".to_string(), root_src.clone()),
-                (child_rel.to_string(), extra_open.to_string()),
-            ];
-            let Err(error) = check_wal_recovery_modules_contract(&bad_modules) else {
-                panic!("{label}: surviving production declaration must keep {child_rel}");
-            };
-            assert!(
-                error.contains("every production open"),
-                "{label}: expected single-opener error, got: {error}"
-            );
+            "ladybug/inner/shared.rs",
+        ),
+    ] {
+        let bad_modules = vec![
+            ("ladybug.rs".to_string(), root_src.clone()),
+            (child_rel.to_string(), extra_open.to_string()),
+        ];
+        let Err(error) = check_wal_recovery_modules_contract(&bad_modules) else {
+            panic!("{label}: surviving production declaration must keep {child_rel}");
+        };
+        assert!(
+            error.contains("every production open"),
+            "{label}: expected single-opener error, got: {error}"
+        );
 
-            let ok_modules = vec![
-                ("ladybug.rs".to_string(), root_src),
-                (child_rel.to_string(), clean_child.to_string()),
-            ];
-            check_wal_recovery_modules_contract(&ok_modules)
-                .unwrap_or_else(|error| panic!("{label}: clean child must pass: {error}"));
-        }
+        let ok_modules = vec![
+            ("ladybug.rs".to_string(), root_src),
+            (child_rel.to_string(), clean_child.to_string()),
+        ];
+        check_wal_recovery_modules_contract(&ok_modules)
+            .unwrap_or_else(|error| panic!("{label}: clean child must pass: {error}"));
+    }
 
     // Pure test-only declaration remains excluded.
     let test_only = vec![
@@ -346,53 +346,57 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
 
     // Ambiguous inline/external overlap must fail closed in both projections.
     for (label, root_src) in [
-            (
-                "inline prod vs external test",
-                format!("{valid_wal}\n#[cfg(not(test))] mod shared {{ mod leaf; }}\n#[cfg(test)] mod shared;\n"),
+        (
+            "inline prod vs external test",
+            format!(
+                "{valid_wal}\n#[cfg(not(test))] mod shared {{ mod leaf; }}\n#[cfg(test)] mod shared;\n"
             ),
-            (
-                "external prod vs inline test",
-                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] mod shared {{ mod sub; }}\n"),
+        ),
+        (
+            "external prod vs inline test",
+            format!(
+                "{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] mod shared {{ mod sub; }}\n"
             ),
-        ] {
-            let modules = vec![
-                ("ladybug.rs".to_string(), root_src),
-                ("ladybug/shared.rs".to_string(), clean_child.to_string()),
-            ];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let result = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                };
-                let Err(error) = result else {
-                    panic!("{label} ({projection}): ambiguous module ownership must fail closed");
-                };
-                assert!(
-                    error.contains("ambiguous"),
-                    "{label} ({projection}): expected ambiguous error, got: {error}"
-                );
-            }
+        ),
+    ] {
+        let modules = vec![
+            ("ladybug.rs".to_string(), root_src),
+            ("ladybug/shared.rs".to_string(), clean_child.to_string()),
+        ];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let result = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
+            };
+            let Err(error) = result else {
+                panic!("{label} ({projection}): ambiguous module ownership must fail closed");
+            };
+            assert!(
+                error.contains("ambiguous"),
+                "{label} ({projection}): expected ambiguous error, got: {error}"
+            );
         }
+    }
 
     // Disjoint inline children retain prod_leaf and exclude test_leaf.
     let disjoint = vec![
-            (
-                "ladybug.rs".to_string(),
-                format!(
-                    "{valid_wal}\n#[cfg(not(test))] mod shared {{ mod prod_leaf; }}\n#[cfg(test)] mod shared {{ mod test_leaf; }}\n"
-                ),
+        (
+            "ladybug.rs".to_string(),
+            format!(
+                "{valid_wal}\n#[cfg(not(test))] mod shared {{ mod prod_leaf; }}\n#[cfg(test)] mod shared {{ mod test_leaf; }}\n"
             ),
-            (
-                "ladybug/shared/prod_leaf.rs".to_string(),
-                "pub fn prod_marker() {}\n".to_string(),
-            ),
-            (
-                "ladybug/shared/test_leaf.rs".to_string(),
-                extra_open.to_string(),
-            ),
-        ];
+        ),
+        (
+            "ladybug/shared/prod_leaf.rs".to_string(),
+            "pub fn prod_marker() {}\n".to_string(),
+        ),
+        (
+            "ladybug/shared/test_leaf.rs".to_string(),
+            extra_open.to_string(),
+        ),
+    ];
     for negative in [false, true] {
         let projection = if negative { "negative" } else { "positive" };
         let retained = if negative {

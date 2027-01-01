@@ -49,3 +49,10 @@ Implementation note: `ActionApplyOutcome::Applied` stores its receipt in a `Box<
 Action evaluation propagates `store.list` errors on `action_type` definition lookups as `ActionError::Storage` and fails closed with `action_type_inactive` when a targetless action has no active definition row in the store (preventing a stale cached definition from bypassing role checks). `stage_twin_mutation` returns `Result<_, TwinError>` and propagates `set_state` validation errors (such as non-finite numeric values) instead of returning a bumped-version payload with unapplied changes. `TwinSchema::from_metadata` fails closed on present-but-malformed `attributes`, `link_constraints`, or `reducers` fields, and `get_twin_state_with_reducers` propagates `store.list` and `store.list_edges` errors instead of computing reducers over empty edges.
 
 Source of truth: `src/rdf/action.rs`.
+
+## Verification Note — Rust Edition 2024
+
+The workspace moved from Rust edition 2021 to edition 2024. `src/rdf/action.rs`
+is reformatted and has nested `if`s merged into `let` chains and other lint fixes;
+the 5-stage fail-closed gate, the receipt layout on `ActionApplyOutcome::Applied`,
+the bitemporal revert log and the connector target binding above are unchanged.

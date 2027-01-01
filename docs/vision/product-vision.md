@@ -55,3 +55,13 @@ On top of these strata sits **SynapticGraph**, the retrieval substrate: a usage-
 - It does not couple core logic to a single agent harness; a **WorkflowConnector** and harness plugin layer keep the core tool-agnostic
 
 The engine exists so that an agent can **remember**, **reason**, and **act** — with **Digital Twins** grounding state, **Kinetic Actions** mutating it safely, and a **SKOS Taxonomy** giving the agent subject-matter expertise — all inside one auditable local binary.
+
+## Verification Note — Rust Edition 2024
+
+The workspace moved from Rust edition 2021 to edition 2024. `src/formal_kernel.rs`
+is reformatted with the rest of the tree but keeps its functions, guards and
+outputs unchanged: the file stays inside the common subset of both editions
+because `proofs/scripts/extract-aeneas.sh` compiles it standalone with
+`rustc --edition=2021` for the Aeneas extraction, where `if let` chains are
+unavailable, so its nested conditions stay nested. The core thesis above is
+unaffected — no tool, gate or reasoning contract changed.

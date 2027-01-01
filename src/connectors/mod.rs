@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -225,12 +225,11 @@ impl DataConnectorRegistry {
         if let Ok(schemas) = serde_json::from_str::<Vec<DataPoolSchema>>(&raw) {
             return schemas;
         }
-        if let Ok(wrapper) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = wrapper.get("pools") {
-                if let Ok(schemas) = serde_json::from_value::<Vec<DataPoolSchema>>(arr.clone()) {
-                    return schemas;
-                }
-            }
+        if let Ok(wrapper) = serde_json::from_str::<Value>(&raw)
+            && let Some(arr) = wrapper.get("pools")
+            && let Ok(schemas) = serde_json::from_value::<Vec<DataPoolSchema>>(arr.clone())
+        {
+            return schemas;
         }
         Vec::new()
     }
@@ -546,14 +545,14 @@ impl DataConnector for InMemoryPoolConnector {
         // current-encoding digest describes; hashing after the append would
         // report the post-effect state as "prior".
         let prior_source_sha256_legacy = hash_records_sha256_legacy(all_records.as_slice());
-        if let Some(expected) = &req.expected_source_sha256 {
-            if !source_digest_matches(expected, all_records.as_slice()) {
-                return Err(anyhow!(
-                    "CAS conflict: expected source sha256 {}, got {}",
-                    expected,
-                    current_source_sha
-                ));
-            }
+        if let Some(expected) = &req.expected_source_sha256
+            && !source_digest_matches(expected, all_records.as_slice())
+        {
+            return Err(anyhow!(
+                "CAS conflict: expected source sha256 {}, got {}",
+                expected,
+                current_source_sha
+            ));
         }
         let operation = req.operation.to_lowercase();
         match operation.as_str() {
@@ -619,10 +618,10 @@ impl DataConnector for InMemoryPoolConnector {
         // rejected stays out of later snapshots (and therefore out of the
         // durable row).
         let mut idempotency = HashMap::new();
-        if let Some(key) = entry.last_receipt_keys.get(pointer_uri) {
-            if let Some(receipt) = entry.idempotency.get(key) {
-                idempotency.insert(key.clone(), receipt.clone());
-            }
+        if let Some(key) = entry.last_receipt_keys.get(pointer_uri)
+            && let Some(receipt) = entry.idempotency.get(key)
+        {
+            idempotency.insert(key.clone(), receipt.clone());
         }
         Ok(Some(WriteBackSnapshot {
             prior_records,
@@ -923,14 +922,14 @@ impl DataConnector for JsonFilePoolConnector {
         // F6: capture the legacy digest of the same pre-mutation records the
         // current-encoding digest describes, before any write reaches disk.
         let prior_source_sha256_legacy = hash_records_sha256_legacy(&all_records);
-        if let Some(expected) = &req.expected_source_sha256 {
-            if !source_digest_matches(expected, all_records.as_slice()) {
-                return Err(anyhow!(
-                    "CAS conflict: expected source sha256 {}, got {}",
-                    expected,
-                    current_source_sha
-                ));
-            }
+        if let Some(expected) = &req.expected_source_sha256
+            && !source_digest_matches(expected, all_records.as_slice())
+        {
+            return Err(anyhow!(
+                "CAS conflict: expected source sha256 {}, got {}",
+                expected,
+                current_source_sha
+            ));
         }
         let operation = req.operation.to_lowercase();
         match operation.as_str() {
@@ -1367,9 +1366,10 @@ mod tests {
         let err = rt
             .block_on(c.resolve_slice("jp", "/etc/passwd", 0, 10, 1024))
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("must be relative to workspace root"));
+        assert!(
+            err.to_string()
+                .contains("must be relative to workspace root")
+        );
         let req = ExternalEffectRequest {
             pointer_id: "../outside.json".into(),
             operation: "append".into(),

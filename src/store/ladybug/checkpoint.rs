@@ -45,8 +45,7 @@ pub(super) struct CheckpointLatch {
 
 /// Added to the latch messages (pool and storage) while
 /// [`CheckpointLatch::has_unflushed_forced_commit`].
-const UNFLUSHED_FORCED_COMMIT_NOTE: &str =
-    " A COPY FROM or CREATE INDEX in this process committed while its checkpoint failed. Unless \
+const UNFLUSHED_FORCED_COMMIT_NOTE: &str = " A COPY FROM or CREATE INDEX in this process committed while its checkpoint failed. Unless \
      the engine checkpointed since, lbug kept those changes out of the WAL, so a restart may lose \
      them. Save a copy of the store directory first. See \
      docs/features-api/ops/checkpoint-latch.md.";
@@ -223,8 +222,7 @@ impl CheckpointLatch {
 
 /// What an open that found a WAL left behind adds: a process whose
 /// checkpoints were latched off leaves exactly that WAL on a clean close.
-pub(super) const LATCHED_CLOSE_OPEN_HINT: &str =
-    "If that process logged `checkpoints_stopped`, it stopped checkpointing on purpose and this \
+pub(super) const LATCHED_CLOSE_OPEN_HINT: &str = "If that process logged `checkpoints_stopped`, it stopped checkpointing on purpose and this \
      log is what it left. After a checkpoint ran out of buffer pool, restart with a larger pool \
      (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the engine size it) so the \
      replay is checkpointed. After a storage error, keep this log and free disk space if the disk \

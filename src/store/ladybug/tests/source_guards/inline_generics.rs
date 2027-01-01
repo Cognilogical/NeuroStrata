@@ -30,8 +30,8 @@ fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_inlin
         ),
     ] {
         let source = format!(
-                "pub fn for_testing() {{\n    #[cfg(test)]\n    {expression}\n    Self::with_system_config();\n}}\n"
-            );
+            "pub fn for_testing() {{\n    #[cfg(test)]\n    {expression}\n    Self::with_system_config();\n}}\n"
+        );
         match production_ladybug_sources(&[("ladybug.rs".to_string(), source.clone())]) {
             Err(error) => assert!(
                 error.to_ascii_lowercase().contains("cfg(test)"),
@@ -117,8 +117,8 @@ fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_inlin
     }
 
     let non_test = format!(
-            "pub fn for_testing() {{\n    #[cfg(not(test))]\n    (ptr) as *const Foo<u8, {needles}>;\n    Self::with_system_config();\n}}\n"
-        );
+        "pub fn for_testing() {{\n    #[cfg(not(test))]\n    (ptr) as *const Foo<u8, {needles}>;\n    Self::with_system_config();\n}}\n"
+    );
     let production = production_ladybug_sources(&[("ladybug.rs".to_string(), non_test)])
         .expect("non-test cast must remain readable production");
     let text = production
@@ -155,59 +155,59 @@ fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_inlin
 #[test]
 fn attributed_cfg_test_macro_tail_expressions_do_not_supply_inline_guard_evidence() {
     for (label, statement) in [
-            (
-                "for_testing brace method chain",
-                "mac! {}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        (
+            "for_testing brace method chain",
+            "mac! {}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+        (
+            "for_testing brace operator chain",
+            "mac! {} + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+        ),
+        (
+            "for_testing paren method chain",
+            "mac!(1).method(SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size));",
+        ),
+        (
+            "for_testing paren operator chain",
+            "mac!(1) + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+        (
+            "for_testing bracket method chain",
+            "mac![1].method(SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size));",
+        ),
+        (
+            "for_testing bracket operator chain",
+            "mac![1] + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+    ] {
+        let source = format!(
+            "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
+        );
+        match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: fail-closed error must name cfg(test): {error}"
             ),
-            (
-                "for_testing brace operator chain",
-                "mac! {} + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
-            ),
-            (
-                "for_testing paren method chain",
-                "mac!(1).method(SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size));",
-            ),
-            (
-                "for_testing paren operator chain",
-                "mac!(1) + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-            (
-                "for_testing bracket method chain",
-                "mac![1].method(SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size));",
-            ),
-            (
-                "for_testing bracket operator chain",
-                "mac![1] + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-        ] {
-            let source = format!(
-                "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
-            );
-            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
-                Err(error) => assert!(
-                    error.to_ascii_lowercase().contains("cfg(test)"),
-                    "{label}: fail-closed error must name cfg(test): {error}"
-                ),
-                Ok(production) => {
-                    let text = production
-                        .iter()
-                        .map(|(_, code)| code.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(
-                        !text.contains("max_db_size(max_db_size)")
-                            && !text.contains("buffer_pool_size(buffer_pool_size)"),
-                        "{label}: macro tail leaked override tokens: {text}"
-                    );
-                    let error = check_for_testing_uses_small_max_db_size(&text)
-                        .expect_err("macro tail must not satisfy for_testing guard");
-                    assert!(
-                        error.contains("max_db_size"),
-                        "{label}: error must name max_db_size: {error}"
-                    );
-                }
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .map(|(_, code)| code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !text.contains("max_db_size(max_db_size)")
+                        && !text.contains("buffer_pool_size(buffer_pool_size)"),
+                    "{label}: macro tail leaked override tokens: {text}"
+                );
+                let error = check_for_testing_uses_small_max_db_size(&text)
+                    .expect_err("macro tail must not satisfy for_testing guard");
+                assert!(
+                    error.contains("max_db_size"),
+                    "{label}: error must name max_db_size: {error}"
+                );
             }
         }
+    }
 
     let valid_wal = wal_recovery_source_fixture();
     for (label, statement) in [
@@ -268,23 +268,22 @@ fn attributed_cfg_test_macro_tail_expressions_do_not_supply_inline_guard_evidenc
     }
 
     for (label, source) in [
-            (
-                "for_testing brace macro method missing terminator",
-                "pub fn for_testing() {\n    #[cfg(test)]\n    mac! {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
-            ),
-            (
-                "for_testing brace macro operator missing terminator",
-                "pub fn for_testing() {\n    #[cfg(test)]\n    mac! {} + 1 let x = 1;\n    Self::with_system_config();\n}\n",
-            ),
-        ] {
-            let error =
-                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
-                    .expect_err(&format!("{label}: missing terminator must fail closed"));
-            assert!(
-                error.to_ascii_lowercase().contains("cfg(test)"),
-                "{label}: error must name cfg(test): {error}"
-            );
-        }
+        (
+            "for_testing brace macro method missing terminator",
+            "pub fn for_testing() {\n    #[cfg(test)]\n    mac! {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
+        ),
+        (
+            "for_testing brace macro operator missing terminator",
+            "pub fn for_testing() {\n    #[cfg(test)]\n    mac! {} + 1 let x = 1;\n    Self::with_system_config();\n}\n",
+        ),
+    ] {
+        let error = production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+            .expect_err(&format!("{label}: missing terminator must fail closed"));
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: error must name cfg(test): {error}"
+        );
+    }
     let wal_missing = valid_wal.replace(
         "Ok(Database::new(request.local_path, config)?)",
         "#[cfg(test)]\n    mac! {}.method(1) let x = 1;\n    Ok(missing_open(request)?)",

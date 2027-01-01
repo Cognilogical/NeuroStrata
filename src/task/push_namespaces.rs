@@ -648,10 +648,9 @@ fn ledger_namespaces(top: &Path, main_top: Option<&Path>) -> Result<Vec<String>,
             .get("namespace")
             .and_then(serde_json::Value::as_str)
             .and_then(crate::task::harness_plugins::usable_namespace)
+            && !out.contains(&ns)
         {
-            if !out.contains(&ns) {
-                out.push(ns);
-            }
+            out.push(ns);
         }
         Ok(())
     };
@@ -742,12 +741,11 @@ pub fn namespaces_for_push_with(
             // at the remote tip is gated too, so a push cannot drop a split
             // from the gate by removing its marker. One that was not valid
             // there named no namespace.
-            if let (Some(base), Some((folder, _))) = (&changes.remote_base, marker_entry(path)) {
-                if let Some(Ok(ns)) = resolver.committed_marker(base, &folder)? {
-                    if let Some(ns) = gate_ready(ns) {
-                        out.insert(ns);
-                    }
-                }
+            if let (Some(base), Some((folder, _))) = (&changes.remote_base, marker_entry(path))
+                && let Some(Ok(ns)) = resolver.committed_marker(base, &folder)?
+                && let Some(ns) = gate_ready(ns)
+            {
+                out.insert(ns);
             }
         }
     }
@@ -869,8 +867,8 @@ mod tests {
     impl Drop for NamespaceEnvGuard {
         fn drop(&mut self) {
             match &self.previous {
-                Some(value) => std::env::set_var("NEUROSTRATA_NAMESPACE", value),
-                None => std::env::remove_var("NEUROSTRATA_NAMESPACE"),
+                Some(value) => unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", value) },
+                None => unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") },
             }
         }
     }
@@ -879,8 +877,8 @@ mod tests {
         let lock = crate::daemon::project_root_env_test_lock_blocking();
         let previous = std::env::var_os("NEUROSTRATA_NAMESPACE");
         match value {
-            Some(value) => std::env::set_var("NEUROSTRATA_NAMESPACE", value),
-            None => std::env::remove_var("NEUROSTRATA_NAMESPACE"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") },
         }
         NamespaceEnvGuard {
             _lock: lock,

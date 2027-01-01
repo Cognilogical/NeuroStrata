@@ -297,9 +297,9 @@ async fn search_excludes_inactive_ingest_generations_and_preserves_normative_mem
         "list() drops superseded generation 1"
     );
     assert!(
-            !listed_ids.contains(&stale_code_gen3.as_str()),
-            "list() drops code_ast without source_key whose gen (3) only matches docs, not max_code_gen (2)"
-        );
+        !listed_ids.contains(&stale_code_gen3.as_str()),
+        "list() drops code_ast without source_key whose gen (3) only matches docs, not max_code_gen (2)"
+    );
 
     // Multi-source: source-b publishes generation 4. A code_ast row at gen 2
     // without source_key must NOT be dropped (it matches source-a's active gen

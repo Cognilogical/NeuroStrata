@@ -1,4 +1,8 @@
 use super::{
+    ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet,
+    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, ListScope, MemoryPayload,
+    ProvenancedEdge, QUARANTINE_NAMESPACE, READ_TURN_BUDGET, RelocateOutcome, RowResult,
+    STRUCTURAL_MEMORY_TYPES, SearchInnerRequest, SearchResult, VectorStore,
     active_generation_of_source, active_generation_snapshot_of, async_trait, bounded,
     bump_access_count, cypher_float_array, escape_ladybug_string, estimate_bulk_delete_bytes,
     estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
@@ -6,11 +10,7 @@ use super::{
     memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
     reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
     reject_quarantine_namespace, search_inner, search_lexical_paged, vector_from_value,
-    write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome,
-    DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest, LadybugStore,
-    LexicalSearchRequest, ListScope, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
-    SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE, READ_TURN_BUDGET,
-    STRUCTURAL_MEMORY_TYPES,
+    write_timeout, write_turn_budget,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -428,10 +428,11 @@ impl VectorStore for LadybugStore {
                         continue;
                     }
                     // spent?
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
-                            continue;
-                        }
+                    if let Some(rf) = metadata_val.get("remaining_fires")
+                        && !rf.is_null()
+                        && rf.as_i64() == Some(0)
+                    {
+                        continue;
                     }
                 }
 
@@ -595,10 +596,11 @@ impl VectorStore for LadybugStore {
                     if is_retired_at(&metadata_val, now) {
                         continue;
                     }
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
-                            continue;
-                        }
+                    if let Some(rf) = metadata_val.get("remaining_fires")
+                        && !rf.is_null()
+                        && rf.as_i64() == Some(0)
+                    {
+                        continue;
                     }
                 }
 
@@ -1455,14 +1457,14 @@ impl VectorStore for LadybugStore {
                 .or_default()
                 .push(id.clone());
             for namespace in &namespaces {
-                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await? {
-                    if aliased != *id {
-                        requested_for
-                            .entry(aliased.clone())
-                            .or_default()
-                            .push(id.clone());
-                        lookup_ids.push(aliased);
-                    }
+                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await?
+                    && aliased != *id
+                {
+                    requested_for
+                        .entry(aliased.clone())
+                        .or_default()
+                        .push(id.clone());
+                    lookup_ids.push(aliased);
                 }
             }
         }

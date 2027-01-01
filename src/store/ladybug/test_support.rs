@@ -33,10 +33,10 @@ impl FormScanCounts {
     }
 
     pub(super) fn finish_edges(&self, path: &str) {
-        if let Some(clock) = self.clock.lock().unwrap().as_mut() {
-            if path == clock.advance_after_edges_for {
-                clock.now += 1;
-            }
+        if let Some(clock) = self.clock.lock().unwrap().as_mut()
+            && path == clock.advance_after_edges_for
+        {
+            clock.now += 1;
         }
     }
 

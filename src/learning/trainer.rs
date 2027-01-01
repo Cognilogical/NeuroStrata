@@ -4,12 +4,12 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
 use crate::laya::{
-    build_calibrated_linear_onnx, LAYA_PAIR_FEATURE_NAMES, LAYA_PAIR_FEATURE_SCHEMA_V1,
+    LAYA_PAIR_FEATURE_NAMES, LAYA_PAIR_FEATURE_SCHEMA_V1, build_calibrated_linear_onnx,
 };
 
 /// Every `laya_pair_v1` feature is a similarity or ratio in [0, 1]. Out-of-range
@@ -639,10 +639,10 @@ impl Trainer {
                 .map(|root| root.join("dataset").join(version));
             let train_jsonl = self.runtime.model_cache.join("train.jsonl");
             let mut training_examples = read_training_examples(&train_jsonl);
-            if training_examples.is_empty() {
-                if let Some(dir) = &dataset_dir {
-                    training_examples = read_training_examples(&dir.join("train.jsonl"));
-                }
+            if training_examples.is_empty()
+                && let Some(dir) = &dataset_dir
+            {
+                training_examples = read_training_examples(&dir.join("train.jsonl"));
             }
             let from_dataset = !training_examples.is_empty();
             // Real 6-feature rows are the only evidence that can certify the
@@ -1423,15 +1423,17 @@ mod tests {
                 .unwrap(),
             TrainingJobState::ProxyShadow
         );
-        assert!(t
-            .transition(&TrainingJobState::Promoted, TrainingJobState::Training)
-            .is_err()); // terminal
-        assert!(t
-            .transition(
+        assert!(
+            t.transition(&TrainingJobState::Promoted, TrainingJobState::Training)
+                .is_err()
+        ); // terminal
+        assert!(
+            t.transition(
                 &TrainingJobState::WaitingForData,
                 TrainingJobState::Promoted
             )
-            .is_err()); // invalid
+            .is_err()
+        ); // invalid
     }
 
     #[test]
@@ -1586,8 +1588,8 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_train_candidate_produces_valid_onnx_bundle() {
-        use crate::judgment::laya_onnx::LayaOnnxProvider;
         use crate::judgment::JudgmentProvider;
+        use crate::judgment::laya_onnx::LayaOnnxProvider;
         let tmp_dir = tempfile::tempdir().unwrap();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),

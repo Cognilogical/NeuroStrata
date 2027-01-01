@@ -436,12 +436,11 @@ struct Inner {
 impl Inner {
     /// See [`DeliveredLedger::settle`].
     fn settle(&mut self, scope: &SessionScope, request: &str) {
-        if let Some(state) = self.scopes.get_mut(scope) {
-            if let Some(record) = state.requests.get_mut(request) {
-                if let Request::Recorded(_, pending) = &mut record.what {
-                    *pending = false;
-                }
-            }
+        if let Some(state) = self.scopes.get_mut(scope)
+            && let Some(record) = state.requests.get_mut(request)
+            && let Request::Recorded(_, pending) = &mut record.what
+        {
+            *pending = false;
         }
     }
 
@@ -789,12 +788,13 @@ impl DeliveredLedger {
                     .to_string(),
             );
         }
-        if let Some(agent) = args.get("agent_id") {
-            if !agent.is_null() && !agent.is_string() {
-                return Err(
-                    "agent_id must be a string: a subagent's id names its own context".to_string(),
-                );
-            }
+        if let Some(agent) = args.get("agent_id")
+            && !agent.is_null()
+            && !agent.is_string()
+        {
+            return Err(
+                "agent_id must be a string: a subagent's id names its own context".to_string(),
+            );
         }
         if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(None);

@@ -33,14 +33,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
+use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use crate::synaptic_mesh::frame::{
-    validate_wire_envelope, MeshFrame, SyncHello, TaskLease, MAX_MESH_FRAME_BYTES,
+    MAX_MESH_FRAME_BYTES, MeshFrame, SyncHello, TaskLease, validate_wire_envelope,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::transport::{
@@ -570,12 +570,11 @@ impl P2pMeshTransport {
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
         Self::evict_expired_entries(&mut table, now_ms);
-        if let Some(existing) = active_committed(&table, &lease.task_id) {
-            if existing.lease.expires_at_ms > now_ms
-                && existing.lease.holder_node_id != lease.holder_node_id
-            {
-                return Ok(LeasePrepareVerdict::HeldByPeer(existing.lease.clone()));
-            }
+        if let Some(existing) = active_committed(&table, &lease.task_id)
+            && existing.lease.expires_at_ms > now_ms
+            && existing.lease.holder_node_id != lease.holder_node_id
+        {
+            return Ok(LeasePrepareVerdict::HeldByPeer(existing.lease.clone()));
         }
         if let Some(prepared) = table.prepared.get(&lease.task_id) {
             if prepared.proposal_id != proposal_id || prepared.lease != *lease {
@@ -630,20 +629,19 @@ impl P2pMeshTransport {
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
         Self::evict_expired_entries(&mut table, now_ms);
-        if let Some(existing) = active_committed(&table, &lease.task_id) {
-            if existing.lease.expires_at_ms > now_ms
-                && existing.lease.holder_node_id != lease.holder_node_id
-            {
-                let held = existing.lease.clone();
-                let drop_prepare = table
-                    .prepared
-                    .get(&lease.task_id)
-                    .is_some_and(|p| p.proposal_id == proposal_id);
-                if drop_prepare {
-                    table.prepared.remove(&lease.task_id);
-                }
-                return Ok(LeaseCommitVerdict::HeldByPeer(held));
+        if let Some(existing) = active_committed(&table, &lease.task_id)
+            && existing.lease.expires_at_ms > now_ms
+            && existing.lease.holder_node_id != lease.holder_node_id
+        {
+            let held = existing.lease.clone();
+            let drop_prepare = table
+                .prepared
+                .get(&lease.task_id)
+                .is_some_and(|p| p.proposal_id == proposal_id);
+            if drop_prepare {
+                table.prepared.remove(&lease.task_id);
             }
+            return Ok(LeaseCommitVerdict::HeldByPeer(held));
         }
         if let Some(entry) = table.committed.get(&lease.task_id).and_then(|stack| {
             stack.iter().find(|e| {
@@ -669,41 +667,40 @@ impl P2pMeshTransport {
             }
             None => return Ok(LeaseCommitVerdict::NotPrepared),
         }
-        if let Some(existing) = active_committed(&table, &lease.task_id).cloned() {
-            if existing.lease.expires_at_ms > now_ms
-                && existing.lease.holder_node_id == lease.holder_node_id
+        if let Some(existing) = active_committed(&table, &lease.task_id).cloned()
+            && existing.lease.expires_at_ms > now_ms
+            && existing.lease.holder_node_id == lease.holder_node_id
+        {
+            let effective_lease = if (existing.lease.expires_at_ms, existing.lease.lamport_ts)
+                >= (lease.expires_at_ms, lease.lamport_ts)
             {
-                let effective_lease = if (existing.lease.expires_at_ms, existing.lease.lamport_ts)
-                    >= (lease.expires_at_ms, lease.lamport_ts)
-                {
-                    existing.lease.clone()
-                } else {
-                    lease.clone()
-                };
-                let stack = table
-                    .committed
-                    .get_mut(&lease.task_id)
-                    .expect("active committed implies stack exists");
-                if stack.len() >= MAX_ACTIVE_COMMIT_OWNERS_PER_TASK {
-                    return Err(MeshTransportError::Io(format!(
-                        "lease commit owner table for task {} reached cap of {} unexpired proposals; failing closed",
-                        lease.task_id, MAX_ACTIVE_COMMIT_OWNERS_PER_TASK
-                    )));
-                }
-                stack.push(CommittedEntry {
-                    lease: effective_lease.clone(),
-                    requested_lease: lease.clone(),
-                    proposal_id: Some(proposal_id.to_string()),
-                });
-                stack.sort_by_key(|e| {
-                    (
-                        e.lease.expires_at_ms,
-                        e.lease.lamport_ts,
-                        e.proposal_id.is_none(),
-                    )
-                });
-                return Ok(LeaseCommitVerdict::Committed(effective_lease));
+                existing.lease.clone()
+            } else {
+                lease.clone()
+            };
+            let stack = table
+                .committed
+                .get_mut(&lease.task_id)
+                .expect("active committed implies stack exists");
+            if stack.len() >= MAX_ACTIVE_COMMIT_OWNERS_PER_TASK {
+                return Err(MeshTransportError::Io(format!(
+                    "lease commit owner table for task {} reached cap of {} unexpired proposals; failing closed",
+                    lease.task_id, MAX_ACTIVE_COMMIT_OWNERS_PER_TASK
+                )));
             }
+            stack.push(CommittedEntry {
+                lease: effective_lease.clone(),
+                requested_lease: lease.clone(),
+                proposal_id: Some(proposal_id.to_string()),
+            });
+            stack.sort_by_key(|e| {
+                (
+                    e.lease.expires_at_ms,
+                    e.lease.lamport_ts,
+                    e.proposal_id.is_none(),
+                )
+            });
+            return Ok(LeaseCommitVerdict::Committed(effective_lease));
         }
         table.committed.insert(
             lease.task_id.clone(),
@@ -728,10 +725,10 @@ impl P2pMeshTransport {
             .lease_table
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
-        if let Some(prepared) = table.prepared.get(task_id) {
-            if prepared.proposal_id == proposal_id {
-                table.prepared.remove(task_id);
-            }
+        if let Some(prepared) = table.prepared.get(task_id)
+            && prepared.proposal_id == proposal_id
+        {
+            table.prepared.remove(task_id);
         }
         if let Some(stack) = table.committed.get_mut(task_id) {
             stack.retain(|e| e.proposal_id.as_deref() != Some(proposal_id));
@@ -880,13 +877,12 @@ impl P2pMeshTransport {
                     && ((self.local_addr.ip().is_unspecified() && sa.ip().is_loopback())
                         || (sa.ip().is_unspecified() && self.local_addr.ip().is_loopback())));
         }
-        if let Some((host, port_str)) = trimmed.rsplit_once(':') {
-            if host.eq_ignore_ascii_case("localhost")
-                && port_str.parse::<u16>().ok() == Some(self.local_addr.port())
-                && (self.local_addr.ip().is_loopback() || self.local_addr.ip().is_unspecified())
-            {
-                return true;
-            }
+        if let Some((host, port_str)) = trimmed.rsplit_once(':')
+            && host.eq_ignore_ascii_case("localhost")
+            && port_str.parse::<u16>().ok() == Some(self.local_addr.port())
+            && (self.local_addr.ip().is_loopback() || self.local_addr.ip().is_unspecified())
+        {
+            return true;
         }
         false
     }
@@ -1404,17 +1400,16 @@ impl MeshTransport for P2pMeshTransport {
         for addr in peers {
             if let Ok(Ok(mut stream)) =
                 tokio::time::timeout(RPC_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
-            {
-                if matches!(
+                && matches!(
                     tokio::time::timeout(RPC_RESPONSE_TIMEOUT, async {
                         stream.write_all(&packet).await?;
                         stream.flush().await
                     })
                     .await,
                     Ok(Ok(()))
-                ) {
-                    delivered_peers += 1;
-                }
+                )
+            {
+                delivered_peers += 1;
             }
         }
         Ok(PublishReceipt {
@@ -1515,12 +1510,12 @@ impl MeshTransport for P2pMeshTransport {
 
     fn register_peer_endpoint(&self, endpoint: &str) {
         let trimmed = endpoint.trim();
-        if !trimmed.is_empty() && !self.is_local_endpoint_alias(trimmed) {
-            if let Ok(mut peers) = self.peer_addrs.lock() {
-                if !peers.iter().any(|p| p == trimmed) {
-                    peers.push(trimmed.to_string());
-                }
-            }
+        if !trimmed.is_empty()
+            && !self.is_local_endpoint_alias(trimmed)
+            && let Ok(mut peers) = self.peer_addrs.lock()
+            && !peers.iter().any(|p| p == trimmed)
+        {
+            peers.push(trimmed.to_string());
         }
     }
 
@@ -2364,8 +2359,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_does_not_steal_commit_rollback_ownership_and_nested_renewals_rollback_cleanly(
-    ) {
+    async fn reconcile_does_not_steal_commit_rollback_ownership_and_nested_renewals_rollback_cleanly()
+     {
         let psk = [0xDDu8; 32];
         let tmp = tempfile::tempdir().unwrap();
         let outbox = Arc::new(Outbox::open(&tmp.path().join("stack.outbox")).unwrap());
@@ -2891,10 +2886,10 @@ mod tests {
                     } => {
                         {
                             let mut guard = table.lock().map_err(|e| e.to_string())?;
-                            if let Some(prepared) = guard.prepared.get(&task_id) {
-                                if prepared.proposal_id == proposal_id {
-                                    guard.prepared.remove(&task_id);
-                                }
+                            if let Some(prepared) = guard.prepared.get(&task_id)
+                                && prepared.proposal_id == proposal_id
+                            {
+                                guard.prepared.remove(&task_id);
                             }
                             if let Some(stack) = guard.committed.get_mut(&task_id) {
                                 stack.retain(|e| e.proposal_id.as_deref() != Some(&proposal_id));

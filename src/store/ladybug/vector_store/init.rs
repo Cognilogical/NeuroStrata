@@ -1,9 +1,10 @@
 use crate::store::ladybug::{
-    current_store_bytes_at, estimate_maintenance_wal_bytes, has_pending_rebuild_artifacts,
-    legacy_primary_key_error, memory_table_ddl, migrate_legacy_store, migration_report_needs_retry,
-    reconcile_empty_locked_unknown_width, reconcile_pristine_embedding_width,
-    recover_interrupted_publications, recover_interrupted_rebuild, Arc, CachedStoreState,
-    LadybugStore, LegacyPrimaryKeyMigrationError, MigrationReport, STORE_IDENTITY_DDL,
+    Arc, CachedStoreState, LadybugStore, LegacyPrimaryKeyMigrationError, MigrationReport,
+    STORE_IDENTITY_DDL, current_store_bytes_at, estimate_maintenance_wal_bytes,
+    has_pending_rebuild_artifacts, legacy_primary_key_error, memory_table_ddl,
+    migrate_legacy_store, migration_report_needs_retry, reconcile_empty_locked_unknown_width,
+    reconcile_pristine_embedding_width, recover_interrupted_publications,
+    recover_interrupted_rebuild,
 };
 use anyhow::Result;
 
@@ -308,11 +309,11 @@ impl LadybugStore {
             }
 
             for ddl in create_rel_tables {
-                if let Err(e) = conn.query(ddl) {
-                    if !e.to_string().contains("already exists") {
+                if let Err(e) = conn.query(ddl)
+    && !e.to_string().contains("already exists") {
+
                         return Err(e.into());
                     }
-                }
             }
 
             // Reconcile the pristine store's physical vector width
@@ -385,11 +386,11 @@ impl LadybugStore {
             // a data-bearing legacy store). A creation failure is not fatal
             // here: the first vector's marker write refuses if the table
             // really cannot accept the row.
-            if let Err(e) = conn.query(STORE_IDENTITY_DDL) {
-                if !format!("{e}").to_lowercase().contains("already exists") {
+            if let Err(e) = conn.query(STORE_IDENTITY_DDL)
+    && !format!("{e}").to_lowercase().contains("already exists") {
+
                     tracing::warn!("schema DDL table creation failed for StoreIdentity: {e}");
                 }
-            }
 
             // PQTH: Intake receipts table (operational, not memory rows)
             let create_receipts_table = "CREATE NODE TABLE IntakeReceipt (id STRING, namespace STRING, source_kind STRING, source_revision STRING, source_digest STRING, detected_intents STRING, raw_text STRING, created_at STRING, PRIMARY KEY (id))";

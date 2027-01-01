@@ -161,7 +161,7 @@ async fn context_plan_checks_reads_on_rows_a_store_hands_back_unchecked() {
 
 #[tokio::test]
 async fn test_handle_context_plan_returns_budgeted_plan() {
-    use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
+    use crate::context::model::{CONTEXT_PLAN_SCHEMA_VERSION, ContextPlan, Degradation};
     let args_json =
         serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
     let embedder = Arc::new(StubEmbedder);

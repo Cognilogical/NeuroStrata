@@ -318,10 +318,12 @@ async fn an_armed_listing_failure_fires_for_a_metadata_exempt_type() {
     .await;
 
     mock.fail_list("probe", "code_ast", ListFailure::Busy, 1);
-    assert!(store
-        .list_excluding_types("probe", &["code_ast"], &["pinned"])
-        .await
-        .is_err());
+    assert!(
+        store
+            .list_excluding_types("probe", &["code_ast"], &["pinned"])
+            .await
+            .is_err()
+    );
 
     mock.fail_list("probe", "code_ast", ListFailure::Busy, 1);
     let rows = store

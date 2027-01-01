@@ -280,6 +280,17 @@ The `src/server.rs` change in the #746 learn residual pass is test-only: the `Re
 
 The exact-copy reuse link now compare-and-swaps on the reused row's content and metadata fingerprint instead of its `updated_at` stamp: the merge writes `extracted_from` without advancing that clock, so a stamp-keyed head still matched after the first link landed and a second concurrent link could overwrite it. A row carrying `metadata.updated_at` or `metadata.task.updated_at` is guarded like one without a clock, and a concurrent link retries and merges instead of losing the other writer's id. `neurostrata_add_memory` also treats a legacy bare-string `extracted_from` as an inline extraction for the promoted-model gating exemption, matching the array shape, so a string-shaped task link cannot strand a Lock-2 lesson. A test that expects an editor to merge a task link seeds a real task row first, because an `extracted_from` id that names no row is named in the reply and not saved. Tracked by `neurostrata-wbe1`.
 
+## Verification Note — Rust Edition 2024
+
+The workspace moved from Rust edition 2021 to edition 2024. The tool surface in
+this document is unchanged: no tool name, argument, reply field, gate outcome or
+HTTP route moved. The source changed: every
+`std::env::set_var` / `remove_var` call site sits inside an `unsafe` block, the
+handful of returned `impl Trait` values carry explicit `use<..>` capture bounds,
+identifiers that collided with the newly reserved `gen` keyword were renamed,
+nested `if`s were merged into `let` chains and other lint fixes applied, and the
+tree is formatted with rustfmt's 2024 style edition.
+
 ## Verification Note — v1.20.0 Readiness & Audit Remediation
 
 - **MCP `isError` signaling (`#1072`, `src/server.rs`, `src/handlers/memory.rs`):** `tools/call` sets `"isError": true` on failures across all user-facing MCP tools and omits `isError` on success: core memory/search/list/rebuild/duplicate/supersede handlers return `Result<String, String>` directly, and other string-returning handlers pass through the shared `tool_reply_indicates_error` envelope classifier (matching JSON `"ok": false`, `"status": "failed"|"error"`, non-null `"error"` when `"ok"` is not `true`, and plain-text error prefixes). JSON-RPC `error_response` handling for `neurostrata_get_snapshot` and `neurostrata_task_complete` is unchanged, and `neurostrata_session_report` stays an internal plugin transport. `neurostrata_export_wasm_snapshot` returns `{"ok": false, "unsupported": true}` on non-`LadybugStore` backends, and `neurostrata_distill` returns errors on unreadable session logs or missing explicit `session_dir` paths.

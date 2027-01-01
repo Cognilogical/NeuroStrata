@@ -24,9 +24,9 @@ pub use neurostrata_core::context::render;
 pub use neurostrata_core::context::service;
 pub use neurostrata_core::context::source;
 
-pub use neurostrata_core::context::render_plan_text;
 pub use neurostrata_core::context::Budget;
 pub use neurostrata_core::context::ContextService;
-pub use neurostrata_core::context::{ContextItem, CONTEXT_PLAN_SCHEMA_VERSION};
+pub use neurostrata_core::context::render_plan_text;
+pub use neurostrata_core::context::{CONTEXT_PLAN_SCHEMA_VERSION, ContextItem};
 #[cfg(test)]
 pub use neurostrata_core::context::{ContextRequest, EgressPolicy, SourceIdentity};

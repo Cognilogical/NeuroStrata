@@ -15,7 +15,7 @@
 //! ```
 
 use crate::error::{Error, Result};
-use crate::registry::{SchemaGraph, SchemaRole, RDF_TYPE};
+use crate::registry::{RDF_TYPE, SchemaGraph, SchemaRole};
 use lbug::{Connection, Database, LogicalType, SystemConfig, Value};
 use oxrdf::{GraphName, GraphNameRef, NamedNode};
 use std::collections::BTreeSet;
@@ -181,15 +181,15 @@ impl NamespaceProjectionScope {
         if g.starts_with(Self::EMBEDDED_PREFIX) {
             return Self::new("_embedded");
         }
-        if let Some(rest) = g.strip_prefix(Self::GRAPH_PREFIX) {
-            if let Some((ns, _)) = rest.split_once(':') {
-                // ns is already the encoded namespace key from the graph IRI.
-                return Self {
-                    namespace_key: ns.to_owned(),
-                    graph_prefix: format!("{}{}:", Self::GRAPH_PREFIX, ns),
-                    embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
-                };
-            }
+        if let Some(rest) = g.strip_prefix(Self::GRAPH_PREFIX)
+            && let Some((ns, _)) = rest.split_once(':')
+        {
+            // ns is already the encoded namespace key from the graph IRI.
+            return Self {
+                namespace_key: ns.to_owned(),
+                graph_prefix: format!("{}{}:", Self::GRAPH_PREFIX, ns),
+                embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
+            };
         }
         Self::new(&format!("__graph__:{g}"))
     }
@@ -370,10 +370,10 @@ fn auto_prefix(iri: &str, taken: &mut std::collections::BTreeSet<String>) -> Str
     let no_scheme = iri.split("://").nth(1).unwrap_or(iri);
     let mut base = String::new();
     let trimmed = no_scheme.trim_end_matches(['#', '/']);
-    if trimmed.contains('/') || trimmed.contains('#') {
-        if let Some(seg) = trimmed.rsplit(['#', '/']).next() {
-            base = sanitize_prefix(seg);
-        }
+    if (trimmed.contains('/') || trimmed.contains('#'))
+        && let Some(seg) = trimmed.rsplit(['#', '/']).next()
+    {
+        base = sanitize_prefix(seg);
     }
     if base.is_empty() {
         let host = no_scheme.split('/').next().unwrap_or("");
@@ -950,6 +950,7 @@ impl LadybugSchemaStore {
     /// equivalence, domain and range edges. Returns `(classes, properties, edges)`.
     /// Callers clear the graph's projection first (see
     /// [`Self::clear_content_projection`]).
+    #[allow(clippy::collapsible_if)] // the RDFS_COMMENT arms must not be collapsed (see below)
     pub fn project_ontology(
         &self,
         graph: &GraphName,
@@ -997,12 +998,18 @@ impl LadybugSchemaStore {
                     if c.0.is_empty() {
                         c.0 = v;
                     }
-                } else if let Some(pr) = props.get_mut(&s) {
-                    if pr.1.is_empty() {
-                        pr.1 = v;
-                    }
+                } else if let Some(pr) = props.get_mut(&s)
+                    && pr.1.is_empty()
+                {
+                    pr.1 = v;
                 }
             } else if let Some(c) = classes.get_mut(&s) {
+                // A punned IRI that is a class owns the comment slot even when
+                // it already holds one: its second rdfs:comment is dropped,
+                // never handed to the property. Folding this test into the
+                // `else if` condition above makes the class arm fail and fall
+                // through to the property arm, so the nesting stays and
+                // `clippy::collapsible_if` is allowed on this function.
                 if c.1.is_empty() {
                     c.1 = v;
                 }
@@ -2764,6 +2771,7 @@ impl LadybugSchemaStore {
         Ok(())
     }
 
+    #[allow(clippy::collapsible_if)] // the RDFS_COMMENT arms must not be collapsed (see below)
     pub fn project_ontology_on(
         &self,
         conn: &Connection<'_>,
@@ -2813,12 +2821,18 @@ impl LadybugSchemaStore {
                     if c.0.is_empty() {
                         c.0 = v;
                     }
-                } else if let Some(pr) = props.get_mut(&s) {
-                    if pr.1.is_empty() {
-                        pr.1 = v;
-                    }
+                } else if let Some(pr) = props.get_mut(&s)
+                    && pr.1.is_empty()
+                {
+                    pr.1 = v;
                 }
             } else if let Some(c) = classes.get_mut(&s) {
+                // A punned IRI that is a class owns the comment slot even when
+                // it already holds one: its second rdfs:comment is dropped,
+                // never handed to the property. Folding this test into the
+                // `else if` condition above makes the class arm fail and fall
+                // through to the property arm, so the nesting stays and
+                // `clippy::collapsible_if` is allowed on this function.
                 if c.1.is_empty() {
                     c.1 = v;
                 }
@@ -3492,11 +3506,12 @@ mod tests {
         let back = store.load_entries().unwrap();
         assert_eq!(back.len(), 3);
         assert!(back.contains(&entries[0]));
-        assert!(back
-            .iter()
-            .any(|e| e.graph.to_string() == "<https://ex.org/shapes>"
-                && e.role == SchemaRole::Shacl
-                && e.applies_to.is_empty()));
+        assert!(
+            back.iter()
+                .any(|e| e.graph.to_string() == "<https://ex.org/shapes>"
+                    && e.role == SchemaRole::Shacl
+                    && e.applies_to.is_empty())
+        );
         // The default graph round-trips through its label.
         let mut d = SchemaGraph::new(GraphName::DefaultGraph, SchemaRole::Ontology);
         d.applies_to = vec![GraphName::DefaultGraph];
@@ -3553,7 +3568,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let old = std::env::var_os("TMPDIR");
-        std::env::set_var("TMPDIR", &root);
+        unsafe { std::env::set_var("TMPDIR", &root) };
         let result = {
             let g = "<https://ex.org/g>".to_owned();
             let t = oxrdf::Triple {
@@ -3564,9 +3579,9 @@ mod tests {
             store.ingest_quads(&[(g, t)])
         };
         if let Some(v) = old {
-            std::env::set_var("TMPDIR", v);
+            unsafe { std::env::set_var("TMPDIR", v) };
         } else {
-            std::env::remove_var("TMPDIR");
+            unsafe { std::env::remove_var("TMPDIR") };
         }
         result.unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -3616,12 +3631,12 @@ mod tests {
         std::os::unix::fs::symlink(&target, &planted).unwrap();
 
         let old = std::env::var_os("TMPDIR");
-        std::env::set_var("TMPDIR", &root);
+        unsafe { std::env::set_var("TMPDIR", &root) };
         let (dir, path) = LadybugSchemaStore::write_copy_csv(&["h"], &[vec!["v".into()]]).unwrap();
         if let Some(v) = old {
-            std::env::set_var("TMPDIR", v);
+            unsafe { std::env::set_var("TMPDIR", v) };
         } else {
-            std::env::remove_var("TMPDIR");
+            unsafe { std::env::remove_var("TMPDIR") };
         }
 
         assert_ne!(dir.path(), planted.as_path());
@@ -4424,5 +4439,77 @@ ex:PersonShape a sh:NodeShape ;
                 .unwrap();
             assert!(!rows.is_empty(), "projection should survive reopen");
         }
+    }
+
+    /// A punned IRI — declared both `owl:Class` and `owl:ObjectProperty` — with
+    /// two `rdfs:comment` values. The class keeps the first comment and the
+    /// property's comment stays empty, because the class arm owns the comment
+    /// slot even when it is already filled and must never fall through to the
+    /// property arm. Both projections must agree.
+    #[test]
+    fn second_comment_on_a_punned_iri_does_not_fall_through_to_the_property() {
+        const IRI: &str = "http://ex.org/punned";
+        let triple = |predicate: &str, object: oxrdf::Term| oxrdf::Triple {
+            subject: oxrdf::NamedNode::new(IRI).unwrap().into(),
+            predicate: oxrdf::NamedNode::new(predicate).unwrap(),
+            object,
+        };
+        let triples = [
+            triple(RDF_TYPE, oxrdf::NamedNode::new(OWL_CLASS).unwrap().into()),
+            triple(
+                RDF_TYPE,
+                oxrdf::NamedNode::new(OWL_OBJECT_PROPERTY).unwrap().into(),
+            ),
+            // Declaration order decides which comment is "first".
+            triple(
+                RDFS_COMMENT,
+                oxrdf::Literal::new_simple_literal("first").into(),
+            ),
+            triple(
+                RDFS_COMMENT,
+                oxrdf::Literal::new_simple_literal("second").into(),
+            ),
+        ];
+
+        // Whole-registry projection, on the store's own connection.
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let graph = GraphName::NamedNode(NamedNode::new("urn:punned:whole").unwrap());
+        store.project_ontology(&graph, &triples).unwrap();
+        let rows = store
+            .cypher("MATCH (c:OntologyClass) RETURN c.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected class: {rows:?}");
+        assert_eq!(rows[0][0], "first");
+        let rows = store
+            .cypher("MATCH (p:OntologyProperty) RETURN p.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected property: {rows:?}");
+        assert_eq!(
+            rows[0][0], "",
+            "the class's second comment must be dropped, not handed to the property"
+        );
+
+        // Scoped projection, on a caller-held connection.
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope = NamespaceProjectionScope::new("punned");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let graph = GraphName::NamedNode(NamedNode::new("urn:punned:on").unwrap());
+        store
+            .project_ontology_on(&conn, &graph, &triples, &scope)
+            .unwrap();
+        let rows = store
+            .cypher("MATCH (c:OntologyClass) RETURN c.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected class: {rows:?}");
+        assert_eq!(rows[0][0], "first");
+        let rows = store
+            .cypher("MATCH (p:OntologyProperty) RETURN p.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected property: {rows:?}");
+        assert_eq!(
+            rows[0][0], "",
+            "the class's second comment must be dropped, not handed to the property"
+        );
     }
 }

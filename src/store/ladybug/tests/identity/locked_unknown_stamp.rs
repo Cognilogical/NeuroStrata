@@ -4,7 +4,7 @@ use crate::store::ladybug::tests::common::{
     store_state_payload, without_model_env,
 };
 use crate::store::ladybug::tests::identity::support::{
-    attestation_node_ddl, with_attestation_conn, ATTESTATION_REL_DDLS,
+    ATTESTATION_REL_DDLS, attestation_node_ddl, with_attestation_conn,
 };
 use serde_json::json;
 
@@ -46,9 +46,11 @@ async fn schema_ready_fast_path_retries_locked_unknown_upgrade_and_migrates_data
         .init("probe")
         .await
         .expect("init latches schema_ready");
-    assert!(store
-        .schema_ready
-        .load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        store
+            .schema_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     assert!(
         !crate::model_choice::store_state_path(&fx.db).exists(),
         "no sidecar: serving was unbound at the init"

@@ -7,9 +7,9 @@ use crate::events::{
 use crate::judgment::DeduplicationChecker;
 use crate::traits::{Embedder, VectorStore};
 use axum::{
+    Json, Router,
     extract::{Query, State},
     routing::{get, post},
-    Json, Router,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -30,10 +30,10 @@ fn token_config_dir() -> PathBuf {
             return dir;
         }
     }
-    if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR") {
-        if !val.trim().is_empty() {
-            return PathBuf::from(val);
-        }
+    if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR")
+        && !val.trim().is_empty()
+    {
+        return PathBuf::from(val);
     }
     #[cfg(test)]
     {
@@ -126,16 +126,17 @@ fn generate_token() -> String {
 #[cfg(unix)]
 fn tighten_token_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        if metadata.permissions().mode() & 0o077 != 0 {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .inspect_err(|e| {
-                    tracing::warn!(
-                        "failed to tighten token file permissions on {}: {e}",
-                        path.display()
-                    );
-                });
-        }
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).inspect_err(
+            |e| {
+                tracing::warn!(
+                    "failed to tighten token file permissions on {}: {e}",
+                    path.display()
+                );
+            },
+        );
     }
 }
 
@@ -149,13 +150,13 @@ fn load_or_create_token_file(path: &Path) -> String {
         }
     }
     let token = generate_token();
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            tracing::warn!(
-                "failed to create token file directory {}: {e}",
-                dir.display()
-            );
-        }
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!(
+            "failed to create token file directory {}: {e}",
+            dir.display()
+        );
     }
     #[cfg(unix)]
     {
@@ -505,13 +506,13 @@ pub(crate) struct BuildInfo {
 pub(crate) fn exe_fingerprint() -> (u64, u64) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut len = 0u64;
-    if let Ok(path) = std::env::current_exe() {
-        if let Ok(bytes) = std::fs::read(&path) {
-            len = bytes.len() as u64;
-            for b in bytes {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+    if let Ok(path) = std::env::current_exe()
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        len = bytes.len() as u64;
+        for b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
     (hash, len)
@@ -823,10 +824,10 @@ const EVENT_OUTBOX_DIR_ENV: &str = "NEUROSTRATA_EVENT_OUTBOX_DIR";
 /// directory per bus, so a test binary never reads or writes the operator's
 /// real outbox and parallel tests cannot replay each other's entries.
 fn event_outbox_dir() -> Result<PathBuf, String> {
-    if let Ok(val) = std::env::var(EVENT_OUTBOX_DIR_ENV) {
-        if !val.trim().is_empty() {
-            return Ok(PathBuf::from(val));
-        }
+    if let Ok(val) = std::env::var(EVENT_OUTBOX_DIR_ENV)
+        && !val.trim().is_empty()
+    {
+        return Ok(PathBuf::from(val));
     }
     #[cfg(test)]
     {
@@ -839,10 +840,10 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
     }
     #[cfg(not(test))]
     {
-        if let Ok(config) = crate::config::Config::from_default_path() {
-            if let Some(parent) = config.db_path.parent() {
-                return Ok(parent.join("event-outbox"));
-            }
+        if let Ok(config) = crate::config::Config::from_default_path()
+            && let Some(parent) = config.db_path.parent()
+        {
+            return Ok(parent.join("event-outbox"));
         }
         if let Some(home) = crate::util::home_dir() {
             return Ok(home
@@ -1397,7 +1398,7 @@ async fn drain_mesh_once(
 ) {
     use crate::synaptic_mesh::{
         mesh_service::resolve_node_id,
-        outbox::{outbox_dir_for, Outbox},
+        outbox::{Outbox, outbox_dir_for},
         storage::MeshStorage,
         worker::drain_once,
     };
@@ -1408,11 +1409,11 @@ async fn drain_mesh_once(
             // already re-resolves it, but captures must not keep flowing to a
             // mesh the project left.
             let epoch = MeshStorage::open(&dir).map(|m| m.manifest().epoch).ok();
-            if let Some(epoch) = epoch {
-                if bound.as_ref() != Some(&(mesh_id, epoch)) {
-                    let outbox_dir = outbox_dir_for(&dir);
-                    try_rebind_mesh(bus.as_ref(), bound, mesh_id, epoch, &outbox_dir);
-                }
+            if let Some(epoch) = epoch
+                && bound.as_ref() != Some(&(mesh_id, epoch))
+            {
+                let outbox_dir = outbox_dir_for(&dir);
+                try_rebind_mesh(bus.as_ref(), bound, mesh_id, epoch, &outbox_dir);
             }
             dir
         }
@@ -1872,10 +1873,10 @@ async fn handle_get_graph(
     let anchor_override =
         crate::source_context::scoped_anchor_override(anchor_root, query.source_id.as_deref());
 
-    if query.clear {
-        if let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await {
-            eprintln!("Warning: failed to clear export freshness: {e}");
-        }
+    if query.clear
+        && let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await
+    {
+        eprintln!("Warning: failed to clear export freshness: {e}");
     }
 
     // VectorStore exposes no namespaced graph read, so this serves
@@ -1908,12 +1909,12 @@ async fn handle_get_graph(
 
     if let Some(nodes) = data.get("nodes").and_then(|n| n.as_array()) {
         for node in nodes {
-            if let Some(n_ns) = node.get("namespace").and_then(|ns| ns.as_str()) {
-                if n_ns == "global" || n_ns == ns {
-                    filtered_nodes.push(node.clone());
-                    if let Some(id) = node.get("id").and_then(|i| i.as_str()) {
-                        allowed_ids.insert(id.to_string());
-                    }
+            if let Some(n_ns) = node.get("namespace").and_then(|ns| ns.as_str())
+                && (n_ns == "global" || n_ns == ns)
+            {
+                filtered_nodes.push(node.clone());
+                if let Some(id) = node.get("id").and_then(|i| i.as_str()) {
+                    allowed_ids.insert(id.to_string());
                 }
             }
         }
@@ -2111,10 +2112,10 @@ async fn handle_export_graph(
     let anchor_override =
         crate::source_context::scoped_anchor_override(anchor_root, req.source_id.as_deref());
 
-    if req.clear {
-        if let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await {
-            eprintln!("Warning: failed to clear export freshness: {e}");
-        }
+    if req.clear
+        && let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await
+    {
+        eprintln!("Warning: failed to clear export freshness: {e}");
     }
 
     let data = state
@@ -3240,13 +3241,13 @@ async fn handle_http_mesh_realtime(
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("peers");
-    if let Some(url) = req.get("nats_url").and_then(|v| v.as_str()) {
-        if !cfg!(feature = "nats-mesh") {
-            return bad(
-                axum::http::StatusCode::BAD_REQUEST,
-                format!("nats_url requires the nats-mesh feature ({url})"),
-            );
-        }
+    if let Some(url) = req.get("nats_url").and_then(|v| v.as_str())
+        && !cfg!(feature = "nats-mesh")
+    {
+        return bad(
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("nats_url requires the nats-mesh feature ({url})"),
+        );
     }
     let base_root = match req.get("base_root").and_then(|v| v.as_str()) {
         Some(raw) => match caller_path_refusal(&state, raw) {
@@ -3360,7 +3361,7 @@ async fn handle_http_mesh_realtime(
                     return bad(
                         axum::http::StatusCode::BAD_REQUEST,
                         "join_token requires a non-empty token".to_string(),
-                    )
+                    );
                 }
             };
             let base_root_owned = base_root.clone();
@@ -4875,12 +4876,11 @@ mod tests {
         let daemon_path = token_dir.join("daemon.token");
         if let Ok(token) = std::fs::read_to_string(&daemon_path) {
             let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                if let Ok(val) =
+            if !trimmed.is_empty()
+                && let Ok(val) =
                     reqwest::header::HeaderValue::from_str(&format!("Bearer {}", trimmed))
-                {
-                    headers.insert(reqwest::header::AUTHORIZATION, val);
-                }
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, val);
             }
         }
         // The helper client is the operator's own client: it also carries
@@ -4889,10 +4889,10 @@ mod tests {
         let operator_path = token_dir.join("operator.token");
         if let Ok(operator) = std::fs::read_to_string(&operator_path) {
             let trimmed = operator.trim();
-            if !trimmed.is_empty() {
-                if let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed) {
-                    headers.insert("x-neurostrata-operator", val);
-                }
+            if !trimmed.is_empty()
+                && let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed)
+            {
+                headers.insert("x-neurostrata-operator", val);
             }
         }
         let client = reqwest::Client::builder()
@@ -4995,12 +4995,11 @@ mod tests {
         let daemon_path = token_dir.join("daemon.token");
         if let Ok(token) = std::fs::read_to_string(&daemon_path) {
             let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                if let Ok(val) =
+            if !trimmed.is_empty()
+                && let Ok(val) =
                     reqwest::header::HeaderValue::from_str(&format!("Bearer {}", trimmed))
-                {
-                    headers.insert(reqwest::header::AUTHORIZATION, val);
-                }
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, val);
             }
         }
         // The helper client is the operator's own client: it also carries
@@ -5009,10 +5008,10 @@ mod tests {
         let operator_path = token_dir.join("operator.token");
         if let Ok(operator) = std::fs::read_to_string(&operator_path) {
             let trimmed = operator.trim();
-            if !trimmed.is_empty() {
-                if let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed) {
-                    headers.insert("x-neurostrata-operator", val);
-                }
+            if !trimmed.is_empty()
+                && let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed)
+            {
+                headers.insert("x-neurostrata-operator", val);
             }
         }
         let client = reqwest::Client::builder()
@@ -6783,9 +6782,11 @@ mod tests {
             reply_json(&mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await);
         assert_eq!(reply["ok"], true, "the clear: {reply}");
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
-        assert!(!state
-            .delivered
-            .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
+        assert!(
+            !state
+                .delivered
+                .is_delivered(&scope("s1", Some("a1")), "m1#abc")
+        );
         assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
         // A recall-only report from a folder the namespace does not own
         // resets nothing: the delivered key is neither dropped from the
@@ -7289,17 +7290,19 @@ mod tests {
             .next_back()
             .expect("a handoff note");
         assert!(last.starts_with("handoff (manual, "), "{last}");
-        assert!(crate::task::claim::read_claim(task)
-            .unwrap()
-            .ended
-            .is_none());
+        assert!(
+            crate::task::claim::read_claim(task)
+                .unwrap()
+                .ended
+                .is_none()
+        );
         assert!(!rig.delivered());
     }
 
     /// Queues one mesh notice for `session` in `ns` on the process-wide
     /// attention filter, which a call naming either one would drain.
     fn queue_mesh_notice(ns: &str, session: &str) {
-        use crate::synaptic_mesh::attention::{global_attention_filter, SessionWorkingSet};
+        use crate::synaptic_mesh::attention::{SessionWorkingSet, global_attention_filter};
         use crate::synaptic_mesh::frame::{MeshFrame, MeshPayloadKind};
         let filter = global_attention_filter();
         filter.register_or_update_session(SessionWorkingSet {
@@ -8001,9 +8004,9 @@ mod tests {
     /// Focused tests for Task 4: daemon watch composition and HTTP parity shims
     mod watch {
         use super::*;
+        use axum::Router;
         use axum::body::Body;
         use axum::http::{Method, Request, StatusCode};
-        use axum::Router;
         use tower::ServiceExt;
 
         fn scratch_root(tag: &str) -> PathBuf {
@@ -8849,10 +8852,12 @@ mod tests {
         assert_eq!(json["conflicts_unresolved"], 0);
         assert_eq!(json["active_leases"], 0);
         assert_eq!(json["frames_rejected"], 0);
-        assert!(json["status_line"]
-            .as_str()
-            .unwrap()
-            .contains("peers_connected: 0"));
+        assert!(
+            json["status_line"]
+                .as_str()
+                .unwrap()
+                .contains("peers_connected: 0")
+        );
 
         let (status, json) =
             mesh_realtime_post(&app, serde_json::json!({ "action": "bogus" })).await;
@@ -9018,7 +9023,7 @@ mod tests {
         use crate::synaptic_mesh::frame::MeshPayloadKind;
         use crate::synaptic_mesh::manifest::Trust;
         use crate::synaptic_mesh::record::{
-            Lifecycle, LifecycleState, MeshRecord, MESH_RECORD_SCHEMA_VERSION,
+            Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, MeshRecord,
         };
         use chrono::Utc;
         use std::collections::BTreeMap;
