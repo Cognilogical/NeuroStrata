@@ -3239,7 +3239,19 @@ async fn handle_http_mesh_realtime(
         .map(String::from)
         .unwrap_or_else(crate::synaptic_mesh::resolve_node_id);
     let store = Some((state.vector_store.clone(), state.embedder.clone()));
-    let _ = request_authenticated_principal(&headers);
+    let authenticated = request_authenticated_principal(&headers);
+    let effective = crate::rebac::resolve_principal(
+        &authenticated,
+        req.get("principal").and_then(|v| v.as_str()),
+    );
+    if matches!(action, "up" | "join_token") && effective != "admin" && effective != "anonymous" {
+        return bad(
+            axum::http::StatusCode::FORBIDDEN,
+            format!(
+                "forbidden -- mesh '{action}' requires the admin principal (caller: {effective})"
+            ),
+        );
+    }
     match action {
         "peers" => {
             let node = state
@@ -3254,6 +3266,7 @@ async fn handle_http_mesh_realtime(
             ok(serde_json::json!({
                 "ok": true,
                 "action": "peers",
+                "principal": effective,
                 "status_line": status.format_status_line(&node_id),
                 "peers_connected": status.peers_connected,
                 "outbox_pending": status.outbox_pending,
@@ -3307,6 +3320,7 @@ async fn handle_http_mesh_realtime(
                     ok(serde_json::json!({
                         "ok": true,
                         "action": "up",
+                        "principal": effective,
                         "mesh_id": node.mesh_id,
                         "bind": node.bind_addr.to_string(),
                         "node_did": node.node_did,
@@ -3340,6 +3354,7 @@ async fn handle_http_mesh_realtime(
                     ok(serde_json::json!({
                         "ok": true,
                         "action": "join_token",
+                        "principal": effective,
                         "mesh_id": node.mesh_id,
                         "bind": node.bind_addr.to_string(),
                         "node_did": node.node_did,
@@ -8802,6 +8817,63 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{json}");
         assert_eq!(json["ok"], false);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mesh_realtime_http_denies_non_admin_on_mutating_actions() {
+        use tower::ServiceExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "viewer-user");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("mesh-realtime-http-viewer-denied");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open"));
+        let state = mesh_realtime_state(&root, store).await;
+        let app = mesh_realtime_app(state);
+
+        for body in [
+            serde_json::json!({
+                "action": "up",
+                "base_root": root.display().to_string(),
+                "bind": "127.0.0.1:0"
+            }),
+            serde_json::json!({
+                "action": "join_token",
+                "token": "nsmesh1-invalid-token",
+                "base_root": root.display().to_string()
+            }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri("/mesh/realtime")
+                        .header("authorization", "Bearer test-daemon-token")
+                        .header("host", "127.0.0.1:34343")
+                        .header("content-type", "application/json")
+                        .header("x-neurostrata-principal", "admin")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "non-admin principal must be denied on {body}"
+            );
+            let text = response_body(response).await;
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["ok"], false, "{json}");
+        }
+
+        let (status, json) =
+            mesh_realtime_post(&app, serde_json::json!({ "action": "peers" })).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert_eq!(json["principal"], "viewer-user");
     }
 
     #[tokio::test]

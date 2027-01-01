@@ -13,7 +13,7 @@ use crate::synaptic_mesh::attention::AttentionFilter;
 use crate::synaptic_mesh::conflict::{self, ConflictKind};
 use crate::synaptic_mesh::frame::{
     strip_procedure_runtime_counters, validate_egress_candidate, validate_ingress_frame, MeshFrame,
-    MeshPayloadKind, SovereigntyGateError, SyncHello, TaskMeshAction,
+    MeshPayloadKind, SovereigntyGateError, SyncHello,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::record::MeshRecord;
@@ -36,7 +36,6 @@ pub enum ReactorApplyOutcome {
 pub enum ReactorApplyError {
     Sovereignty(SovereigntyGateError),
     PrivateCollision(String),
-    Lock2Violation(String),
     Storage(String),
 }
 
@@ -46,12 +45,6 @@ impl std::fmt::Display for ReactorApplyError {
             Self::Sovereignty(e) => write!(f, "sovereignty gate violation: {e}"),
             Self::PrivateCollision(id) => {
                 write!(f, "refusing mesh import over sovereign private row {id}")
-            }
-            Self::Lock2Violation(task_id) => {
-                write!(
-                    f,
-                    "Lock 2 violation: remote task `{task_id}` completed with zero extracted memories"
-                )
             }
             Self::Storage(e) => write!(f, "reactor storage error: {e}"),
         }
@@ -155,7 +148,6 @@ pub struct MeshReactor {
     reorder_buffer: Mutex<BTreeMap<String, BTreeMap<u64, MeshFrame>>>,
     local_private_ids: Mutex<BTreeSet<String>>,
     cognitive_records: Mutex<BTreeMap<String, MeshRecord>>,
-    tasks: Mutex<BTreeMap<String, serde_json::Value>>,
     twins: Mutex<BTreeMap<String, TwinMirrorState>>,
     store: Option<Arc<dyn VectorStore>>,
     embedder: Option<Arc<dyn Embedder>>,
@@ -255,7 +247,6 @@ impl MeshReactor {
             reorder_buffer: Mutex::new(BTreeMap::new()),
             local_private_ids: Mutex::new(BTreeSet::new()),
             cognitive_records: Mutex::new(BTreeMap::new()),
-            tasks: Mutex::new(BTreeMap::new()),
             twins: Mutex::new(BTreeMap::new()),
             store,
             embedder,
@@ -530,68 +521,6 @@ impl MeshReactor {
             .map(|set| set.contains(id))
     }
 
-    /// Persist the merged distributed-task row into the attached store as a
-    /// `memory_type: "task"` row under the task's own id (task rows are
-    /// keyed by task id). Mesh provenance is stamped, the eligibility filter
-    /// keeps task rows from ever egressing, and the worker's guard skips
-    /// mesh-provenance rows — mirroring cannot bounce the row back out.
-    /// Write errors propagate.
-    async fn persist_task_delta_to_store(
-        &self,
-        task_id: &str,
-        merged: &serde_json::Value,
-        frame: &MeshFrame,
-    ) -> Result<(), ReactorApplyError> {
-        let Some(store) = self.store.as_ref() else {
-            return Ok(());
-        };
-        let content = merged
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| merged.get("content").and_then(serde_json::Value::as_str))
-            .unwrap_or(task_id)
-            .to_string();
-        let mut metadata = merged.as_object().cloned().unwrap_or_default();
-        metadata.remove("title");
-        metadata.remove("content");
-        metadata.insert(
-            "mesh".to_string(),
-            mesh_live_provenance(
-                &self.mesh_id,
-                &frame.origin_node_id,
-                task_id,
-                0,
-                merged
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown"),
-            ),
-        );
-        let user_id = merged
-            .get("assignee")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("mesh-p2p")
-            .to_string();
-        let vector = self.embed_for_store(&content).await?;
-        let payload = MemoryPayload {
-            content,
-            user_id,
-            memory_type: "task".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::Value::Object(metadata),
-        };
-        // Fixed id (the task id): updated in place when this namespace owns
-        // the row, created when absent, refused when another namespace owns
-        // it — the same contract as the local task engine's own writes.
-        store
-            .put_record(&frame.namespace, task_id, vector, payload)
-            .await
-            .map_err(|e| ReactorApplyError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
     /// Persist the merged twin mirror state into the attached store as a
     /// `memory_type: "digital_twin"` row under a deterministic mesh id, with
     /// the merged variables under `metadata.twin` matching the twin engine's
@@ -815,34 +744,10 @@ impl MeshReactor {
                 }
                 ReactorApplyOutcome::Applied
             }
-            MeshPayloadKind::TaskDelta {
-                task_id,
-                action,
-                task_json,
-                extracted_memory_ids,
-            } => {
-                if *action == TaskMeshAction::Completed && extracted_memory_ids.is_empty() {
-                    return Err(ReactorApplyError::Lock2Violation(task_id.clone()));
-                }
-                let merged = {
-                    let mut tasks = self
-                        .tasks
-                        .lock()
-                        .map_err(|_| ReactorApplyError::Storage("tasks lock".into()))?;
-                    let merged = match tasks.get(task_id) {
-                        None => task_json.clone(),
-                        Some(existing) => merge_task_json(existing, task_json),
-                    };
-                    tasks.insert(task_id.clone(), merged.clone());
-                    merged
-                };
-                // Mirror the merged task row into the attached store unless
-                // the task id is sovereign local-private.
-                if !self.is_local_private_id(task_id)? {
-                    self.persist_task_delta_to_store(task_id, &merged, &frame)
-                        .await?;
-                }
-                ReactorApplyOutcome::Applied
+            MeshPayloadKind::TaskDelta { .. } => {
+                return Err(ReactorApplyError::Sovereignty(
+                    SovereigntyGateError::ForbiddenMemoryType("task".to_string()),
+                ));
             }
             MeshPayloadKind::TaskLeaseDelta { lease } => {
                 let verdict = self
@@ -960,14 +865,6 @@ impl MeshReactor {
         Some((state.version, vars))
     }
 
-    /// Snapshot the current merged JSON state for a distributed Central Executive task.
-    // Read by the sovereignty/wire-persistence tests today; daemon status
-    // surfaces it once the daemon integration lands.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn get_task_state(&self, task_id: &str) -> Option<serde_json::Value> {
-        self.tasks.lock().ok()?.get(task_id).cloned()
-    }
-
     /// Snapshot the underlying transport status (`active`, `connected_peers`, `frames_rejected`).
     pub fn transport_status(&self) -> crate::synaptic_mesh::transport::TransportStatus {
         self.transport.status()
@@ -1014,54 +911,6 @@ impl MeshReactor {
         replay.sort_by_key(|f| (f.lamport_ts, f.seq));
         Ok(replay)
     }
-}
-
-fn task_status_rank(status: &str) -> u8 {
-    let k_status = match status {
-        "done" => crate::formal_kernel::KernelTaskStatus::Done,
-        "in_progress" => crate::formal_kernel::KernelTaskStatus::InProgress,
-        "blocked" => crate::formal_kernel::KernelTaskStatus::Blocked,
-        _ => crate::formal_kernel::KernelTaskStatus::Open,
-    };
-    crate::formal_kernel::task_status_rank(k_status)
-}
-
-fn merge_task_json(
-    existing: &serde_json::Value,
-    incoming: &serde_json::Value,
-) -> serde_json::Value {
-    let mut merged = incoming.clone();
-    let old_status = existing
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("open");
-    let new_status = incoming
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("open");
-    if task_status_rank(old_status) > task_status_rank(new_status) {
-        if let Some(obj) = merged.as_object_mut() {
-            obj.insert(
-                "status".to_string(),
-                serde_json::Value::String(old_status.to_string()),
-            );
-        }
-    }
-    if let (Some(old_notes), Some(new_notes)) = (
-        existing.get("notes").and_then(|v| v.as_array()),
-        incoming.get("notes").and_then(|v| v.as_array()),
-    ) {
-        let mut union_notes = old_notes.clone();
-        for n in new_notes {
-            if !union_notes.contains(n) {
-                union_notes.push(n.clone());
-            }
-        }
-        if let Some(obj) = merged.as_object_mut() {
-            obj.insert("notes".to_string(), serde_json::Value::Array(union_notes));
-        }
-    }
-    merged
 }
 
 #[cfg(test)]
@@ -1169,7 +1018,6 @@ mod tests {
                 SovereigntyGateError::ForbiddenMemoryType(ref t)
             )) if t == "task"
         ));
-        assert!(reactor_b.get_task_state("t-1").is_none());
 
         // 2. Concurrent TwinDelta updates merge per-variable by (lamport_ts, origin_node_id)
         let f_twin_a = reactor_a
@@ -2149,7 +1997,6 @@ mod tests {
             "the reactor's ingress gate must refuse a TaskDelta: {ingress:?}"
         );
         assert!(store_b.get("ns", "task-m1").await.unwrap().is_none());
-        assert!(reactor_b.get_task_state("task-m1").is_none());
 
         // Bounded convergence: wire delivery is concurrent, so poll the
         // receiving store until both traveling rows and the twin mirror
@@ -2179,6 +2026,39 @@ mod tests {
             converged,
             "all traveling deltas must land in the receiving store"
         );
+
+        // TaskLeaseDelta still arbitrates cleanly over the same store-backed
+        // reactor (leases are coordination metadata, not task rows).
+        let mut lease_frame = MeshFrame {
+            mesh_id: "m-store".into(),
+            epoch: 1,
+            origin_node_id: did_a.clone(),
+            seq: 3,
+            lamport_ts: 3,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            namespace: "ns".into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TaskLeaseDelta {
+                lease: crate::synaptic_mesh::frame::TaskLease {
+                    task_id: "lease-m1".into(),
+                    holder_node_id: did_a.clone(),
+                    session_id: "ses-m1".into(),
+                    lamport_ts: 1,
+                    ttl_ms: 60_000,
+                    expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+                },
+            },
+            signature: String::new(),
+        };
+        lease_frame.sign_frame(&pkey_a).unwrap();
+        let lease_outcome = reactor_b
+            .apply_inbound_frame(lease_frame, Utc::now().timestamp_millis())
+            .await
+            .expect("TaskLeaseDelta arbitrates cleanly on store-backed reactor");
+        assert!(matches!(
+            lease_outcome,
+            ReactorApplyOutcome::LeaseArbitrated(_)
+        ));
 
         // Row shapes: memory types, twin variables, and mesh provenance.
         let (_, cog_row) = store_b

@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 
 use crate::synaptic_mesh::frame::{
-    MeshFrame, MeshPayloadKind, SyncHello, TaskLease, MAX_MESH_FRAME_BYTES,
+    validate_wire_envelope, MeshFrame, MeshPayloadKind, SyncHello, TaskLease, MAX_MESH_FRAME_BYTES,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::transport::{
@@ -275,6 +275,48 @@ pub fn subject_for_frame(frame: &MeshFrame) -> String {
     )
 }
 
+/// Parse the expected `(mesh_id, epoch)` from a
+/// `neuromesh.<mesh_id>.<epoch>.<namespace>.<stratum>.<id>` subject.
+fn subject_mesh_and_epoch(subject: &str) -> Option<(String, u64)> {
+    let rest = subject.strip_prefix("neuromesh.")?;
+    let mut segs = rest.splitn(3, '.');
+    let mesh_id = segs.next()?.to_string();
+    let epoch = segs.next()?.parse::<u64>().ok()?;
+    if mesh_id.is_empty() || segs.next().is_none() {
+        return None;
+    }
+    Some((mesh_id, epoch))
+}
+
+/// Validate a decoded NATS frame against the subject's mesh/epoch and wire
+/// envelope before forwarding it to the reactor. Malformed JSON, an
+/// unparseable subject, or an envelope/sovereignty refusal increments
+/// `frames_rejected` and drops the frame (never forwarded).
+fn deliver_validated_nats_frame(
+    tx: &broadcast::Sender<MeshFrame>,
+    frames_rejected: &Arc<AtomicUsize>,
+    subject: &str,
+    payload: &[u8],
+) -> bool {
+    let Some((expected_mesh_id, expected_epoch)) = subject_mesh_and_epoch(subject) else {
+        frames_rejected.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let frame: MeshFrame = match serde_json::from_slice(payload) {
+        Ok(f) => f,
+        Err(_) => {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    };
+    if validate_wire_envelope(&frame, &expected_mesh_id, expected_epoch).is_err() {
+        frames_rejected.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let _ = tx.send(frame);
+    true
+}
+
 /// Extract `host:port` from a `nats://host:port` or `host:port` URL.
 pub fn parse_nats_endpoint(server_url: &str) -> Result<String, MeshTransportError> {
     let trimmed = server_url.trim();
@@ -306,6 +348,7 @@ pub struct NatsMeshTransport {
     inbound_tx: broadcast::Sender<MeshFrame>,
     leases: Mutex<BTreeMap<String, TaskLease>>,
     peers_connected: Arc<AtomicUsize>,
+    frames_rejected: Arc<AtomicUsize>,
 }
 
 impl NatsMeshTransport {
@@ -317,6 +360,7 @@ impl NatsMeshTransport {
             inbound_tx,
             leases: Mutex::new(BTreeMap::new()),
             peers_connected: Arc::new(AtomicUsize::new(0)),
+            frames_rejected: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -443,6 +487,7 @@ impl MeshTransport for NatsMeshTransport {
         let rx = self.inbound_tx.subscribe();
         let tx = self.inbound_tx.clone();
         let peers_connected = self.peers_connected.clone();
+        let frames_rejected = self.frames_rejected.clone();
         let outbox = self.outbox.clone();
         peers_connected.fetch_add(1, Ordering::Relaxed);
 
@@ -511,10 +556,14 @@ impl MeshTransport for NatsMeshTransport {
                                             }
                                         }
                                     }
-                                } else if let Ok(frame) =
-                                    serde_json::from_slice::<MeshFrame>(payload)
-                                {
-                                    let _ = tx.send(frame);
+                                } else if !deliver_validated_nats_frame(
+                                    &tx,
+                                    &frames_rejected,
+                                    &subject,
+                                    payload,
+                                ) {
+                                    // Rejected: counter already incremented,
+                                    // frame dropped without entering the reactor.
                                 }
                             }
                         }
@@ -523,16 +572,18 @@ impl MeshTransport for NatsMeshTransport {
                     // HMSG <subject> <sid> [reply] <hdr size> <total size>
                     let parts: Vec<&str> = rest.split_whitespace().collect();
                     if parts.len() == 4 || parts.len() == 5 {
+                        let subject = parts[0].to_string();
                         let hdr_len = parts[parts.len() - 2].parse::<usize>().unwrap_or(0);
                         let total_len = parts[parts.len() - 1].parse::<usize>().unwrap_or(0);
                         if total_len >= hdr_len && (total_len - hdr_len) <= MAX_MESH_FRAME_BYTES {
                             let mut buf = vec![0u8; total_len + 2];
                             if reader.read_exact(&mut buf).await.is_ok() {
-                                if let Ok(frame) =
-                                    serde_json::from_slice::<MeshFrame>(&buf[hdr_len..total_len])
-                                {
-                                    let _ = tx.send(frame);
-                                }
+                                deliver_validated_nats_frame(
+                                    &tx,
+                                    &frames_rejected,
+                                    &subject,
+                                    &buf[hdr_len..total_len],
+                                );
                             }
                         }
                     }
@@ -795,7 +846,7 @@ impl MeshTransport for NatsMeshTransport {
             outbox_pending: self.outbox.pending().map(|p| p.len()).unwrap_or(0),
             conflicts_unresolved: 0,
             active_leases: self.leases.lock().map(|l| l.len()).unwrap_or(0),
-            frames_rejected: 0,
+            frames_rejected: self.frames_rejected.load(Ordering::Relaxed),
         }
     }
 }
@@ -935,6 +986,129 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(received, frame);
+    }
+
+    #[tokio::test]
+    async fn nats_invalid_and_wrong_epoch_and_task_delta_frames_are_rejected_and_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("nats-reject.outbox")).unwrap());
+        let (pkey, did, _) = generate_keypair().unwrap();
+
+        let mut good = MeshFrame {
+            mesh_id: "m-nats".into(),
+            epoch: 1,
+            origin_node_id: did.clone(),
+            seq: 1,
+            lamport_ts: 1,
+            timestamp_ms: 1_700_000_000_000,
+            namespace: "ns".into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::SyncHello(SyncHello {
+                node_id: did.clone(),
+                mesh_id: "m-nats".into(),
+                epoch: 1,
+                peer_cursors: BTreeMap::new(),
+                endpoint: None,
+            }),
+            signature: String::new(),
+        };
+        good.sign_frame(&pkey).unwrap();
+        let good_subject = subject_for_frame(&good);
+
+        let mut wrong_epoch = good.clone();
+        wrong_epoch.seq = 2;
+        wrong_epoch.epoch = 2;
+        // Validly signed frame carrying epoch 2 while the subject says epoch 1.
+        wrong_epoch.sign_frame(&pkey).unwrap();
+
+        let mut task = good.clone();
+        task.seq = 3;
+        task.kind = MeshPayloadKind::TaskDelta {
+            task_id: "task-reject".into(),
+            action: crate::synaptic_mesh::frame::TaskMeshAction::Created,
+            task_json: serde_json::json!({"id": "task-reject"}),
+            extracted_memory_ids: vec![],
+        };
+        task.sign_frame(&pkey).unwrap();
+        let task_subject = subject_for_frame(&task);
+
+        let bad_payload = b"{not-json".to_vec();
+        let bad_subject = "neuromesh.m-nats.1.ns.fact.bad".to_string();
+
+        let delivered: Vec<(String, Vec<u8>)> = vec![
+            (bad_subject.clone(), bad_payload),
+            (
+                good_subject.clone(),
+                serde_json::to_vec(&wrong_epoch).unwrap(),
+            ),
+            (task_subject, serde_json::to_vec(&task).unwrap()),
+            (good_subject, serde_json::to_vec(&good).unwrap()),
+        ];
+        let delivered = Arc::new(delivered);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = listener.local_addr().unwrap();
+        let delivered_broker = delivered.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let delivered = delivered_broker.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let _ = write_half
+                        .write_all(b"INFO {\"server_id\":\"reject\",\"headers\":true}\r\n")
+                        .await;
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed == "PING" {
+                            let _ = write_half.write_all(b"PONG\r\n").await;
+                        } else if trimmed.starts_with("SUB ") {
+                            for (subject, payload) in delivered.iter() {
+                                let header = format!("HMSG {subject} 1 0 {}\r\n", payload.len());
+                                let _ = write_half.write_all(header.as_bytes()).await;
+                                let _ = write_half.write_all(payload).await;
+                                let _ = write_half.write_all(b"\r\n").await;
+                            }
+                            let _ = write_half.flush().await;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let client = NatsMeshTransport::new(format!("nats://{broker_addr}"), outbox);
+        let mut rx = client.subscribe().await.unwrap();
+
+        let mut rejected = 0usize;
+        for _ in 0..200 {
+            rejected = client.status().frames_rejected;
+            if rejected >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            rejected, 3,
+            "invalid, wrong-epoch and TaskDelta frames count"
+        );
+
+        // Only the valid SyncHello frame reaches the subscriber.
+        let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, good);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "rejected frames must not be delivered"
+        );
     }
 
     /// A JetStream-KV-shaped stub broker: answers
