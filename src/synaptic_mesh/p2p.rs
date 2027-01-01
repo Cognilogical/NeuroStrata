@@ -136,9 +136,13 @@ enum LeaseCommitVerdict {
 }
 
 /// One committed-lease stack entry: the lease plus the proposal that
-/// installed it. Aborts pop only entries carrying the aborting proposal id,
-/// so a nested reconcile commit never steals the outer proposal's rollback
-/// ownership.
+/// installed it. Every same-holder commit (equal, older, or stronger) records
+/// its own per-proposal entry so aborts pop only the aborting proposal's
+/// entries and never steal another proposal's rollback ownership. The stack
+/// stays sorted by `(expires_at_ms, lamport_ts, proposal_id.is_none())` so
+/// `stack.last()` is always the maximum unexpired frontier (equal/older
+/// commits never regress it) and ownerless `None` entries sort right of equal
+/// owner entries (never evicted first).
 #[derive(Debug, Clone)]
 struct CommittedEntry {
     lease: TaskLease,
@@ -159,7 +163,6 @@ struct PreparedLease {
 struct LeaseTable {
     committed: BTreeMap<String, Vec<CommittedEntry>>,
     prepared: BTreeMap<String, PreparedLease>,
-    last_noop_commit: BTreeMap<String, (String, TaskLease)>,
 }
 
 /// Active (top-of-stack) committed entry for a task, if the stack is non-empty.
@@ -261,15 +264,20 @@ impl P2pMeshTransport {
 
     /// Register and verify connectivity to a peer endpoint (`host:port`).
     pub async fn connect_peer(&self, peer_addr: &str) -> Result<(), MeshTransportError> {
-        let _probe = TcpStream::connect(peer_addr)
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        let trimmed = peer_addr.trim();
+        if trimmed.is_empty() {
+            return Err(MeshTransportError::Io("empty peer endpoint".into()));
+        }
+        if self.is_local_endpoint_alias(trimmed) {
+            return Ok(());
+        }
+        let _probe = connect_rpc_stream(trimmed).await?;
         let mut peers = self
             .peer_addrs
             .lock()
             .map_err(|_| MeshTransportError::Io("peer_addrs lock poisoned".into()))?;
-        if !peers.iter().any(|p| p == peer_addr) {
-            peers.push(peer_addr.to_string());
+        if !peers.iter().any(|p| p == trimmed) {
+            peers.push(trimmed.to_string());
         }
         Ok(())
     }
@@ -390,9 +398,9 @@ impl P2pMeshTransport {
             return Err(MeshTransportError::FrameTooLarge(payload_len));
         }
         let mut body = vec![0u8; payload_len];
-        stream
-            .read_exact(&mut body)
+        tokio::time::timeout(RPC_RESPONSE_TIMEOUT, stream.read_exact(&mut body))
             .await
+            .map_err(|_| MeshTransportError::Io("mesh RPC response body timeout".into()))?
             .map_err(|e| MeshTransportError::Io(e.to_string()))?;
         match self.decrypt_wire_body(&body)? {
             WireInbound::Rpc(rpc) => Ok(rpc),
@@ -409,14 +417,13 @@ impl P2pMeshTransport {
         message: &T,
     ) -> Result<(), MeshTransportError> {
         let packet = self.encrypt_json_wire_packet(message)?;
-        stream
-            .write_all(&packet)
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        tokio::time::timeout(RPC_RESPONSE_TIMEOUT, async {
+            stream.write_all(&packet).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| MeshTransportError::Io("mesh RPC write timeout".into()))?
+        .map_err(|e| MeshTransportError::Io(e.to_string()))?;
         Ok(())
     }
 
@@ -426,8 +433,15 @@ impl P2pMeshTransport {
     ) -> Result<(), MeshTransportError> {
         loop {
             let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).await.is_err() {
-                return Err(MeshTransportError::Closed);
+            match tokio::time::timeout(RPC_RESPONSE_TIMEOUT, stream.read_exact(&mut len_buf)).await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => return Err(MeshTransportError::Closed),
+                Err(_) => {
+                    return Err(MeshTransportError::Io(
+                        "mesh inbound frame header timeout".into(),
+                    ));
+                }
             }
             let payload_len = u32::from_be_bytes(len_buf) as usize;
             if !(GCM_NONCE_LEN + GCM_TAG_LEN..=MAX_MESH_FRAME_BYTES + GCM_NONCE_LEN + GCM_TAG_LEN)
@@ -437,9 +451,9 @@ impl P2pMeshTransport {
                 return Err(MeshTransportError::FrameTooLarge(payload_len));
             }
             let mut body = vec![0u8; payload_len];
-            stream
-                .read_exact(&mut body)
+            tokio::time::timeout(RPC_RESPONSE_TIMEOUT, stream.read_exact(&mut body))
                 .await
+                .map_err(|_| MeshTransportError::Io("mesh inbound frame body timeout".into()))?
                 .map_err(|e| MeshTransportError::Io(e.to_string()))?;
 
             match self.decrypt_wire_body(&body)? {
@@ -567,11 +581,14 @@ impl P2pMeshTransport {
         Ok(LeasePrepareVerdict::Prepared)
     }
 
-    /// Phase-2 local decision. Commits only under a matching active prepare;
+    /// Phase-2 local decision. Commits only under a matching active prepare
+    /// (or a per-proposal idempotent retry already recorded in the stack);
     /// a different holder's unexpired committed lease is never displaced, and
-    /// a same-holder renewal that does not move the `(expires_at_ms,
-    /// lamport_ts)` frontier forward leaves the stack untouched (preserving
-    /// the existing `proposal_id` and rollback history).
+    /// every same-holder commit — equal, older, or stronger — records its own
+    /// per-proposal stack entry. The stack stays sorted by
+    /// `(expires_at_ms, lamport_ts, proposal_id.is_none())` so
+    /// `stack.last()` is always the maximum unexpired frontier and
+    /// equal/older commits never regress it.
     fn commit_lease_local(
         &self,
         proposal_id: &str,
@@ -618,21 +635,6 @@ impl P2pMeshTransport {
                         return Ok(LeaseCommitVerdict::Committed(active));
                     }
                 }
-                if table
-                    .last_noop_commit
-                    .get(&lease.task_id)
-                    .is_some_and(|(pid, l)| pid == proposal_id && l == lease)
-                {
-                    if let Some(existing) = active_committed(&table, &lease.task_id) {
-                        if existing.lease.expires_at_ms > now_ms
-                            && existing.lease.holder_node_id == lease.holder_node_id
-                            && (existing.lease.expires_at_ms, existing.lease.lamport_ts)
-                                >= (lease.expires_at_ms, lease.lamport_ts)
-                        {
-                            return Ok(LeaseCommitVerdict::Committed(existing.lease.clone()));
-                        }
-                    }
-                }
                 return Ok(LeaseCommitVerdict::NotPrepared);
             }
         }
@@ -640,31 +642,34 @@ impl P2pMeshTransport {
             if existing.lease.expires_at_ms > now_ms
                 && existing.lease.holder_node_id == lease.holder_node_id
             {
-                if (existing.lease.expires_at_ms, existing.lease.lamport_ts)
-                    >= (lease.expires_at_ms, lease.lamport_ts)
-                {
-                    let held = existing.lease.clone();
-                    table.last_noop_commit.insert(
-                        lease.task_id.clone(),
-                        (proposal_id.to_string(), lease.clone()),
-                    );
-                    return Ok(LeaseCommitVerdict::Committed(held));
-                }
                 let stack = table
                     .committed
                     .get_mut(&lease.task_id)
                     .expect("active committed implies stack exists");
                 stack.retain(|e| e.lease.expires_at_ms > now_ms);
-                stack.push(CommittedEntry {
-                    lease: lease.clone(),
-                    proposal_id: Some(proposal_id.to_string()),
+                if !stack
+                    .iter()
+                    .any(|e| e.proposal_id.as_deref() == Some(proposal_id) && e.lease == *lease)
+                {
+                    stack.push(CommittedEntry {
+                        lease: lease.clone(),
+                        proposal_id: Some(proposal_id.to_string()),
+                    });
+                }
+                stack.sort_by_key(|e| {
+                    (
+                        e.lease.expires_at_ms,
+                        e.lease.lamport_ts,
+                        e.proposal_id.is_none(),
+                    )
                 });
                 if stack.len() > MAX_COMMIT_HISTORY_PER_TASK {
                     let drop_n = stack.len() - MAX_COMMIT_HISTORY_PER_TASK;
                     stack.drain(0..drop_n);
                 }
-                table.last_noop_commit.remove(&lease.task_id);
-                return Ok(LeaseCommitVerdict::Committed(lease.clone()));
+                return Ok(LeaseCommitVerdict::Committed(
+                    stack.last().expect("non-empty stack").lease.clone(),
+                ));
             }
         }
         table.committed.insert(
@@ -674,7 +679,6 @@ impl P2pMeshTransport {
                 proposal_id: Some(proposal_id.to_string()),
             }],
         );
-        table.last_noop_commit.remove(&lease.task_id);
         Ok(LeaseCommitVerdict::Committed(lease.clone()))
     }
 
@@ -700,13 +704,6 @@ impl P2pMeshTransport {
             if stack.is_empty() {
                 table.committed.remove(task_id);
             }
-        }
-        if table
-            .last_noop_commit
-            .get(task_id)
-            .is_some_and(|(pid, _)| pid == proposal_id)
-        {
-            table.last_noop_commit.remove(task_id);
         }
         Ok(())
     }
@@ -736,13 +733,16 @@ impl P2pMeshTransport {
 
     /// One prepare round-trip to a registered peer. Fails closed with the
     /// peer address in the error on connect, timeout, or an unexpected reply.
+    /// A connect failure means the peer never saw the prepare; any failure
+    /// after the socket connects may have reached the peer, so the caller
+    /// best-effort aborts the unacknowledged peer to bound the TTL window.
     async fn lease_prepare_rpc(
         &self,
         peer_addr: &str,
         proposal_id: &str,
         lease: &TaskLease,
         now_ms: i64,
-    ) -> Result<LeasePrepareVerdict, MeshTransportError> {
+    ) -> Result<LeasePrepareVerdict, RpcCallError> {
         let request_id = self.request_id_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let request = WireMessage::LeasePrepare {
             request_id,
@@ -750,28 +750,38 @@ impl P2pMeshTransport {
             lease: lease.clone(),
             now_ms,
         };
-        let mut stream = connect_rpc_stream(peer_addr).await?;
-        self.write_rpc_packet(&mut stream, &request).await?;
-        match self.read_rpc_packet(&mut stream).await? {
-            WireMessage::LeasePrepareAck {
+        let mut stream = connect_rpc_stream(peer_addr)
+            .await
+            .map_err(RpcCallError::ConnectFailed)?;
+        self.write_rpc_packet(&mut stream, &request)
+            .await
+            .map_err(RpcCallError::PostSendFailed)?;
+        match self.read_rpc_packet(&mut stream).await {
+            Ok(WireMessage::LeasePrepareAck {
                 request_id: rid,
                 verdict,
-            } if rid == request_id => Ok(verdict),
-            _ => Err(MeshTransportError::Io(format!(
-                "unexpected mesh wire reply to lease prepare {request_id} from {peer_addr}"
+            }) if rid == request_id => Ok(verdict),
+            Ok(_) => Err(RpcCallError::PostSendFailed(MeshTransportError::Io(
+                format!(
+                    "unexpected mesh wire reply to lease prepare {request_id} from {peer_addr}"
+                ),
             ))),
+            Err(e) => Err(RpcCallError::PostSendFailed(e)),
         }
     }
 
     /// One commit round-trip to a registered peer. Fails closed with the peer
     /// address in the error on connect, timeout, or an unexpected reply.
+    /// A connect failure means the peer never saw the commit; any failure
+    /// after the socket connects may have reached the peer, so the caller
+    /// best-effort aborts the unacknowledged peer to bound the TTL window.
     async fn lease_commit_rpc(
         &self,
         peer_addr: &str,
         proposal_id: &str,
         lease: &TaskLease,
         now_ms: i64,
-    ) -> Result<LeaseCommitVerdict, MeshTransportError> {
+    ) -> Result<LeaseCommitVerdict, RpcCallError> {
         let request_id = self.request_id_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let request = WireMessage::LeaseCommit {
             request_id,
@@ -779,16 +789,21 @@ impl P2pMeshTransport {
             lease: lease.clone(),
             now_ms,
         };
-        let mut stream = connect_rpc_stream(peer_addr).await?;
-        self.write_rpc_packet(&mut stream, &request).await?;
-        match self.read_rpc_packet(&mut stream).await? {
-            WireMessage::LeaseCommitAck {
+        let mut stream = connect_rpc_stream(peer_addr)
+            .await
+            .map_err(RpcCallError::ConnectFailed)?;
+        self.write_rpc_packet(&mut stream, &request)
+            .await
+            .map_err(RpcCallError::PostSendFailed)?;
+        match self.read_rpc_packet(&mut stream).await {
+            Ok(WireMessage::LeaseCommitAck {
                 request_id: rid,
                 verdict,
-            } if rid == request_id => Ok(verdict),
-            _ => Err(MeshTransportError::Io(format!(
-                "unexpected mesh wire reply to lease commit {request_id} from {peer_addr}"
+            }) if rid == request_id => Ok(verdict),
+            Ok(_) => Err(RpcCallError::PostSendFailed(MeshTransportError::Io(
+                format!("unexpected mesh wire reply to lease commit {request_id} from {peer_addr}"),
             ))),
+            Err(e) => Err(RpcCallError::PostSendFailed(e)),
         }
     }
 
@@ -826,9 +841,10 @@ impl P2pMeshTransport {
         }
         if let Ok(sa) = trimmed.parse::<SocketAddr>() {
             return sa == self.local_addr
-                || (sa.port() == self.local_addr.port()
-                    && self.local_addr.ip().is_unspecified()
-                    && sa.ip().is_loopback());
+                || (sa.is_ipv4() == self.local_addr.is_ipv4()
+                    && sa.port() == self.local_addr.port()
+                    && ((self.local_addr.ip().is_unspecified() && sa.ip().is_loopback())
+                        || (sa.ip().is_unspecified() && self.local_addr.ip().is_loopback())));
         }
         if let Some((host, port_str)) = trimmed.rsplit_once(':') {
             if host.eq_ignore_ascii_case("localhost")
@@ -908,8 +924,10 @@ impl P2pMeshTransport {
         // Phase 1 (Prepare): reserve on every participant in total order.
         let mut prepared_so_far: Vec<Participant> = Vec::new();
         for participant in participants {
-            let verdict: Result<LeasePrepareVerdict, MeshTransportError> = match participant {
-                Participant::Local(_) => self.prepare_lease_local(&proposal_id, lease, now_ms),
+            let verdict: Result<LeasePrepareVerdict, RpcCallError> = match participant {
+                Participant::Local(_) => self
+                    .prepare_lease_local(&proposal_id, lease, now_ms)
+                    .map_err(RpcCallError::ConnectFailed),
                 Participant::Peer(addr) => {
                     self.lease_prepare_rpc(addr, &proposal_id, lease, now_ms)
                         .await
@@ -945,29 +963,48 @@ impl P2pMeshTransport {
                     }
                     return Ok(TwoPhaseAttempt::Contended(other));
                 }
-                Err(e) => {
-                    let mut abort_errors = self
+                Err(err) => {
+                    let confirmed_abort_errors = self
                         .abort_participants(&prepared_so_far, &lease.task_id, &proposal_id)
                         .await;
-                    abort_errors.extend(
+                    let unacked_abort_errors = if matches!(&err, RpcCallError::PostSendFailed(_)) {
                         self.abort_participants(
                             std::slice::from_ref(participant),
                             &lease.task_id,
                             &proposal_id,
                         )
-                        .await,
-                    );
-                    if !abort_errors.is_empty() {
-                        return Err(MeshTransportError::Io(format!(
-                            "lease prepare RPC to {} failed for task {}: {e}; rollback/abort of {} prepared participant(s) + failing peer failed: {}",
+                        .await
+                    } else {
+                        Vec::new()
+                    };
+                    let e = err.into_inner();
+                    if !confirmed_abort_errors.is_empty() {
+                        let mut msg = format!(
+                            "lease prepare RPC to {} failed for task {}: {e}; rollback of {} confirmed prepared participant(s) failed: {}",
                             participant.addr(),
                             lease.task_id,
                             prepared_so_far.len(),
-                            abort_errors.join("; ")
+                            confirmed_abort_errors.join("; ")
+                        );
+                        if !unacked_abort_errors.is_empty() {
+                            msg.push_str(&format!(
+                                "; unacknowledged peer abort also failed: {}",
+                                unacked_abort_errors.join("; ")
+                            ));
+                        }
+                        return Err(MeshTransportError::Io(msg));
+                    }
+                    if !unacked_abort_errors.is_empty() {
+                        return Err(MeshTransportError::Io(format!(
+                            "lease prepare RPC to {} failed for task {}: {e}; rolled back {} confirmed prepared participant(s); best-effort abort of unacknowledged peer failed (falls back to TTL): {}",
+                            participant.addr(),
+                            lease.task_id,
+                            prepared_so_far.len(),
+                            unacked_abort_errors.join("; ")
                         )));
                     }
                     return Err(MeshTransportError::Io(format!(
-                        "lease prepare RPC to {} failed for task {}: {e}; rolled back {} prepared participant(s)",
+                        "lease prepare RPC to {} failed for task {}: {e}; rolled back {} confirmed prepared participant(s)",
                         participant.addr(),
                         lease.task_id,
                         prepared_so_far.len()
@@ -980,8 +1017,10 @@ impl P2pMeshTransport {
         let mut committed_so_far: Vec<Participant> = Vec::new();
         let mut final_committed: Option<TaskLease> = None;
         for (idx, participant) in participants.iter().enumerate() {
-            let verdict: Result<LeaseCommitVerdict, MeshTransportError> = match participant {
-                Participant::Local(_) => self.commit_lease_local(&proposal_id, lease, now_ms),
+            let verdict: Result<LeaseCommitVerdict, RpcCallError> = match participant {
+                Participant::Local(_) => self
+                    .commit_lease_local(&proposal_id, lease, now_ms)
+                    .map_err(RpcCallError::ConnectFailed),
                 Participant::Peer(addr) => {
                     self.lease_commit_rpc(addr, &proposal_id, lease, now_ms)
                         .await
@@ -1049,35 +1088,65 @@ impl P2pMeshTransport {
                     }
                     return Ok(TwoPhaseAttempt::Contended(lease.clone()));
                 }
-                Err(e) => {
-                    // The failing peer may have committed before dropping the
-                    // ack, so it is rolled back best-effort too: its own
-                    // commit (if any) is aborted alongside every other
-                    // participant, and a still-unreachable peer falls back to
-                    // TTL expiry plus a later reconcile.
-                    let mut rollback = committed_so_far.clone();
-                    rollback.extend(participants[idx + 1..].iter().cloned());
-                    rollback.push(participant.clone());
-                    let abort_errors = self
-                        .abort_participants(&rollback, &lease.task_id, &proposal_id)
+                Err(err) => {
+                    // A connect failure means the peer never saw the commit
+                    // (no redial); any post-send failure may have committed
+                    // before dropping the ack, so the unacknowledged peer is
+                    // rolled back best-effort too, falling back to TTL expiry
+                    // plus a later reconcile when still unreachable.
+                    let mut confirmed_rollback = committed_so_far.clone();
+                    confirmed_rollback.extend(participants[idx + 1..].iter().cloned());
+                    let confirmed_abort_errors = self
+                        .abort_participants(&confirmed_rollback, &lease.task_id, &proposal_id)
                         .await;
-                    if !abort_errors.is_empty() {
-                        return Err(MeshTransportError::Io(format!(
-                            "lease commit RPC to {} failed for task {} after committing {}/{} participant(s); rollback of {} participant(s) failed: {}; {e}",
+                    let unacked_abort_errors = if matches!(&err, RpcCallError::PostSendFailed(_)) {
+                        self.abort_participants(
+                            std::slice::from_ref(participant),
+                            &lease.task_id,
+                            &proposal_id,
+                        )
+                        .await
+                    } else {
+                        Vec::new()
+                    };
+                    let e = err.into_inner();
+                    if !confirmed_abort_errors.is_empty() {
+                        let mut msg = format!(
+                            "lease commit RPC to {} failed for task {} after committing {}/{} participant(s); rollback of {} confirmed participant(s) failed: {}",
                             participant.addr(),
                             lease.task_id,
                             committed_so_far.len(),
                             participants.len(),
-                            rollback.len(),
-                            abort_errors.join("; ")
+                            confirmed_rollback.len(),
+                            confirmed_abort_errors.join("; ")
+                        );
+                        if !unacked_abort_errors.is_empty() {
+                            msg.push_str(&format!(
+                                "; unacknowledged peer abort also failed: {}",
+                                unacked_abort_errors.join("; ")
+                            ));
+                        }
+                        msg.push_str(&format!("; {e}"));
+                        return Err(MeshTransportError::Io(msg));
+                    }
+                    if !unacked_abort_errors.is_empty() {
+                        return Err(MeshTransportError::Io(format!(
+                            "lease commit RPC to {} failed for task {} after committing {}/{} participant(s); rolled back {} confirmed participant(s); best-effort abort of unacknowledged peer failed (falls back to TTL): {}; {e}",
+                            participant.addr(),
+                            lease.task_id,
+                            committed_so_far.len(),
+                            participants.len(),
+                            confirmed_rollback.len(),
+                            unacked_abort_errors.join("; ")
                         )));
                     }
                     return Err(MeshTransportError::Io(format!(
-                        "lease commit RPC to {} failed for task {} after committing {}/{} participant(s), rolled back: {e}",
+                        "lease commit RPC to {} failed for task {} after committing {}/{} participant(s), rolled back {} confirmed participant(s): {e}",
                         participant.addr(),
                         lease.task_id,
                         committed_so_far.len(),
-                        participants.len()
+                        participants.len(),
+                        confirmed_rollback.len()
                     )));
                 }
             }
@@ -1099,8 +1168,15 @@ impl P2pMeshTransport {
     ) -> Result<LeaseVerdict, MeshTransportError> {
         let mut elapsed_ms: i64 = 0;
         for attempt in 0..=MAX_LEASE_CONTENTION_RETRIES {
+            let current_now_ms = now_ms.saturating_add(elapsed_ms);
+            if held.expires_at_ms <= current_now_ms {
+                return Err(MeshTransportError::Io(format!(
+                    "held lease for task {} expired during reconcile; failing closed",
+                    held.task_id
+                )));
+            }
             match self
-                .run_lease_two_phase(participants, held, now_ms.saturating_add(elapsed_ms))
+                .run_lease_two_phase(participants, held, current_now_ms)
                 .await?
             {
                 TwoPhaseAttempt::Committed(committed) => {
@@ -1217,6 +1293,24 @@ enum WireInbound {
     Rpc(WireMessage),
 }
 
+/// RPC failure class: a connect failure means the peer never saw the
+/// request (no unacknowledged side effect), while any post-send failure may
+/// have reached the peer and needs a best-effort abort of the unacknowledged
+/// peer alongside the confirmed rollback.
+#[derive(Debug)]
+enum RpcCallError {
+    ConnectFailed(MeshTransportError),
+    PostSendFailed(MeshTransportError),
+}
+
+impl RpcCallError {
+    fn into_inner(self) -> MeshTransportError {
+        match self {
+            Self::ConnectFailed(e) | Self::PostSendFailed(e) => e,
+        }
+    }
+}
+
 /// Open a fresh connection to `peer_addr` for one RPC round-trip, honoring
 /// the connect deadline and naming the peer in the error.
 async fn connect_rpc_stream(peer_addr: &str) -> Result<TcpStream, MeshTransportError> {
@@ -1274,8 +1368,17 @@ impl MeshTransport for P2pMeshTransport {
 
         let mut delivered_peers = 0usize;
         for addr in peers {
-            if let Ok(mut stream) = TcpStream::connect(&addr).await {
-                if stream.write_all(&packet).await.is_ok() && stream.flush().await.is_ok() {
+            if let Ok(Ok(mut stream)) =
+                tokio::time::timeout(RPC_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
+            {
+                if matches!(
+                    tokio::time::timeout(RPC_RESPONSE_TIMEOUT, async {
+                        stream.write_all(&packet).await?;
+                        stream.flush().await
+                    })
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     delivered_peers += 1;
                 }
             }
@@ -1377,10 +1480,11 @@ impl MeshTransport for P2pMeshTransport {
     }
 
     fn register_peer_endpoint(&self, endpoint: &str) {
-        if !endpoint.trim().is_empty() && endpoint != self.local_addr.to_string() {
+        let trimmed = endpoint.trim();
+        if !trimmed.is_empty() && !self.is_local_endpoint_alias(trimmed) {
             if let Ok(mut peers) = self.peer_addrs.lock() {
-                if !peers.iter().any(|p| p == endpoint) {
-                    peers.push(endpoint.to_string());
+                if !peers.iter().any(|p| p == trimmed) {
+                    peers.push(trimmed.to_string());
                 }
             }
         }
@@ -1761,22 +1865,29 @@ mod tests {
             .await;
         assert!(matches!(err, Err(MeshTransportError::Io(ref msg)) if msg.contains("127.0.0.1:1")));
         // Lease 2PC also fails closed naming the dead peer (prepare connect).
-        assert!(matches!(
-            node_a
-                .acquire_or_renew_lease(
-                    &TaskLease {
-                        task_id: "task-x".into(),
-                        holder_node_id: did_a.clone(),
-                        session_id: "ses".into(),
-                        lamport_ts: 1,
-                        ttl_ms: 60_000,
-                        expires_at_ms: 2_000_000,
-                    },
-                    1_000_000
-                )
-                .await,
-            Err(MeshTransportError::Io(ref msg)) if msg.contains("127.0.0.1:1")
-        ));
+        // A connect failure rolls back zero confirmed prepares and never
+        // reports a confirmed-rollback failure.
+        let lease_err = node_a
+            .acquire_or_renew_lease(
+                &TaskLease {
+                    task_id: "task-x".into(),
+                    holder_node_id: did_a.clone(),
+                    session_id: "ses".into(),
+                    lamport_ts: 1,
+                    ttl_ms: 60_000,
+                    expires_at_ms: 2_000_000,
+                },
+                1_000_000,
+            )
+            .await
+            .expect_err("dead peer lease must fail closed");
+        let msg = lease_err.to_string();
+        assert!(
+            msg.contains("127.0.0.1:1")
+                && msg.contains("rolled back 0 confirmed prepared participant(s)")
+                && !msg.contains("rollback of"),
+            "dead-peer lease error must name peer with zero confirmed rollback: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -2229,9 +2340,9 @@ mod tests {
         let now_ms = 1_500_000i64;
         let task_id = "task-stack".to_string();
 
-        // (a) P1 prepares+commits lease_a, then a second proposal P_rec
-        // prepares+commits the identical lease (reconcile path). Aborting P1
-        // must NOT steal P_rec's rollback ownership: the commit survives.
+        // (a) Equal-lease ownership in BOTH abort orders. Each same-holder
+        // commit records its own per-proposal entry, so aborting one proposal
+        // never steals the other's rollback ownership.
         let lease_a = TaskLease {
             task_id: task_id.clone(),
             holder_node_id: "did:key:z6MkAAA".into(),
@@ -2253,8 +2364,7 @@ mod tests {
             Ok(LeasePrepareVerdict::Prepared)
         ));
         // Idempotent re-commit of the identical lease under the same proposal
-        // also succeeds (never NotPrepared); the equal-lease path leaves the
-        // stack untouched.
+        // also succeeds (never NotPrepared).
         assert!(matches!(
             node_p.commit_lease_local("P_rec", &lease_a, now_ms),
             Ok(LeaseCommitVerdict::Committed(_))
@@ -2268,7 +2378,73 @@ mod tests {
         node_p.abort_lease_local(&task_id, "P1").unwrap();
         assert_eq!(committed_lease(&node_p, &task_id), None);
 
-        // (b) Nested same-holder renewals: P1 commits L1, P2 commits strictly
+        // Reverse order (exact P2 repro): abort P1 FIRST while P_rec stands.
+        let task_rev = "task-stack-rev".to_string();
+        let lease_rev = TaskLease {
+            task_id: task_rev.clone(),
+            ..lease_a.clone()
+        };
+        assert!(matches!(
+            node_p.prepare_lease_local("P1", &lease_rev, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P1", &lease_rev, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        assert!(matches!(
+            node_p.prepare_lease_local("P_rec", &lease_rev, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P_rec", &lease_rev, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        node_p.abort_lease_local(&task_rev, "P1").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_rev), Some(lease_rev.clone()));
+        // Per-proposal idempotent retry without a fresh prepare still commits.
+        assert!(matches!(
+            node_p.commit_lease_local("P_rec", &lease_rev, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &lease_rev
+        ));
+        node_p.abort_lease_local(&task_rev, "P_rec").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_rev), None);
+
+        // (b) Multi-proposal no-op idempotency (exact P3 #1 repro): three
+        // proposals commit the identical lease; a retry under P_a is NOT
+        // clobbered by P_b, and aborting P1+P_b leaves P_a standing.
+        let task_multi = "task-stack-multi".to_string();
+        let lease_m = TaskLease {
+            task_id: task_multi.clone(),
+            ..lease_a.clone()
+        };
+        for pid in ["P1", "P_a", "P_b"] {
+            assert!(
+                matches!(
+                    node_p.prepare_lease_local(pid, &lease_m, now_ms),
+                    Ok(LeasePrepareVerdict::Prepared)
+                ),
+                "prepare {pid} must succeed"
+            );
+            assert!(
+                matches!(
+                    node_p.commit_lease_local(pid, &lease_m, now_ms),
+                    Ok(LeaseCommitVerdict::Committed(_))
+                ),
+                "commit {pid} must succeed"
+            );
+        }
+        assert!(matches!(
+            node_p.commit_lease_local("P_a", &lease_m, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &lease_m
+        ));
+        node_p.abort_lease_local(&task_multi, "P1").unwrap();
+        node_p.abort_lease_local(&task_multi, "P_b").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_multi), Some(lease_m.clone()));
+        node_p.abort_lease_local(&task_multi, "P_a").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_multi), None);
+
+        // (c) Nested same-holder renewals: P1 commits L1, P2 commits strictly
         // stronger L2; aborting P2 pops only L2 (L1 restored), then aborting
         // P1 empties the stack.
         let task_id2 = "task-nested".to_string();
@@ -2304,9 +2480,21 @@ mod tests {
             node_p.commit_lease_local("P2", &l2, now_ms),
             Ok(LeaseCommitVerdict::Committed(ref c)) if c == &l2
         ));
+        // An older same-holder commit records its own entry but never
+        // regresses the frontier: the verdict still reports L2.
+        assert!(matches!(
+            node_p.prepare_lease_local("P_old", &l1, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P_old", &l1, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &l2
+        ));
         node_p.abort_lease_local(&task_id2, "P2").unwrap();
         assert_eq!(committed_lease(&node_p, &task_id2), Some(l1.clone()));
         node_p.abort_lease_local(&task_id2, "P1").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_id2), Some(l1.clone()));
+        node_p.abort_lease_local(&task_id2, "P_old").unwrap();
         assert_eq!(committed_lease(&node_p, &task_id2), None);
     }
 
@@ -2361,6 +2549,22 @@ mod tests {
             node_a.commit_lease_local("dup-p", &lease2, now_ms),
             Ok(LeaseCommitVerdict::Committed(_))
         ));
+
+        // Symmetric same-IP-family alias: 0.0.0.0:<port> matches a 127.0.0.1
+        // listener, but an IPv6 [::1]:<port> spelling never aliases IPv4.
+        assert!(node_a.is_local_endpoint_alias(&format!("0.0.0.0:{}", node_a.local_addr().port())));
+        assert!(!node_a.is_local_endpoint_alias(&format!("[::1]:{}", node_a.local_addr().port())));
+        // register_peer_endpoint trims and rejects local aliases.
+        let peers_before = node_a.peer_addrs.lock().unwrap().len();
+        node_a.register_peer_endpoint(&format!(" localhost:{} ", node_a.local_addr().port()));
+        assert_eq!(node_a.peer_addrs.lock().unwrap().len(), peers_before);
+        // connect_peer shares the same trim + alias rejection hygiene.
+        node_a
+            .connect_peer(&format!(" localhost:{} ", node_a.local_addr().port()))
+            .await
+            .unwrap();
+        assert_eq!(node_a.peer_addrs.lock().unwrap().len(), peers_before);
+        assert!(node_a.connect_peer("   ").await.is_err());
     }
 
     /// Stateful encrypted mock peer that really commits into its own
@@ -2694,6 +2898,164 @@ mod tests {
             !guard.prepared.contains_key("task-acklost"),
             "mock must have empty prepare"
         );
+    }
+
+    #[tokio::test]
+    async fn phase2_commit_connect_failure_rolls_back_confirmed_without_redialing_dead_peer() {
+        let psk = [0xC4u8; 32];
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let outbox_a = Arc::new(Outbox::open(&tmp_a.path().join("a.outbox")).unwrap());
+        let outbox_b = Arc::new(Outbox::open(&tmp_b.path().join("b.outbox")).unwrap());
+
+        let node_a = P2pMeshTransport::bind("127.0.0.1:0", "m-ph2conn".into(), 1, psk, outbox_a)
+            .await
+            .unwrap();
+        let node_b = P2pMeshTransport::bind("127.0.0.1:0", "m-ph2conn".into(), 1, psk, outbox_b)
+            .await
+            .unwrap();
+
+        let a_addr = node_a.local_addr().to_string();
+        let b_addr = node_b.local_addr().to_string();
+        let earlier = [a_addr.clone(), b_addr.clone()];
+
+        // Bind a one-shot mock sorting after both real participants.
+        let mut chosen = None;
+        if let Ok(listener) = TcpListener::bind("127.0.0.2:0").await {
+            let addr = listener.local_addr().unwrap().to_string();
+            if earlier.iter().all(|e| addr > *e) {
+                chosen = Some((listener, addr));
+            }
+        }
+        if chosen.is_none() {
+            for _ in 0..32 {
+                if let Ok(listener) = TcpListener::bind("127.0.0.1:0").await {
+                    let addr = listener.local_addr().unwrap().to_string();
+                    if earlier.iter().all(|e| addr > *e) {
+                        chosen = Some((listener, addr));
+                        break;
+                    }
+                }
+            }
+        }
+        let (listener, mock_addr) =
+            chosen.unwrap_or_else(|| panic!("cannot bind one-shot mock sorting after {earlier:?}"));
+        assert!(
+            mock_addr > a_addr && mock_addr > b_addr,
+            "mock {mock_addr} must sort after real participants {a_addr}, {b_addr}"
+        );
+
+        // One-shot mock: accept in a loop because connect_peer's probe hits
+        // EOF cleanly; on the connection carrying LeasePrepare, drop the
+        // listener BEFORE flushing LeasePrepareAck::Prepared so Phase-2 commit
+        // deterministically hits connection refused (ConnectFailed, never
+        // redialed). Spawn before connect_peer so the accept loop is live.
+        let psk_mock = psk;
+        let mesh_id_mock = "m-ph2conn".to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    continue;
+                }
+                let payload_len = u32::from_be_bytes(len_buf) as usize;
+                if payload_len > MAX_MESH_FRAME_BYTES + GCM_NONCE_LEN + GCM_TAG_LEN {
+                    continue;
+                }
+                let mut body = vec![0u8; payload_len];
+                if stream.read_exact(&mut body).await.is_err() {
+                    continue;
+                }
+                let nonce = &body[..GCM_NONCE_LEN];
+                let tag = &body[GCM_NONCE_LEN..GCM_NONCE_LEN + GCM_TAG_LEN];
+                let ciphertext = &body[GCM_NONCE_LEN + GCM_TAG_LEN..];
+                let Ok(plain) = decrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &psk_mock,
+                    Some(nonce),
+                    mesh_id_mock.as_bytes(),
+                    ciphertext,
+                    tag,
+                ) else {
+                    continue;
+                };
+                let Ok(rpc) = serde_json::from_slice::<WireMessage>(&plain) else {
+                    continue;
+                };
+                if let WireMessage::LeasePrepare { request_id, .. } = rpc {
+                    drop(listener);
+                    let reply = WireMessage::LeasePrepareAck {
+                        request_id,
+                        verdict: LeasePrepareVerdict::Prepared,
+                    };
+                    let plain = serde_json::to_vec(&reply).unwrap();
+                    let mut nonce = [0u8; GCM_NONCE_LEN];
+                    openssl::rand::rand_bytes(&mut nonce).unwrap();
+                    let mut tag = [0u8; GCM_TAG_LEN];
+                    let ciphertext = encrypt_aead(
+                        Cipher::aes_256_gcm(),
+                        &psk_mock,
+                        Some(&nonce),
+                        mesh_id_mock.as_bytes(),
+                        &plain,
+                        &mut tag,
+                    )
+                    .unwrap();
+                    let packet_len = (GCM_NONCE_LEN + GCM_TAG_LEN + ciphertext.len()) as u32;
+                    let mut packet = Vec::with_capacity(4 + packet_len as usize);
+                    packet.extend_from_slice(&packet_len.to_be_bytes());
+                    packet.extend_from_slice(&nonce);
+                    packet.extend_from_slice(&tag);
+                    packet.extend_from_slice(&ciphertext);
+                    let _ = stream.write_all(&packet).await;
+                    let _ = stream.flush().await;
+                    break;
+                }
+            }
+        });
+
+        node_a.connect_peer(&b_addr).await.unwrap();
+        node_a.connect_peer(&mock_addr).await.unwrap();
+
+        let now_ms = 1_500_000i64;
+        let lease = TaskLease {
+            task_id: "task-ph2conn".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+
+        let err = node_a
+            .acquire_or_renew_lease(&lease, now_ms)
+            .await
+            .expect_err("Phase-2 connect failure must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&mock_addr),
+            "error must name failing peer {mock_addr}: {msg}"
+        );
+        assert!(
+            msg.contains("rolled back 2 confirmed participant(s)"),
+            "error must report 2 confirmed rollbacks: {msg}"
+        );
+        assert!(
+            !msg.contains("rollback of"),
+            "ConnectFailed must not report confirmed-rollback failure: {msg}"
+        );
+        assert!(
+            !msg.contains("unacknowledged peer abort"),
+            "ConnectFailed must not redial dead peer: {msg}"
+        );
+
+        for node in [&node_a, &node_b] {
+            assert_eq!(committed_lease(node, "task-ph2conn"), None);
+            assert!(!has_prepare(node, "task-ph2conn"));
+        }
     }
 
     #[tokio::test]

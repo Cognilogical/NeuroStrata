@@ -36,6 +36,9 @@ const NEUROMESH_LEASES_STREAM: &str = "NEUROMESH_LEASES";
 /// request, pub ack).
 const NATS_OP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Idle read interval before sending a keepalive PING on the subscription loop.
+const NATS_SUB_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Hard cap on NATS message header bytes (HMSG header block).
 const MAX_NATS_HEADER_BYTES: usize = 64 * 1024;
 
@@ -52,6 +55,23 @@ const CATCHUP_QUIET_WINDOW: Duration = Duration::from_millis(750);
 struct NatsConn {
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
+/// Write every slice to `writer` and flush within `NATS_OP_TIMEOUT`.
+async fn write_nats_timed(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    chunks: &[&[u8]],
+    context: &str,
+) -> Result<(), MeshTransportError> {
+    tokio::time::timeout(NATS_OP_TIMEOUT, async {
+        for chunk in chunks {
+            writer.write_all(chunk).await?;
+        }
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| MeshTransportError::Io(format!("NATS {context} write timeout")))?
+    .map_err(|e| MeshTransportError::Io(e.to_string()))
 }
 
 /// Open a NATS TCP connection and complete the real protocol handshake:
@@ -76,14 +96,7 @@ async fn nats_connect(
         preamble.extend_from_slice(format!("SUB {subject} {sid}\r\n").as_bytes());
     }
     preamble.extend_from_slice(b"PING\r\n");
-    writer
-        .write_all(&preamble)
-        .await
-        .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+    write_nats_timed(&mut writer, &[&preamble], "handshake").await?;
 
     loop {
         let mut line = String::new();
@@ -103,14 +116,7 @@ async fn nats_connect(
             return Err(MeshTransportError::Auth(trimmed.to_string()));
         }
         if trimmed == "PING" {
-            writer
-                .write_all(b"PONG\r\n")
-                .await
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-            writer
-                .flush()
-                .await
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+            write_nats_timed(&mut writer, &[b"PONG\r\n"], "handshake pong").await?;
             continue;
         }
         if trimmed == "PONG" {
@@ -158,14 +164,7 @@ async fn read_nats_message(
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
         if trimmed == "PING" {
-            conn.writer
-                .write_all(b"PONG\r\n")
-                .await
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-            conn.writer
-                .flush()
-                .await
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+            write_nats_timed(&mut conn.writer, &[b"PONG\r\n"], "pong").await?;
             continue;
         }
         if trimmed.starts_with("-ERR") {
@@ -191,9 +190,9 @@ async fn read_nats_message(
                 return Err(MeshTransportError::FrameTooLarge(size));
             }
             let mut buf = vec![0u8; wire_len];
-            conn.reader
-                .read_exact(&mut buf)
+            tokio::time::timeout(per_message_timeout, conn.reader.read_exact(&mut buf))
                 .await
+                .map_err(|_| MeshTransportError::Io("NATS message payload read timeout".into()))?
                 .map_err(|e| MeshTransportError::Io(e.to_string()))?;
             return Ok(NatsDelivered {
                 subject,
@@ -228,9 +227,9 @@ async fn read_nats_message(
             }
             let reply = (parts.len() == 5).then(|| parts[2].to_string());
             let mut buf = vec![0u8; wire_len];
-            conn.reader
-                .read_exact(&mut buf)
+            tokio::time::timeout(per_message_timeout, conn.reader.read_exact(&mut buf))
                 .await
+                .map_err(|_| MeshTransportError::Io("NATS message payload read timeout".into()))?
                 .map_err(|e| MeshTransportError::Io(e.to_string()))?;
             // Header block: `NATS/1.0[ <status> <description>]\r\n...`.
             let header_block = String::from_utf8_lossy(&buf[..hdr_len]).to_string();
@@ -263,14 +262,7 @@ async fn handle_nats_subscription_line(
     outbox: &Arc<Outbox>,
 ) -> Result<bool, MeshTransportError> {
     if trimmed.starts_with("PING") {
-        writer
-            .write_all(b"PONG\r\n")
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        writer
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        write_nats_timed(writer, &[b"PONG\r\n"], "subscription pong").await?;
         return Ok(true);
     }
     if let Some(rest) = trimmed.strip_prefix("MSG ") {
@@ -294,9 +286,11 @@ async fn handle_nats_subscription_line(
                 return Err(MeshTransportError::FrameTooLarge(size));
             }
             let mut buf = vec![0u8; wire_len];
-            reader
-                .read_exact(&mut buf)
+            tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_exact(&mut buf))
                 .await
+                .map_err(|_| {
+                    MeshTransportError::Io("NATS subscription payload read timeout".into())
+                })?
                 .map_err(|e| MeshTransportError::Io(e.to_string()))?;
             let payload = &buf[..size];
             if subject.ends_with(".catchup") {
@@ -311,12 +305,12 @@ async fn handle_nats_subscription_line(
                                     continue;
                                 }
                                 let cmd = format!("PUB {reply} {}\r\n", bytes.len());
-                                if writer.write_all(cmd.as_bytes()).await.is_ok()
-                                    && writer.write_all(&bytes).await.is_ok()
-                                    && writer.write_all(b"\r\n").await.is_ok()
-                                {
-                                    let _ = writer.flush().await;
-                                }
+                                write_nats_timed(
+                                    writer,
+                                    &[cmd.as_bytes(), &bytes, b"\r\n"],
+                                    "catchup reply",
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -353,9 +347,11 @@ async fn handle_nats_subscription_line(
                 return Err(MeshTransportError::FrameTooLarge(total_len));
             }
             let mut buf = vec![0u8; wire_len];
-            reader
-                .read_exact(&mut buf)
+            tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_exact(&mut buf))
                 .await
+                .map_err(|_| {
+                    MeshTransportError::Io("NATS subscription payload read timeout".into())
+                })?
                 .map_err(|e| MeshTransportError::Io(e.to_string()))?;
             let _ = deliver_validated_nats_frame(
                 tx,
@@ -536,13 +532,7 @@ impl MeshTransport for NatsMeshTransport {
             return Err(MeshTransportError::FrameTooLarge(payload.len()));
         }
 
-        let mut stream =
-            tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&endpoint))
-                .await
-                .map_err(|_| MeshTransportError::Io(format!("NATS connect timeout to {endpoint}")))?
-                .map_err(|e| {
-                    MeshTransportError::Io(format!("NATS connect failed to {endpoint}: {e}"))
-                })?;
+        let mut conn = nats_connect(&endpoint, None).await?;
 
         let headers = format!(
             "NATS/1.0\r\nNats-Msg-Id: {}:{}\r\n\r\n",
@@ -550,36 +540,24 @@ impl MeshTransport for NatsMeshTransport {
         );
         let hdr_len = headers.len();
         let total_len = hdr_len + payload.len();
-        let cmd = format!(
-            "CONNECT {{\"verbose\":false,\"pedantic\":false,\"headers\":true,\"protocol\":1}}\r\nHPUB {subject} {hdr_len} {total_len}\r\n"
-        );
+        let cmd = format!("HPUB {subject} {hdr_len} {total_len}\r\n");
 
-        stream
-            .write_all(cmd.as_bytes())
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        stream
-            .write_all(headers.as_bytes())
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        stream
-            .write_all(&payload)
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        stream
-            .write_all(b"\r\nPING\r\n")
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        write_nats_timed(
+            &mut conn.writer,
+            &[
+                cmd.as_bytes(),
+                headers.as_bytes(),
+                &payload,
+                b"\r\nPING\r\n",
+            ],
+            "publish",
+        )
+        .await?;
 
-        let mut reader = BufReader::new(stream);
         let mut line = String::new();
         loop {
             line.clear();
-            let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            let n = tokio::time::timeout(NATS_OP_TIMEOUT, conn.reader.read_line(&mut line))
                 .await
                 .map_err(|_| MeshTransportError::Io("NATS publish ACK timeout".into()))?
                 .map_err(|e| MeshTransportError::Io(e.to_string()))?;
@@ -588,12 +566,23 @@ impl MeshTransport for NatsMeshTransport {
                     "NATS broker closed connection before PONG".into(),
                 ));
             }
-            if line.starts_with("-ERR") {
-                return Err(MeshTransportError::Auth(line.trim().to_string()));
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.starts_with("-ERR") {
+                return Err(MeshTransportError::Auth(trimmed.to_string()));
             }
-            if line.starts_with("PONG") {
+            if trimmed == "PING" {
+                write_nats_timed(&mut conn.writer, &[b"PONG\r\n"], "publish pong").await?;
+                continue;
+            }
+            if trimmed == "PONG" {
                 break;
             }
+            if trimmed.starts_with("INFO") || trimmed == "+OK" {
+                continue;
+            }
+            return Err(MeshTransportError::Io(format!(
+                "unexpected NATS publish response line from {endpoint}: {trimmed}"
+            )));
         }
 
         // WAL ownership belongs to MeshReactor::publish_payload, which appends
@@ -612,14 +601,12 @@ impl MeshTransport for NatsMeshTransport {
         // 2. Verify TCP + CONNECT + PING->PONG.
         let mut conn = nats_connect(&endpoint, None).await?;
         // 3. Subscribe and ask for an explicit PONG confirmation.
-        conn.writer
-            .write_all(b"SUB neuromesh.> 1\r\nPING\r\n")
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        write_nats_timed(
+            &mut conn.writer,
+            &[b"SUB neuromesh.> 1\r\nPING\r\n"],
+            "subscribe",
+        )
+        .await?;
 
         let tx = self.inbound_tx.clone();
         let peers_connected = self.peers_connected.clone();
@@ -684,16 +671,42 @@ impl MeshTransport for NatsMeshTransport {
         let mut writer = conn.writer;
         tokio::spawn(async move {
             let mut line = String::new();
+            let mut awaiting_pong = false;
             loop {
                 line.clear();
-                let n = match reader.read_line(&mut line).await {
-                    Ok(n) => n,
-                    Err(_) => break,
+                let wait = if awaiting_pong {
+                    NATS_OP_TIMEOUT
+                } else {
+                    NATS_SUB_KEEPALIVE_INTERVAL
+                };
+                let n = match tokio::time::timeout(wait, reader.read_line(&mut line)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => n,
+                    Err(_) => {
+                        if awaiting_pong {
+                            break;
+                        }
+                        if write_nats_timed(&mut writer, &[b"PING\r\n"], "keepalive ping")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        awaiting_pong = true;
+                        continue;
+                    }
                 };
                 if n == 0 {
                     break;
                 }
                 let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                if trimmed == "PONG" {
+                    awaiting_pong = false;
+                    continue;
+                }
+                if trimmed.starts_with("-ERR") {
+                    break;
+                }
                 match handle_nats_subscription_line(
                     &trimmed,
                     &mut reader,
@@ -704,7 +717,9 @@ impl MeshTransport for NatsMeshTransport {
                 )
                 .await
                 {
-                    Ok(true) | Ok(false) => {}
+                    Ok(true) | Ok(false) => {
+                        awaiting_pong = false;
+                    }
                     Err(_) => break,
                 }
             }
@@ -740,22 +755,12 @@ impl MeshTransport for NatsMeshTransport {
             "PUB {catchup_subject} {reply_subject} {}\r\n",
             hello_payload.len()
         );
-        conn.writer
-            .write_all(cmd.as_bytes())
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(&hello_payload)
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(b"\r\n")
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        write_nats_timed(
+            &mut conn.writer,
+            &[cmd.as_bytes(), &hello_payload, b"\r\n"],
+            "catchup",
+        )
+        .await?;
 
         // Union local outbox replay with whatever peers answer. Dedup on
         // (origin_node_id, seq); order by (lamport_ts, seq) so the reactor
@@ -819,22 +824,12 @@ impl MeshTransport for NatsMeshTransport {
             serde_json::to_vec(&get_request).map_err(|e| MeshTransportError::Io(e.to_string()))?;
         let get_reply = format!("{inbox_prefix}.get");
         let get_cmd = format!("PUB {get_subject} {get_reply} {}\r\n", get_payload.len());
-        conn.writer
-            .write_all(get_cmd.as_bytes())
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(&get_payload)
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(b"\r\n")
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        write_nats_timed(
+            &mut conn.writer,
+            &[get_cmd.as_bytes(), &get_payload, b"\r\n"],
+            "lease get",
+        )
+        .await?;
         let get_msg = read_nats_message(&mut conn, NATS_OP_TIMEOUT).await?;
         if get_msg.subject != get_reply {
             return Err(MeshTransportError::Io(format!(
@@ -877,7 +872,9 @@ impl MeshTransport for NatsMeshTransport {
 
         // 2. Deterministic arbitration — non-displacing parity with
         //    P2pMeshTransport::acquire_or_renew_lease: never displace a
-        //    different unexpired holder regardless of tiebreak.
+        //    different unexpired holder regardless of tiebreak, and never
+        //    regress the same-holder `(expires_at_ms, lamport_ts)` frontier
+        //    with a stale/equal renewal (no CAS publish).
         if let Some(existing) = &existing {
             let expired = existing.expires_at_ms <= now_ms;
             let same_holder = existing.holder_node_id == lease.holder_node_id;
@@ -888,6 +885,18 @@ impl MeshTransport for NatsMeshTransport {
                     .map_err(|_| MeshTransportError::Io("leases lock poisoned".into()))?;
                 table.insert(lease.task_id.clone(), existing.clone());
                 return Ok(LeaseVerdict::HeldByPeer(existing.clone()));
+            }
+            if !expired
+                && same_holder
+                && (existing.expires_at_ms, existing.lamport_ts)
+                    >= (lease.expires_at_ms, lease.lamport_ts)
+            {
+                let mut table = self
+                    .leases
+                    .lock()
+                    .map_err(|_| MeshTransportError::Io("leases lock poisoned".into()))?;
+                table.insert(lease.task_id.clone(), existing.clone());
+                return Ok(LeaseVerdict::Acquired(existing.clone()));
             }
         }
 
@@ -906,26 +915,17 @@ impl MeshTransport for NatsMeshTransport {
             cas_headers.len(),
             cas_headers.len() + lease_payload.len()
         );
-        conn.writer
-            .write_all(cas_cmd.as_bytes())
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(cas_headers.as_bytes())
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(&lease_payload)
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .write_all(b"\r\n")
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        conn.writer
-            .flush()
-            .await
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        write_nats_timed(
+            &mut conn.writer,
+            &[
+                cas_cmd.as_bytes(),
+                cas_headers.as_bytes(),
+                &lease_payload,
+                b"\r\n",
+            ],
+            "lease cas",
+        )
+        .await?;
         let ack = read_nats_message(&mut conn, NATS_OP_TIMEOUT).await?;
         if ack.subject != cas_reply {
             return Err(MeshTransportError::Io(format!(
@@ -1432,11 +1432,71 @@ mod tests {
             transport.acquire_or_renew_lease(&lease_a, now).await,
             Ok(LeaseVerdict::Acquired(_))
         ));
-        // Same holder renews in place.
-        assert!(matches!(
-            transport.acquire_or_renew_lease(&lease_a, now).await,
-            Ok(LeaseVerdict::Acquired(_))
-        ));
+        {
+            let guard = broker.kv.lock().await;
+            let (seq, _) = guard
+                .get("$KV.NEUROMESH_LEASES.task-lease-1")
+                .expect("lease row exists");
+            assert_eq!(*seq, 1, "fresh acquire must advance to seq 1");
+        }
+        // Equal same-holder renewal is a no-op: no CAS publish, seq stays 1.
+        match transport.acquire_or_renew_lease(&lease_a, now).await {
+            Ok(LeaseVerdict::Acquired(held)) => assert_eq!(held, lease_a),
+            other => panic!("expected Acquired(lease_a), got {other:?}"),
+        }
+        {
+            let guard = broker.kv.lock().await;
+            let (seq, _) = guard
+                .get("$KV.NEUROMESH_LEASES.task-lease-1")
+                .expect("lease row exists");
+            assert_eq!(*seq, 1, "equal renewal must not publish (seq stays 1)");
+        }
+        // Strictly newer same-holder renewal acquires (seq == 2).
+        let lease_a_renewed = TaskLease {
+            task_id: "task-lease-1".into(),
+            holder_node_id: "did:key:zBBB".into(),
+            session_id: "ses-a".into(),
+            lamport_ts: 2,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_200_000,
+        };
+        match transport
+            .acquire_or_renew_lease(&lease_a_renewed, now)
+            .await
+        {
+            Ok(LeaseVerdict::Acquired(held)) => assert_eq!(held, lease_a_renewed),
+            other => panic!("expected Acquired(renewed), got {other:?}"),
+        }
+        {
+            let guard = broker.kv.lock().await;
+            let (seq, _) = guard
+                .get("$KV.NEUROMESH_LEASES.task-lease-1")
+                .expect("lease row exists");
+            assert_eq!(*seq, 2, "stronger renewal must advance to seq 2");
+        }
+        // Delayed stale same-holder renewal never regresses the frontier:
+        // returns the frontier lease without a KV write (seq stays 2).
+        let lease_a_stale = TaskLease {
+            task_id: "task-lease-1".into(),
+            holder_node_id: "did:key:zBBB".into(),
+            session_id: "ses-a".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 1_900_000,
+        };
+        match transport.acquire_or_renew_lease(&lease_a_stale, now).await {
+            Ok(LeaseVerdict::Acquired(held)) => assert_eq!(held, lease_a_renewed),
+            other => panic!("expected Acquired(frontier), got {other:?}"),
+        }
+        {
+            let guard = broker.kv.lock().await;
+            let (seq, data) = guard
+                .get("$KV.NEUROMESH_LEASES.task-lease-1")
+                .expect("lease row exists");
+            assert_eq!(*seq, 2, "stale renewal must not publish (seq stays 2)");
+            let row: TaskLease = serde_json::from_slice(data).unwrap();
+            assert_eq!(row, lease_a_renewed);
+        }
         // Live peer lease with a weaker (lamport, holder) tiebreak loses and
         // sees the exact held lease, mirroring the p2p predicate.
         let lease_c = TaskLease {
@@ -1448,7 +1508,7 @@ mod tests {
             expires_at_ms: 2_000_000,
         };
         match transport.acquire_or_renew_lease(&lease_c, now).await {
-            Ok(LeaseVerdict::HeldByPeer(held)) => assert_eq!(held, lease_a),
+            Ok(LeaseVerdict::HeldByPeer(held)) => assert_eq!(held, lease_a_renewed),
             other => panic!("expected HeldByPeer, got {other:?}"),
         }
         // A deterministically stronger tiebreak does NOT displace a live
@@ -1462,7 +1522,7 @@ mod tests {
             expires_at_ms: 2_500_000,
         };
         match transport.acquire_or_renew_lease(&lease_d, now).await {
-            Ok(LeaseVerdict::HeldByPeer(held)) => assert_eq!(held, lease_a),
+            Ok(LeaseVerdict::HeldByPeer(held)) => assert_eq!(held, lease_a_renewed),
             other => panic!("expected HeldByPeer, got {other:?}"),
         }
         // An expired lease is fair game for any claimant.
@@ -1484,7 +1544,7 @@ mod tests {
             let (seq, data) = guard
                 .get("$KV.NEUROMESH_LEASES.task-lease-1")
                 .expect("lease row exists");
-            assert!(*seq >= 3, "CAS must have advanced the stream sequence");
+            assert_eq!(*seq, 3, "CAS must have advanced the stream sequence");
             let row: TaskLease = serde_json::from_slice(data).unwrap();
             assert_eq!(row, lease_g);
         }
@@ -1637,6 +1697,10 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                let _ = stream.flush().await;
+                let mut drain = [0u8; 256];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut drain)).await;
             }
         });
         let outbox = Arc::new(Outbox::open(&tmp.path().join("http.outbox")).unwrap());
@@ -2020,5 +2084,202 @@ mod tests {
         let caught3 = transport_c.request_catchup(hello3).await.unwrap();
         assert_eq!(caught3.len(), 1);
         assert_eq!(caught3[0].seq, 7);
+    }
+
+    #[tokio::test]
+    async fn nats_publish_rejects_non_nats_and_answers_server_ping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pkey, did, _) = generate_keypair().unwrap();
+        let mut frame = MeshFrame {
+            mesh_id: "m-nats-pub".into(),
+            epoch: 1,
+            origin_node_id: did.clone(),
+            seq: 1,
+            lamport_ts: 1,
+            timestamp_ms: 1_700_000_000_000,
+            namespace: "ns".into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::SyncHello(SyncHello {
+                node_id: did.clone(),
+                mesh_id: "m-nats-pub".into(),
+                epoch: 1,
+                peer_cursors: BTreeMap::new(),
+                endpoint: None,
+            }),
+            signature: String::new(),
+        };
+        frame.sign_frame(&pkey).unwrap();
+
+        // (a) Non-NATS HTTP listener fails closed during the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                let _ = stream.flush().await;
+                let mut drain = [0u8; 256];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut drain)).await;
+            }
+        });
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("pub-http.outbox")).unwrap());
+        let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+        let err = transport.publish(&frame).await.unwrap_err();
+        assert!(
+            matches!(err, MeshTransportError::Io(ref msg) if msg.contains("unexpected NATS handshake line")),
+            "publish to HTTP must fail closed with handshake error, got {err:?}"
+        );
+
+        // (b) Broker answers handshake PING->PONG, reads HPUB + client PING,
+        // sends a server PING, waits for client PONG, then sends PONG.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut w) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let _ = w.write_all(b"INFO {\"server_id\":\"pingpong\"}\r\n").await;
+                let _ = w.flush().await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    if line.trim_end_matches(&['\r', '\n'][..]) == "PING" {
+                        let _ = w.write_all(b"PONG\r\n").await;
+                        let _ = w.flush().await;
+                        break;
+                    }
+                }
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                let Some(rest) = trimmed.strip_prefix("HPUB ") else {
+                    return;
+                };
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() != 3 {
+                    return;
+                }
+                let hdr_len: usize = parts[1].parse().unwrap_or(0);
+                let total_len: usize = parts[2].parse().unwrap_or(0);
+                if total_len < hdr_len {
+                    return;
+                }
+                let mut buf = vec![0u8; total_len + 2];
+                if reader.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    return;
+                };
+                if n == 0 || line.trim_end_matches(&['\r', '\n'][..]) != "PING" {
+                    return;
+                }
+                let _ = w.write_all(b"PING\r\n").await;
+                let _ = w.flush().await;
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    return;
+                };
+                if n == 0 || line.trim_end_matches(&['\r', '\n'][..]) != "PONG" {
+                    return;
+                }
+                let _ = w.write_all(b"PONG\r\n").await;
+                let _ = w.flush().await;
+            }
+        });
+        let outbox2 = Arc::new(Outbox::open(&tmp.path().join("pub-ping.outbox")).unwrap());
+        let transport2 = NatsMeshTransport::new(format!("nats://{addr}"), outbox2);
+        let receipt = transport2.publish(&frame).await.unwrap();
+        assert_eq!(receipt.delivered_peers, 1);
+        assert!(!receipt.queued_in_wal);
+    }
+
+    #[tokio::test]
+    async fn nats_read_message_times_out_on_stalled_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut w) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let _ = w.write_all(b"INFO {\"server_id\":\"stall\"}\r\n").await;
+                let _ = w.flush().await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    if line.trim_end_matches(&['\r', '\n'][..]) == "PING" {
+                        let _ = w.write_all(b"PONG\r\n").await;
+                        let _ = w.flush().await;
+                        break;
+                    }
+                }
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                let Some(rest) = trimmed.strip_prefix("PUB ") else {
+                    return;
+                };
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() != 3 {
+                    return;
+                }
+                let reply = parts[1].to_string();
+                let len: usize = parts[2].parse().unwrap_or(0);
+                let mut buf = vec![0u8; len + 2];
+                if reader.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                let _ = w
+                    .write_all(format!("MSG {reply} 1 100\r\n").as_bytes())
+                    .await;
+                let _ = w.flush().await;
+                let _ = w.write_all(b"partial").await;
+                let _ = w.flush().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("stall.outbox")).unwrap());
+        let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+        let lease = TaskLease {
+            task_id: "task-stall".into(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.acquire_or_renew_lease(&lease, 1_500_000),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Err(MeshTransportError::Io(ref msg))) if msg.contains("timeout")),
+            "stalled payload must fail closed with timeout Io error, got {outcome:?}"
+        );
     }
 }
