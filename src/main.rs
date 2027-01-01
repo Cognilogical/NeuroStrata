@@ -4202,18 +4202,48 @@ fn train_lock_for(version: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn ensure_learn_train_not_paused(root: &std::path::Path) -> anyhow::Result<()> {
+    let status = crate::learning::control::load_status(root);
+    if status.pending_reason.as_deref() == Some("paused") {
+        return Err(anyhow::anyhow!(
+            "learn train paused: training refused while learning control is paused at {}; resume to continue",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn mirror_candidate_bundle_to_serving(
+    candidate_dir: &std::path::Path,
+    serve_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(serve_dir)?;
+    for fname in [
+        "model.onnx",
+        "manifest.json",
+        "calibration.json",
+        "tokenizer.json",
+    ] {
+        let src = candidate_dir.join(fname);
+        let dst = serve_dir.join(fname);
+        std::fs::copy(&src, &dst).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to copy {} from {} to serving location {}: {}",
+                fname,
+                src.display(),
+                dst.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Build the dedup dataset, train a candidate, evaluate it fail-closed, and
 /// promote it when the real eval report carries numeric metrics.
 async fn run_learn_train(version: &str) -> anyhow::Result<()> {
-    // Pause check: refuse if a pause file exists at the learning root.
     let root = crate::learning::control::default_learning_dir();
-    let pause_path = root.join(".pause");
-    if pause_path.exists() {
-        return Err(anyhow::anyhow!(
-            "learn train paused: {} exists; remove it to resume",
-            pause_path.display()
-        ));
-    }
+    ensure_learn_train_not_paused(&root)?;
 
     // Normalize once at the boundary: the serving provider trims the manifest
     // identity and promotion persists this exact string for the gating
@@ -4230,7 +4260,6 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     let mgr = crate::judgment::laya_onnx::LearningRuntimeManager::new(paths.clone());
     let rt_state = mgr.ensure_ready().await;
     let runtime = std::sync::Arc::new(mgr.runtime()?);
-    let model_cache = runtime.model_cache.clone();
     let trainer = crate::learning::trainer::Trainer::new(runtime);
 
     let mut job_state = trainer.transition(
@@ -4253,8 +4282,8 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
         crate::learning::trainer::TrainingJobState::ProxyShadow,
     )?;
 
-    // The builtin train path writes under runtime model_cache, not LearningPaths.
-    let candidate_dir = model_cache.join("candidates").join(&version);
+    // The builtin train path writes under `<root>/.cache/laya/candidates/<version>`.
+    let candidate_dir = paths.candidate_dir(&version)?;
     let eval_path = candidate_dir.join("eval_report.json");
     let eval_raw = std::fs::read_to_string(&eval_path).map_err(|_| {
         anyhow::anyhow!(
@@ -4282,9 +4311,8 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     // Refuse zero-data synthetic promotion: require real training rows,
     // DatasetCalibrated tier, and a held-out evaluation partition.
     let train_rows = dataset_report.train_rows;
-    let cand_bundle = paths.root_dir().join("candidates").join(&version);
     let manifest_text =
-        std::fs::read_to_string(cand_bundle.join("manifest.json")).map_err(|e| {
+        std::fs::read_to_string(candidate_dir.join("manifest.json")).map_err(|e| {
             anyhow::anyhow!("Cannot read bundle manifest for calibration_tier check: {e}")
         })?;
     let manifest_val: serde_json::Value = serde_json::from_str(&manifest_text)
@@ -4342,19 +4370,7 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
     // Copy all 4 bundle files (model.onnx, manifest.json, calibration.json, tokenizer.json) with error propagation.
     let serve_dir = paths.root_dir().join("artifacts").join("laya-bundle");
-    std::fs::create_dir_all(&serve_dir)?;
-    let bundle_files = [
-        "model.onnx",
-        "manifest.json",
-        "calibration.json",
-        "tokenizer.json",
-    ];
-    for fname in bundle_files {
-        let src = cand_bundle.join(fname);
-        let dst = serve_dir.join(fname);
-        std::fs::copy(&src, &dst)
-            .map_err(|e| anyhow::anyhow!("failed to copy {} to serving location: {}", fname, e))?;
-    }
+    mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir)?;
 
     println!(
         "{}",
@@ -4753,6 +4769,71 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learn_train_pause_guard_refuses_paused_and_allows_resumed() {
+        use crate::learning::control::{
+            apply_control_at, LearningControlAction, LearningControlRequest,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(ensure_learn_train_not_paused(root).is_ok());
+
+        let pause = LearningControlRequest {
+            action: LearningControlAction::Pause,
+            purge_observations: false,
+        };
+        apply_control_at(root, &pause).expect("pause control");
+        let err = ensure_learn_train_not_paused(root)
+            .expect_err("paused learning control must refuse train");
+        assert!(err.to_string().contains("paused"), "{err}");
+
+        let resume = LearningControlRequest {
+            action: LearningControlAction::Resume,
+            purge_observations: false,
+        };
+        apply_control_at(root, &resume).expect("resume control");
+        ensure_learn_train_not_paused(root).expect("resumed learning control must allow train");
+    }
+
+    #[test]
+    fn mirror_candidate_bundle_copies_all_four_files_and_errors_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let paths = crate::judgment::laya_onnx::LearningPaths::new(root.to_path_buf());
+        let version = "v9.0.0".to_string();
+        let candidate_dir = paths.candidate_dir(&version).expect("candidate dir");
+        assert_eq!(
+            candidate_dir,
+            root.join(".cache")
+                .join("laya")
+                .join("candidates")
+                .join(&version)
+        );
+        std::fs::create_dir_all(&candidate_dir).unwrap();
+        let names = [
+            "model.onnx",
+            "manifest.json",
+            "calibration.json",
+            "tokenizer.json",
+        ];
+        for name in names {
+            std::fs::write(candidate_dir.join(name), format!("bytes-of-{name}")).unwrap();
+        }
+        let serve_dir = root.join("artifacts").join("laya-bundle");
+        mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir).unwrap();
+        for name in names {
+            assert_eq!(
+                std::fs::read_to_string(serve_dir.join(name)).unwrap(),
+                format!("bytes-of-{name}")
+            );
+        }
+
+        std::fs::remove_file(candidate_dir.join("tokenizer.json")).unwrap();
+        let err = mirror_candidate_bundle_to_serving(&candidate_dir, &serve_dir)
+            .expect_err("missing bundle file must propagate an error");
+        assert!(err.to_string().contains("tokenizer.json"), "{err}");
+    }
 
     #[test]
     fn task_gate_looks_for_the_manifest_at_the_repo_root_only_with_rev() {

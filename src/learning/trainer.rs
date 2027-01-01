@@ -400,6 +400,55 @@ pub struct Trainer {
     runtime: Arc<LocalTrainingRuntime>,
 }
 
+fn calibration_row_key(example: &([f32; 6], bool)) -> ([u32; 6], bool) {
+    let mut bits = [0u32; 6];
+    for (slot, value) in bits.iter_mut().zip(example.0.iter()) {
+        *slot = value.to_bits();
+    }
+    (bits, example.1)
+}
+
+fn filter_overlapping_calibration(
+    train: &[([f32; 6], bool)],
+    cal: Vec<([f32; 6], bool)>,
+) -> Vec<([f32; 6], bool)> {
+    let mut remaining: std::collections::HashMap<([u32; 6], bool), usize> =
+        std::collections::HashMap::new();
+    for row in train {
+        *remaining.entry(calibration_row_key(row)).or_insert(0) += 1;
+    }
+    cal.into_iter()
+        .filter(|row| match remaining.get_mut(&calibration_row_key(row)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+type FeatureExample = ([f32; 6], bool);
+type CalibrationSplit = (Vec<FeatureExample>, Vec<FeatureExample>);
+
+fn split_disjoint_calibration(
+    effective_examples: &[FeatureExample],
+    version: &str,
+) -> CalibrationSplit {
+    let len = effective_examples.len();
+    let split = ((len * 4) / 5).clamp(1, len.saturating_sub(1));
+    let mut shuffled = effective_examples.to_vec();
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    version.hash(&mut hasher);
+    let seed = hasher.finish();
+    for i in (1..len).rev() {
+        let j = (seed as usize).wrapping_add(i) % (i + 1);
+        shuffled.swap(i, j);
+    }
+    (shuffled[..split].to_vec(), shuffled[split..].to_vec())
+}
+
 impl Trainer {
     pub fn new(runtime: Arc<LocalTrainingRuntime>) -> Self {
         Self { runtime }
@@ -471,16 +520,7 @@ impl Trainer {
             let mut training_examples = read_training_examples(&train_jsonl);
             if training_examples.is_empty() {
                 if let Some(dir) = &dataset_dir {
-                    // Gold-adjudicated pairs first; fall back to the proxy
-                    // calibration/train partitions when gold files are empty.
-                    for fallback_file in
-                        ["gold_calibration.jsonl", "calibration.jsonl", "train.jsonl"]
-                    {
-                        training_examples = read_training_examples(&dir.join(fallback_file));
-                        if !training_examples.is_empty() {
-                            break;
-                        }
-                    }
+                    training_examples = read_training_examples(&dir.join("train.jsonl"));
                 }
             }
             let from_dataset = !training_examples.is_empty();
@@ -570,28 +610,54 @@ impl Trainer {
                 ]
             };
 
-            // Disjoint calibration split: when we have enough real examples,
-            // split into training (80%) and calibration (20%) sets to prevent
-            // temperature overfitting on the training data. For proxy data or
-            // small datasets, fall back to using all examples for both.
-            let (train_examples, cal_examples) =
-                if from_dataset && training_uses_real_features && effective_examples.len() >= 20 {
-                    let split = (effective_examples.len() * 4) / 5; // 80/20 split
-                    let mut shuffled = effective_examples.clone();
-                    // Deterministic shuffle using a fixed seed based on version
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    version.hash(&mut hasher);
-                    let seed = hasher.finish();
-                    // Simple Fisher-Yates with deterministic seed
-                    for i in (1..shuffled.len()).rev() {
-                        let j = (seed as usize + i) % (i + 1);
-                        shuffled.swap(i, j);
-                    }
-                    (shuffled[..split].to_vec(), shuffled[split..].to_vec())
+            // Calibration split: prefer an explicit calibration partition,
+            // otherwise use a deterministic disjoint holdout for real datasets
+            // with at least 4 examples. Proxy data or tiny datasets fall back to
+            // using all examples for both.
+            let explicit_calibration: Option<Vec<([f32; 6], bool)>> =
+                if from_dataset && training_uses_real_features {
+                    dataset_dir.as_ref().and_then(|dir| {
+                        for filename in ["gold_calibration.jsonl", "calibration.jsonl"] {
+                            let path = dir.join(filename);
+                            if !path.exists() {
+                                continue;
+                            }
+                            let rows: Vec<([f32; 6], bool)> = read_training_examples(&path)
+                                .into_iter()
+                                .filter(|ex| ex.has_real_features())
+                                .map(|ex| (example_to_features(&ex), ex.label))
+                                .collect();
+                            if !rows.is_empty() {
+                                return Some(rows);
+                            }
+                        }
+                        None
+                    })
                 } else {
-                    (effective_examples.clone(), effective_examples.clone())
+                    None
                 };
+            let (train_examples, cal_examples) = match explicit_calibration {
+                Some(explicit) => {
+                    let disjoint = filter_overlapping_calibration(&effective_examples, explicit);
+                    if !disjoint.is_empty() {
+                        (effective_examples.clone(), disjoint)
+                    } else if from_dataset
+                        && training_uses_real_features
+                        && effective_examples.len() >= 4
+                    {
+                        split_disjoint_calibration(&effective_examples, version)
+                    } else {
+                        (effective_examples.clone(), effective_examples.clone())
+                    }
+                }
+                None if from_dataset
+                    && training_uses_real_features
+                    && effective_examples.len() >= 4 =>
+                {
+                    split_disjoint_calibration(&effective_examples, version)
+                }
+                None => (effective_examples.clone(), effective_examples.clone()),
+            };
 
             // Real deterministic logistic fit over the training split only.
             let model = fit_logistic_regression(&train_examples, 200, 0.1, 1e-3);
@@ -1043,6 +1109,43 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(tmp_dir.path().join("candidates/v0.0.0/manifest.json"))
                 .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["calibration_tier"], "ProxyInternal");
+    }
+
+    #[test]
+    fn disjoint_calibration_split_keeps_train_and_calibration_rows_disjoint() {
+        let rows: Vec<([f32; 6], bool)> =
+            (0..8).map(|i| ([i as f32 / 10.0; 6], i % 2 == 0)).collect();
+        let (train, cal) = split_disjoint_calibration(&rows, "v1.0.0");
+        assert_eq!(train.len(), 6);
+        assert_eq!(cal.len(), 2);
+        let train_keys: std::collections::HashSet<_> =
+            train.iter().map(calibration_row_key).collect();
+        let cal_keys: std::collections::HashSet<_> = cal.iter().map(calibration_row_key).collect();
+        assert!(
+            train_keys.is_disjoint(&cal_keys),
+            "calibration rows must not overlap training rows"
+        );
+        let (train_again, cal_again) = split_disjoint_calibration(&rows, "v1.0.0");
+        assert_eq!(train, train_again);
+        assert_eq!(cal, cal_again);
+    }
+
+    #[tokio::test]
+    async fn zero_data_proxy_candidate_stays_proxy_internal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v10.0.0".to_string()).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v10.0.0/manifest.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(manifest["calibration_tier"], "ProxyInternal");
