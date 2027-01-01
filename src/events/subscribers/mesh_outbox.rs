@@ -313,13 +313,20 @@ impl MemorySubscriber for MeshOutbox {
         Ok(())
     }
 
-    fn refresh_mesh_binding(&self, binding: crate::events::MeshCapture, outbox_dir: &Path) {
-        if let Err(err) = self.rebind(outbox_dir, binding.epoch, binding.mesh_id) {
-            tracing::warn!(
-                "mesh outbox rebind to {} failed: {err}; captures stay on the previous binding",
-                outbox_dir.display()
-            );
-        }
+    fn refresh_mesh_binding(
+        &self,
+        binding: crate::events::MeshCapture,
+        outbox_dir: &Path,
+    ) -> Result<(), String> {
+        self.rebind(outbox_dir, binding.epoch, binding.mesh_id)
+            .map_err(|err| {
+                let msg = format!(
+                    "mesh outbox rebind to {} failed: {err}",
+                    outbox_dir.display()
+                );
+                tracing::warn!("{msg}; captures stay on the previous binding");
+                msg
+            })
     }
 }
 
@@ -344,6 +351,7 @@ impl MeshOutbox {
     /// Build one outbox entry from a captured payload. Non-shareable types
     /// collapse to `None` (a no-op, not an error); the worker still re-checks
     /// the type as a second line of defence.
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         &self,
         op: &str,
@@ -1347,7 +1355,7 @@ impl MeshOutbox {
                     bus_seq: None,
                     bus_key: None,
                 };
-                outbox.append(&entry).map_err(|e| format!("{}", e))?;
+                outbox.append(&entry).map_err(|e| e.to_string())?;
                 re_emitted += 1;
             }
         }

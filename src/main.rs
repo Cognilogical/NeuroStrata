@@ -14918,7 +14918,8 @@ async fn run() -> anyhow::Result<()> {
                 if json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                        serde_json::to_string_pretty(&report)
+                            .context("failed to serialize CLI JSON output")?
                     );
                 } else if report.passed {
                     println!(
@@ -14963,7 +14964,8 @@ async fn run() -> anyhow::Result<()> {
                         });
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            serde_json::to_string_pretty(&payload)
+                                .context("failed to serialize CLI JSON output")?
                         );
                     }
                     WorkflowCommands::Transitions { json: _ } => {
@@ -14978,7 +14980,8 @@ async fn run() -> anyhow::Result<()> {
                         });
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            serde_json::to_string_pretty(&payload)
+                                .context("failed to serialize CLI JSON output")?
                         );
                     }
                     WorkflowCommands::Install { root, json: _ } => {

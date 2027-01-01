@@ -1362,6 +1362,30 @@ async fn mesh_drain_loop(
     }
 }
 
+fn try_rebind_mesh(
+    bus: &ThalamicBus,
+    bound: &mut Option<(uuid::Uuid, u32)>,
+    mesh_id: uuid::Uuid,
+    epoch: u32,
+    outbox_dir: &std::path::Path,
+) {
+    let capture = crate::events::MeshCapture { mesh_id, epoch };
+    match bus.refresh_mesh_subscriber(capture, outbox_dir) {
+        Ok(()) => {
+            bus.set_mesh_binding(capture);
+            *bound = Some((mesh_id, epoch));
+        }
+        Err(e) => {
+            tracing::warn!(
+                mesh_id = %mesh_id,
+                epoch,
+                outbox = %outbox_dir.display(),
+                "mesh subscriber rebind failed; keeping previous binding for retry: {e}"
+            );
+        }
+    }
+}
+
 /// One drain of the served project's mesh. Re-resolves the pointer each tick
 /// so a leave/rejoin during a session is picked up; every failure is a logged
 /// no-op, never a daemon crash.
@@ -1386,10 +1410,8 @@ async fn drain_mesh_once(
             let epoch = MeshStorage::open(&dir).map(|m| m.manifest().epoch).ok();
             if let Some(epoch) = epoch {
                 if bound.as_ref() != Some(&(mesh_id, epoch)) {
-                    let capture = crate::events::MeshCapture { mesh_id, epoch };
-                    bus.set_mesh_binding(capture);
-                    bus.refresh_mesh_subscriber(capture, &outbox_dir_for(&dir));
-                    *bound = Some((mesh_id, epoch));
+                    let outbox_dir = outbox_dir_for(&dir);
+                    try_rebind_mesh(bus.as_ref(), bound, mesh_id, epoch, &outbox_dir);
                 }
             }
             dir
@@ -3580,6 +3602,51 @@ mod tests {
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
         assert_eq!(forwarded, Some("Bearer federated-token"));
+    }
+
+    #[test]
+    fn failed_mesh_rebind_does_not_advance_bus_binding_or_bound() {
+        struct FailingMeshSubscriber;
+        #[async_trait::async_trait]
+        impl crate::events::MemorySubscriber for FailingMeshSubscriber {
+            fn name(&self) -> &'static str {
+                "mesh_outbox"
+            }
+
+            async fn handle(
+                &self,
+                _event: &crate::events::ThalamicPulse,
+                _token: &crate::events::RecursionToken,
+                _ctx: &crate::events::SubscriberContext<'_>,
+            ) -> Result<(), crate::events::SubscriberError> {
+                Ok(())
+            }
+
+            fn refresh_mesh_binding(
+                &self,
+                _binding: crate::events::MeshCapture,
+                _outbox_dir: &std::path::Path,
+            ) -> Result<(), String> {
+                Err("simulated rebind failure".to_string())
+            }
+        }
+
+        let bus = crate::events::ThalamicBus::new(8);
+        bus.register(Box::new(FailingMeshSubscriber));
+
+        let previous = crate::events::MeshCapture {
+            mesh_id: uuid::Uuid::new_v4(),
+            epoch: 1,
+        };
+        bus.set_mesh_binding(previous);
+        let mut bound = Some((previous.mesh_id, previous.epoch));
+
+        let new_mesh_id = uuid::Uuid::new_v4();
+        let outbox_dir = std::path::PathBuf::from("/tmp/does-not-matter");
+        super::try_rebind_mesh(&bus, &mut bound, new_mesh_id, 2, &outbox_dir);
+
+        assert_eq!(bound, Some((previous.mesh_id, previous.epoch)));
+        assert_eq!(bus.mesh_binding(), Some(previous));
     }
 
     /// #748: recovery loop must stay armed after a clean pass so a completion
