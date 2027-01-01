@@ -209,6 +209,7 @@ pub fn handle_synaptic_mesh_command(
                             privkey_cl,
                             outbox,
                             conflicts_dir,
+                            None,
                         )
                         .await;
                     }
@@ -224,6 +225,7 @@ pub fn handle_synaptic_mesh_command(
                     privkey_cl,
                     outbox,
                     conflicts_dir,
+                    None,
                 )
                 .await
             });
@@ -314,6 +316,7 @@ pub fn handle_synaptic_mesh_command(
                             privkey,
                             outbox.clone(),
                             conflicts_dir,
+                            None,
                         )
                         .await?;
                         let cursors = outbox.all_peer_cursors().unwrap_or_default();
@@ -346,6 +349,7 @@ pub fn handle_synaptic_mesh_command(
                     privkey,
                     outbox.clone(),
                     conflicts_dir,
+                    None,
                 )
                 .await?;
                 let mut connected = 0usize;
@@ -418,6 +422,35 @@ pub struct ActiveMeshNode {
     pub transport: std::sync::Arc<dyn super::transport::MeshTransport>,
     pub reactor: std::sync::Arc<super::reactor::MeshReactor>,
     pub outbox: std::sync::Arc<super::outbox::Outbox>,
+    pub invite_token: std::sync::OnceLock<String>,
+    pump: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ActiveMeshNode {
+    /// Stop the node's inbound pump. The listener task exits once the last
+    /// transport handle drops; the node stays in the active map until forgotten.
+    #[allow(dead_code)]
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.pump.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Stop the pump and await its cancellation, so the task drops every
+    /// reactor and store handle before the caller reopens the database.
+    pub async fn stop_and_wait(&self) {
+        let handle = match self.pump.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
 }
 
 fn mesh_runtime() -> &'static tokio::runtime::Runtime {
@@ -447,6 +480,14 @@ pub fn get_active_mesh_node(base_root: &Path) -> Option<std::sync::Arc<ActiveMes
         .lock()
         .ok()
         .and_then(|map| map.get(base_root).cloned())
+}
+
+/// Spawn a future on the dedicated neuromesh runtime.
+pub fn spawn_on_mesh_runtime<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    mesh_runtime().spawn(fut);
 }
 
 fn run_on_mesh_runtime<F, T>(fut: F) -> T
@@ -484,20 +525,68 @@ async fn start_active_mesh_node_with_transport(
     privkey: openssl::pkey::PKey<openssl::pkey::Private>,
     outbox: std::sync::Arc<super::outbox::Outbox>,
     conflicts_dir: PathBuf,
+    store: Option<(
+        std::sync::Arc<dyn crate::traits::VectorStore>,
+        std::sync::Arc<dyn crate::traits::Embedder>,
+    )>,
+) -> Result<std::sync::Arc<ActiveMeshNode>, String> {
+    start_active_mesh_node_with_transport_backend(
+        transport,
+        bind_addr,
+        mesh_id,
+        epoch,
+        did,
+        privkey,
+        outbox,
+        conflicts_dir,
+        store,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_active_mesh_node_with_transport_backend(
+    transport: std::sync::Arc<dyn super::transport::MeshTransport>,
+    bind_addr: std::net::SocketAddr,
+    mesh_id: String,
+    epoch: u64,
+    did: String,
+    privkey: openssl::pkey::PKey<openssl::pkey::Private>,
+    outbox: std::sync::Arc<super::outbox::Outbox>,
+    conflicts_dir: PathBuf,
+    store: Option<(
+        std::sync::Arc<dyn crate::traits::VectorStore>,
+        std::sync::Arc<dyn crate::traits::Embedder>,
+    )>,
 ) -> Result<std::sync::Arc<ActiveMeshNode>, String> {
     let mut rx = transport.subscribe().await.map_err(|e| e.to_string())?;
-    let reactor = std::sync::Arc::new(super::reactor::MeshReactor::new(
-        mesh_id.clone(),
-        epoch,
-        did.clone(),
-        privkey,
-        outbox.clone(),
-        transport.clone(),
-        super::attention::global_attention_filter(),
-        conflicts_dir,
-    ));
+    let attention = super::attention::global_attention_filter();
+    let reactor = std::sync::Arc::new(match store {
+        Some((store, embedder)) => super::reactor::MeshReactor::with_store(
+            mesh_id.clone(),
+            epoch,
+            did.clone(),
+            privkey,
+            outbox.clone(),
+            transport.clone(),
+            attention,
+            conflicts_dir,
+            store,
+            embedder,
+        ),
+        None => super::reactor::MeshReactor::new(
+            mesh_id.clone(),
+            epoch,
+            did.clone(),
+            privkey,
+            outbox.clone(),
+            transport.clone(),
+            attention,
+            conflicts_dir,
+        ),
+    });
     let reactor_loop = reactor.clone();
-    tokio::spawn(async move {
+    let pump = tokio::spawn(async move {
         while let Ok(frame) = rx.recv().await {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let _ = reactor_loop.apply_inbound_frame(frame, now_ms).await;
@@ -511,6 +600,8 @@ async fn start_active_mesh_node_with_transport(
         transport,
         reactor,
         outbox,
+        invite_token: std::sync::OnceLock::new(),
+        pump: std::sync::Mutex::new(Some(pump)),
     }))
 }
 
@@ -524,6 +615,10 @@ async fn start_active_mesh_node(
     privkey: openssl::pkey::PKey<openssl::pkey::Private>,
     outbox: std::sync::Arc<super::outbox::Outbox>,
     conflicts_dir: PathBuf,
+    store: Option<(
+        std::sync::Arc<dyn crate::traits::VectorStore>,
+        std::sync::Arc<dyn crate::traits::Embedder>,
+    )>,
 ) -> Result<std::sync::Arc<ActiveMeshNode>, String> {
     let transport =
         super::p2p::P2pMeshTransport::bind(bind, mesh_id.clone(), epoch, psk, outbox.clone())
@@ -540,6 +635,7 @@ async fn start_active_mesh_node(
         privkey,
         outbox,
         conflicts_dir,
+        store,
     )
     .await
 }
@@ -556,6 +652,10 @@ async fn start_active_mesh_node_via_nats(
     privkey: openssl::pkey::PKey<openssl::pkey::Private>,
     outbox: std::sync::Arc<super::outbox::Outbox>,
     conflicts_dir: PathBuf,
+    store: Option<(
+        std::sync::Arc<dyn crate::traits::VectorStore>,
+        std::sync::Arc<dyn crate::traits::Embedder>,
+    )>,
 ) -> Result<std::sync::Arc<ActiveMeshNode>, String> {
     let transport = std::sync::Arc::new(super::nats::NatsMeshTransport::new(
         nats_url.to_string(),
@@ -573,6 +673,7 @@ async fn start_active_mesh_node_via_nats(
         privkey,
         outbox,
         conflicts_dir,
+        store,
     )
     .await
 }
@@ -602,6 +703,7 @@ pub async fn start_daemon_mesh_up(
         privkey,
         outbox,
         conflicts_dir,
+        None,
     )
     .await
 }
@@ -649,6 +751,7 @@ pub async fn daemon_mesh_join_token(
             privkey,
             outbox.clone(),
             base.join("neuromesh.conflicts"),
+            None,
         )
         .await?;
         let cursors = outbox.all_peer_cursors().unwrap_or_default();
@@ -682,6 +785,7 @@ pub async fn daemon_mesh_join_token(
         privkey,
         outbox.clone(),
         base.join("neuromesh.conflicts"),
+        None,
     )
     .await?;
     let mut connected = 0usize;
@@ -709,6 +813,222 @@ pub async fn daemon_mesh_join_token(
         )
         .await
         .map_err(|e| format!("failed to publish SyncHello handshake: {e}"))?;
+    Ok(node)
+}
+
+/// Daemon entrypoint: start (or return the already-running) real-time
+/// NeuroMesh node rooted at `base_root`, attaching the daemon's store and
+/// embedder so inbound deltas persist. Refuses NATS when the feature is off.
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_mesh_up_at(
+    base_root: &Path,
+    bind: &str,
+    nats_url: Option<&str>,
+    name: &str,
+    mesh_id: String,
+    epoch: u64,
+    node_id: &str,
+    store: Option<(
+        std::sync::Arc<dyn crate::traits::VectorStore>,
+        std::sync::Arc<dyn crate::traits::Embedder>,
+    )>,
+) -> Result<(std::sync::Arc<ActiveMeshNode>, String), String> {
+    if let Some(node) = get_active_mesh_node(base_root) {
+        let token = node.invite_token.get().cloned().unwrap_or_default();
+        return Ok((node, token));
+    }
+    if nats_url.is_some() && !cfg!(feature = "nats-mesh") {
+        return Err("--nats-url requires the nats-mesh feature".to_string());
+    }
+    std::fs::create_dir_all(base_root).map_err(|e| format!("failed to create base root: {e}"))?;
+    let key_path = base_root.join("node_ed25519.pem");
+    let (privkey, did, _) = crate::did::load_or_generate_keypair(&key_path)
+        .map_err(|e| format!("failed to load or generate node keypair: {e}"))?;
+    let mut psk = [0u8; 32];
+    if let Err(e) = openssl::rand::rand_bytes(&mut psk) {
+        return Err(format!("CSPRNG failure generating mesh PSK: {e}"));
+    }
+    let outbox = std::sync::Arc::new(
+        super::outbox::Outbox::open(&base_root.join("neuromesh.outbox"))
+            .map_err(|e| format!("failed to open neuromesh outbox: {e}"))?,
+    );
+    let conflicts_dir = base_root.join("neuromesh.conflicts");
+    let _ = (name, node_id);
+    #[cfg(feature = "nats-mesh")]
+    if let Some(url) = nats_url {
+        let node = start_active_mesh_node_via_nats(
+            url,
+            mesh_id.clone(),
+            epoch,
+            did,
+            privkey,
+            outbox,
+            conflicts_dir,
+            store,
+        )
+        .await?;
+        let token = super::frame::InviteToken::issue(
+            &mesh_id,
+            epoch,
+            &psk,
+            vec![url.to_string()],
+            &node_privkey_for_token(base_root)?,
+        )
+        .and_then(|t| t.encode())
+        .map_err(|e| format!("failed to issue invite token: {e}"))?;
+        let _ = node.invite_token.set(token.clone());
+        register_active_node(base_root, node.clone());
+        return Ok((node, token));
+    }
+    #[cfg(not(feature = "nats-mesh"))]
+    let _ = nats_url;
+    let node = start_active_mesh_node(
+        bind,
+        mesh_id.clone(),
+        epoch,
+        psk,
+        did,
+        privkey,
+        outbox,
+        conflicts_dir,
+        store,
+    )
+    .await?;
+    let token = super::frame::InviteToken::issue(
+        &mesh_id,
+        epoch,
+        &psk,
+        vec![node.bind_addr.to_string()],
+        &node_privkey_for_token(base_root)?,
+    )
+    .and_then(|t| t.encode())
+    .map_err(|e| format!("failed to issue invite token: {e}"))?;
+    let _ = node.invite_token.set(token.clone());
+    register_active_node(base_root, node.clone());
+    Ok((node, token))
+}
+
+fn node_privkey_for_token(
+    base_root: &Path,
+) -> Result<openssl::pkey::PKey<openssl::pkey::Private>, String> {
+    let key_path = base_root.join("node_ed25519.pem");
+    crate::did::load_or_generate_keypair(&key_path)
+        .map(|(k, _, _)| k)
+        .map_err(|e| format!("failed to load node keypair: {e}"))
+}
+
+fn register_active_node(base_root: &Path, node: std::sync::Arc<ActiveMeshNode>) {
+    if let Ok(mut map) = active_mesh_nodes().lock() {
+        map.insert(base_root.to_path_buf(), node);
+    }
+}
+
+/// Drop the retained node for `base_root` from the active map (stops no
+/// transport by itself; callers stop the node first).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn forget_active_mesh_node(base_root: &Path) {
+    if let Ok(mut map) = active_mesh_nodes().lock() {
+        map.remove(base_root);
+    }
+}
+
+/// Daemon entrypoint: join an already-issued `nsmesh1...` invite token with
+/// the node rooted at `base_root` and the daemon's store/embedder attached.
+pub async fn daemon_mesh_join_token_at(
+    token: String,
+    base_root: &Path,
+    store: Option<(
+        std::sync::Arc<dyn crate::traits::VectorStore>,
+        std::sync::Arc<dyn crate::traits::Embedder>,
+    )>,
+) -> Result<std::sync::Arc<ActiveMeshNode>, String> {
+    if let Some(node) = get_active_mesh_node(base_root) {
+        return Ok(node);
+    }
+    let inv = super::frame::InviteToken::decode_and_verify(&token)
+        .map_err(|e| format!("invalid invite token: {e}"))?;
+    let psk = inv
+        .psk_bytes()
+        .map_err(|e| format!("invalid invite token PSK: {e}"))?;
+    if inv.seed_endpoints.is_empty() {
+        return Err("invite token contains no seed endpoints".to_string());
+    }
+    std::fs::create_dir_all(base_root).map_err(|e| format!("failed to create base root: {e}"))?;
+    let key_path = base_root.join("node_ed25519.pem");
+    let (privkey, did, _) = crate::did::load_or_generate_keypair(&key_path)
+        .map_err(|e| format!("failed to load or generate node keypair: {e}"))?;
+    let outbox = std::sync::Arc::new(
+        super::outbox::Outbox::open(&base_root.join("neuromesh.outbox"))
+            .map_err(|e| format!("failed to open neuromesh outbox: {e}"))?,
+    );
+    let nats_seeds: Vec<String> = inv
+        .seed_endpoints
+        .iter()
+        .filter(|s| is_nats_seed(s))
+        .cloned()
+        .collect();
+    if !nats_seeds.is_empty() && !cfg!(feature = "nats-mesh") {
+        return Err("joining a NATS-backed mesh requires the nats-mesh feature".to_string());
+    }
+    let conflicts_dir = base_root.join("neuromesh.conflicts");
+    #[cfg(feature = "nats-mesh")]
+    if !nats_seeds.is_empty() {
+        let node = start_active_mesh_node_via_nats(
+            &nats_seeds[0],
+            inv.mesh_id.clone(),
+            inv.epoch,
+            did.clone(),
+            privkey,
+            outbox.clone(),
+            conflicts_dir,
+            store,
+        )
+        .await?;
+        register_active_node(base_root, node.clone());
+        return Ok(node);
+    }
+    let node = start_active_mesh_node(
+        "127.0.0.1:0",
+        inv.mesh_id.clone(),
+        inv.epoch,
+        psk,
+        did.clone(),
+        privkey,
+        outbox.clone(),
+        conflicts_dir,
+        store,
+    )
+    .await?;
+    let mut connected = 0usize;
+    let mut last_err = String::new();
+    for seed in &inv.seed_endpoints {
+        match node.transport.connect_peer(seed).await {
+            Ok(()) => connected += 1,
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    if connected == 0 {
+        return Err(format!(
+            "failed to connect to any seed endpoint ({last_err})"
+        ));
+    }
+    let cursors = outbox.all_peer_cursors().unwrap_or_default();
+    let hello = super::frame::SyncHello {
+        node_id: did,
+        mesh_id: inv.mesh_id.clone(),
+        epoch: inv.epoch,
+        peer_cursors: cursors,
+        endpoint: Some(node.bind_addr.to_string()),
+    };
+    node.reactor
+        .publish_payload(
+            "default",
+            vec![],
+            super::frame::MeshPayloadKind::SyncHello(hello),
+        )
+        .await
+        .map_err(|e| format!("failed to publish SyncHello handshake: {e}"))?;
+    register_active_node(base_root, node.clone());
     Ok(node)
 }
 

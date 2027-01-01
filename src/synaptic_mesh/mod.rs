@@ -38,8 +38,9 @@ mod acceptance;
 // is a bin crate, so the re-export is never "used" in-crate.
 #[allow(unused_imports)]
 pub use cli::{
-    daemon_mesh_join_token, daemon_mesh_peers_status, handle_synaptic_mesh_command,
-    start_daemon_mesh_up, MeshContext, SynapticMeshCommands,
+    daemon_mesh_join_token, daemon_mesh_join_token_at, daemon_mesh_peers_status, daemon_mesh_up_at,
+    forget_active_mesh_node, handle_synaptic_mesh_command, spawn_on_mesh_runtime,
+    start_daemon_mesh_up, ActiveMeshNode, MeshContext, SynapticMeshCommands,
 };
 pub use mesh_service::{
     conventional_base_root, handle_mesh_tool_call, resolve_node_id, MeshService,

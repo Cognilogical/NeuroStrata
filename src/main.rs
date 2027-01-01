@@ -13984,6 +13984,97 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             Commands::SynapticMesh { action } => {
+                // Real-time transport commands go through the daemon so
+                // separate CLI invocations share its long-lived node.
+                let forwarded = match &action {
+                    crate::synaptic_mesh::SynapticMeshCommands::Up {
+                        foreground: false,
+                        name,
+                        bind,
+                        nats_url,
+                    } => Some(serde_json::json!({
+                        "action": "up",
+                        "name": name,
+                        "bind": bind,
+                        "nats_url": nats_url,
+                        "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        "node_id": crate::synaptic_mesh::resolve_node_id(),
+                    })),
+                    crate::synaptic_mesh::SynapticMeshCommands::JoinToken { token } => {
+                        Some(serde_json::json!({
+                            "action": "join_token",
+                            "token": token,
+                            "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        }))
+                    }
+                    crate::synaptic_mesh::SynapticMeshCommands::Peers => Some(serde_json::json!({
+                        "action": "peers",
+                        "base_root": crate::synaptic_mesh::conventional_base_root().display().to_string(),
+                        "node_id": crate::synaptic_mesh::resolve_node_id(),
+                    })),
+                    _ => None,
+                };
+                if let Some(req) = forwarded {
+                    let addr = resolved_daemon_addr();
+                    let url = addr.url("/mesh/realtime");
+                    let res = daemon_http_client()
+                        .post(&url)
+                        .headers(daemon_auth_headers(false))
+                        .json(&req)
+                        .timeout(BUS_METRICS_TIMEOUT)
+                        .send()
+                        .await;
+                    match res {
+                        Ok(resp) if resp.status().is_success() => {
+                            let body = resp.text().await.unwrap_or_default();
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                            if parsed.get("token").and_then(|v| v.as_str()).is_some() {
+                                println!(
+                                    "neuromesh up: {} | bind: {} | token: {}",
+                                    parsed["mesh_id"].as_str().unwrap_or(""),
+                                    parsed["bind"].as_str().unwrap_or(""),
+                                    parsed["token"].as_str().unwrap_or("")
+                                );
+                            } else if let Some(line) =
+                                parsed.get("status_line").and_then(|v| v.as_str())
+                            {
+                                println!("{line}");
+                            } else if parsed.get("mesh_id").is_some() {
+                                println!(
+                                    "joined neuromesh: {} (bind: {})",
+                                    parsed["mesh_id"].as_str().unwrap_or(""),
+                                    parsed["bind"].as_str().unwrap_or("")
+                                );
+                            } else {
+                                println!("{body}");
+                            }
+                            if matches!(action, crate::synaptic_mesh::SynapticMeshCommands::Peers) {
+                                return Ok(());
+                            }
+                        }
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let body = resp.text().await.unwrap_or_default();
+                            anyhow::bail!(
+                                "POST /mesh/realtime answered {} at {}: {} (is the daemon running and current?)",
+                                status.as_u16(),
+                                addr.addr(),
+                                body
+                            );
+                        }
+                        Err(e) => {
+                            anyhow::bail!(
+                                "could not reach the NeuroStrata daemon at {} for /mesh/realtime: {} — start it with `neurostrata-mcp daemon` (or use --foreground to run a local node)",
+                                addr.addr(),
+                                e
+                            );
+                        }
+                    }
+                    if !matches!(action, crate::synaptic_mesh::SynapticMeshCommands::Peers) {
+                        return Ok(());
+                    }
+                }
                 // Also never touches the database: the mesh is a standalone
                 // git repo the daemon owns. Call-site ambient resolution is
                 // legal HERE (cwd is what a CLI means by "this project"),
