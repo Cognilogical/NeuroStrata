@@ -1611,10 +1611,10 @@ fn exclude_local_file(project_root: &Path, rel: &str) {
                 };
                 for component in tail.components() {
                     cur.push(component);
-                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                        if meta.file_type().is_symlink() {
-                            return;
-                        }
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                        && meta.file_type().is_symlink()
+                    {
+                        return;
                     }
                 }
                 if !std::fs::symlink_metadata(&cur)
@@ -3270,11 +3270,9 @@ fn sync_skills_and_agent_rules(
         } else {
             true
         };
-        if needs_write {
-            if let Err(e) = write_plugin_code(path, content) {
-                warnings.push(format!("write skill/agent file {}: {e}", path.display()));
-                return false;
-            }
+        if needs_write && let Err(e) = write_plugin_code(path, content) {
+            warnings.push(format!("write skill/agent file {}: {e}", path.display()));
+            return false;
         }
         true
     };
@@ -3510,14 +3508,14 @@ fn warn_existing_wiring(
         if !matches!(ensure_regular_or_absent(&p), Ok(true)) {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            if text.contains(needle.as_ref()) || text.contains(".NeuroStrata/plugins/") {
-                warnings.push(format!(
-                    "earlier {harness} wiring remains in {} pointing at {}",
-                    p.display(),
-                    runner_path.display()
-                ));
-            }
+        if let Ok(text) = std::fs::read_to_string(&p)
+            && (text.contains(needle.as_ref()) || text.contains(".NeuroStrata/plugins/"))
+        {
+            warnings.push(format!(
+                "earlier {harness} wiring remains in {} pointing at {}",
+                p.display(),
+                runner_path.display()
+            ));
         }
     }
 }
@@ -4516,16 +4514,15 @@ fn wire_harness_config(
                     || std::fs::read_to_string(&loader_path)
                         .map(|existing| existing != loader)
                         .unwrap_or(true);
-                if loader_changed {
-                    if let Err(e) = std::fs::create_dir_all(&plugins_dir)
+                if loader_changed
+                    && let Err(e) = std::fs::create_dir_all(&plugins_dir)
                         .and_then(|()| write_plugin_code(&loader_path, loader))
-                    {
-                        warnings.push(format!(
-                            "write OpenCode loader {}: {e}",
-                            loader_path.display()
-                        ));
-                        return None;
-                    }
+                {
+                    warnings.push(format!(
+                        "write OpenCode loader {}: {e}",
+                        loader_path.display()
+                    ));
+                    return None;
                 }
 
                 // 2. Never insert the plugin path into opencode.json. If
@@ -4628,11 +4625,10 @@ fn wire_harness_config(
                         if let Some(d) = std::fs::read_to_string(&cfg_path)
                             .ok()
                             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            && d.is_object()
                         {
-                            if d.is_object() {
-                                doc = d;
-                                write_doc = true;
-                            }
+                            doc = d;
+                            write_doc = true;
                         }
                     } else {
                         warnings.push(format!(
