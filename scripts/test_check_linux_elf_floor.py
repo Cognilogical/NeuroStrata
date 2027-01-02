@@ -13,8 +13,9 @@ FIXTURES = Path(__file__).with_name("fixtures")
 
 def fixture(files):
     """Build GNU readelf-style needs output for [(file, [names]), ...]."""
+    noun = "entry" if len(files) == 1 else "entries"
     lines = [
-        f"Version needs section '.gnu.version_r' contains {len(files)} entries:",
+        f"Version needs section '.gnu.version_r' contains {len(files)} {noun}:",
         " Addr: 0x0000000000000000  Offset: 0x00000008  Link: 5 (.dynstr)",
     ]
     for f_index, (filename, names) in enumerate(files):
@@ -247,7 +248,7 @@ class FloorCheckerTestCase(unittest.TestCase):
             ),
             "header mismatch": (
                 fixture([("libc.so.6", ["GLIBC_2.39"])]).replace(
-                    "contains 1 entries", "contains 2 entries"
+                    "contains 1 entry:", "contains 2 entries:"
                 ),
                 "declared 2 entries",
             ),
@@ -271,6 +272,35 @@ class FloorCheckerTestCase(unittest.TestCase):
                 self.make_readelf(text)
                 result = self.run_checker()
                 self.assertFailText(result, expected, 2)
+
+    def test_real_single_library_fixture(self):
+        # GNU readelf writes "1 entry:" when only one library is needed.
+        libc_only = FIXTURES / "readelf-libc-only-arm64.versions.txt"
+        self.make_readelf(libc_only.read_text())
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("GLIBC=2.34", result.stdout)
+
+    def test_other_library_non_numeric_names_are_ignored(self):
+        self.make_readelf(
+            fixture(
+                [
+                    ("libc.so.6", ["GLIBC_2.39"]),
+                    ("libcrypto.so.1.1", ["OPENSSL_1_1_0", "OPENSSL_1_1_1d"]),
+                ]
+            )
+        )
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_missing_addr_line_fails_closed(self):
+        text = "".join(
+            line
+            for line in fixture([("libc.so.6", ["GLIBC_2.39"])]).splitlines(True)
+            if not line.startswith(" Addr:")
+        )
+        self.make_readelf(text)
+        self.assertFailText(self.run_checker(), "no Addr line", 2)
 
     def test_real_v1_19_1_fixtures(self):
         amd64 = FIXTURES / "readelf-v1.19.1-amd64.versions.txt"

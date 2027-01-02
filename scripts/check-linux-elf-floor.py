@@ -16,7 +16,7 @@ DEFAULT_MAX_GLIBCXX = "3.4.31"
 DEFAULT_MAX_CXXABI = "1.3.15"
 
 NEEDS_HEADER_RE = re.compile(
-    r"^Version needs section '\.gnu\.version_r' contains ([0-9]+) entries:\s*$"
+    r"^Version needs section '\.gnu\.version_r' contains ([0-9]+) (?:entry|entries):\s*$"
 )
 SECTION_HEADER_PREFIXES = (
     "Version ",
@@ -35,7 +35,9 @@ NAME_RE = re.compile(
 )
 FAMILY_PREFIXES = ("GLIBC_", "GLIBCXX_", "CXXABI_")
 NUMERIC_NAME = re.compile(r"^(GLIBC|GLIBCXX|CXXABI)_(\d+(?:\.\d+)+)$")
-OTHER_NUMERIC_NAME = re.compile(r"^[A-Z][A-Z0-9_]*_\d+(?:\.\d+)+$")
+# Other libraries use their own schemes (GCC_3.0, OPENSSL_1_1_0). A name that
+# is not well formed, or that hides a governed family, still fails closed.
+OTHER_LIBRARY_NAME = re.compile(r"^(?!.*(?:GLIBC|CXXABI))[A-Za-z][A-Za-z0-9_.]*$")
 # Non-numeric version names permitted only with evidence they exist on every
 # supported floor image. Starts empty; extend deliberately with test evidence.
 NON_NUMERIC_ALLOWLIST = frozenset()
@@ -81,6 +83,8 @@ def parse_version_info(text):
     def finish_section():
         nonlocal in_needs, files_seen, saw_addr
         finish_file()
+        if not saw_addr:
+            raise FailClosed("no Addr line in Version needs section")
         if files_seen != expected_files:
             raise FailClosed(
                 f"Version needs section declared {expected_files} entries "
@@ -152,7 +156,7 @@ def parse_version_info(text):
     maxima = {}
     for name in entries:
         if not name.startswith(FAMILY_PREFIXES):
-            if OTHER_NUMERIC_NAME.match(name):
+            if OTHER_LIBRARY_NAME.match(name):
                 continue
             raise FailClosed(f"unrecognised version name: {name}")
         match = NUMERIC_NAME.match(name)
