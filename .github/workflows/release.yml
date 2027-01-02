@@ -16,8 +16,13 @@ on:
     inputs:
       tag:
         description: 'Existing tag to build and attach assets to (e.g. v1.3.1)'
-        required: true
+        required: false
         type: string
+      dry_run:
+        description: 'Build and run release checks without publishing'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -28,14 +33,31 @@ jobs:
   # mismatched tag or a red suite cannot publish binaries.
   verify:
     name: Version and test receipt
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.dry_run && github.sha || inputs.tag || github.ref_name }}
+
+      - name: Validate dispatch inputs
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$DRY_RUN" = "true" ] && [ -n "$TAG" ]; then
+            echo "::error::dry_run cannot be combined with tag" >&2
+            exit 1
+          fi
+          if [ "$DRY_RUN" != "true" ] && [ -z "$TAG" ]; then
+            echo "::error::tag is required when dry_run is false" >&2
+            exit 1
+          fi
 
       - name: Tag matches Cargo.toml
+        if: ${{ !inputs.dry_run }}
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -104,7 +126,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # ubuntu-latest resolved to Ubuntu 26.04 on v1.19.1 and raised the
+          # glibc floor to 2.43; pin the Linux publishing images explicitly.
+          - os: ubuntu-24.04
             distdir: linux
             bin: neurostrata-mcp
             archive: neurostrata-mcp-linux-amd64.tar.gz
@@ -134,7 +158,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.dry_run && github.sha || inputs.tag || github.ref_name }}
+
+      # Manual dispatch of an older tag rebuilds that tag's source under the
+      # current workflow. Run the ELF checker from the workflow commit so old
+      # tags do not fail on a missing script (and are gated explicitly).
+      - name: Checkout release floor checker
+        if: runner.os == 'Linux'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
 
       - name: Toolchain versions
         shell: bash
@@ -196,6 +232,41 @@ jobs:
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
           ls -l "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
 
+      - name: Check Linux ELF floor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 -I "$GITHUB_WORKSPACE/.release-tools/scripts/check-linux-elf-floor.py" --binary "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
+
+      - name: Ensure Podman
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq podman
+          fi
+          podman --version
+
+      - name: Smoke-test Linux binary in supported distributions
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ -n "$expected" ] || { echo "::error::could not read Cargo.toml version" >&2; exit 1; }
+          for image in docker.io/library/ubuntu:24.04 docker.io/library/debian:13 docker.io/rockylinux/rockylinux:10; do
+            if ! out="$(podman run --rm --network none -v "$PWD/dist/${{ matrix.distdir }}:/b:ro" "$image" "/b/${{ matrix.bin }}" --version)"; then
+              echo "::error::$image failed to load /b/${{ matrix.bin }}" >&2
+              exit 1
+            fi
+            echo "$image: $out"
+            reported="$(printf '%s\n' "$out" | tr -d '\r' | awk '{print $NF}')"
+            if [ "$reported" != "$expected" ]; then
+              echo "::error::$image reported '$reported', expected '$expected'" >&2
+              exit 1
+            fi
+          done
+
       - name: Smoke test
         shell: bash
         run: |
@@ -252,6 +323,13 @@ jobs:
   release:
     name: Publish release
     needs: build
+    # A branch dispatch never publishes. A rebuild may be dispatched from main
+    # or from the very tag it rebuilds.
+    if: ${{ !inputs.dry_run && (github.event_name == 'push' || github.ref == 'refs/heads/main' || github.ref == format('refs/tags/{0}', inputs.tag)) }}
+    # Two runs for one tag would interleave their uploads and SHA256SUMS.
+    concurrency:
+      group: release-publish-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -261,7 +339,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.dry_run && github.sha || inputs.tag || github.ref_name }}
 
       # Collects all 6 upstream artifacts into dist/: the 4 platform archives
       # plus test-receipt.txt (Ubuntu) and test-receipt-macos.txt (macOS).

@@ -74,7 +74,11 @@ so it never touches your store. Give the container its own network, as
 `podman run` does by default: with `--network host`, a daemon the test starts
 on port 34343 is the one your own agents would reach while it runs.
 
-The published Linux builds need glibc 2.43, so use Ubuntu 26.04. Build a
+The v1.19.1 `linux-amd64` binary needs glibc 2.43, so this upgrade-smoke
+harness uses Ubuntu
+26.04. Published builds after #1143 target the Ubuntu 24.04 floor (glibc 2.39;
+Ubuntu 24.04, Debian 13, Rocky Linux 10); keep 26.04 here until a post-fix
+release becomes the old-binary baseline above. Build a
 small image once. The build needs no files from the checkout, so it reads
 the Containerfile from standard input with no build folder:
 
