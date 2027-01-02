@@ -48,9 +48,9 @@
 
    _Acceptance:_ podman-only `--network none` loop present in both workflows; exact non-empty version check; YAML/YAML-grep checks pass.
 
-5. **M4 — Dry-run and nightly safety gates (Task 4 + Task 5 dry-runs).** Add release dry\*run input/validation/ref/sha/publish skip and nightly dry_run/main-only publish guard; execute dry-runs and negative guard dispatches.
+5. **M4 — Dry-run and nightly safety gates (Task 4 + Task 5 dry-runs).** Add release dry_run input/validation/ref/sha/publish skip and nightly dry_run/main-only publish guard; execute dry-runs and negative guard dispatches.
 
-   \_Acceptance:\* expression/grep checks pass; dry-run passes both Linux arches and skips publish; guard-negative dispatches fail verify without publish; nightly dry-run skips publish and run URLs recorded.
+   _Acceptance:_ expression/grep checks pass; dry-run passes both Linux arches and skips publish; guard-negative dispatches fail verify without publish; nightly dry-run skips publish and run URLs recorded.
 
 6. **M5 — Evidence, §7.2 gap-family review, docs, draft PR, post-merge verification (Task 5).** Verify real v1.19.1 assets on Linux, record measured maxima and dry-run URLs, update docs/changelog, run §7.2 gap-family review before merge recommendation, open well-documented draft PR, and after release/nightly observe/close #1143.
 
