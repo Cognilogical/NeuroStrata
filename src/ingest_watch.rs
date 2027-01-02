@@ -582,6 +582,22 @@ fn translate_native_event(
     pending_renames: &Mutex<PendingRenameMap>,
     watched_roots: &Mutex<HashSet<PathBuf>>,
 ) -> Option<WatchEvent> {
+    translate_native_event_with_create_absent(
+        event,
+        pending_renames,
+        watched_roots,
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// [`translate_native_event`] with an explicit absent-`Create` check, so tests
+/// exercise the macOS FSEvents translation on any host.
+fn translate_native_event_with_create_absent(
+    event: &Event,
+    pending_renames: &Mutex<PendingRenameMap>,
+    watched_roots: &Mutex<HashSet<PathBuf>>,
+    check_absent_create: bool,
+) -> Option<WatchEvent> {
     let path = event.paths.first().cloned().unwrap_or_default();
     // One snapshot for the whole event: the root attributed to the path and
     // the registered set consulted by the To fallback must agree, or a
@@ -597,10 +613,7 @@ fn translate_native_event(
         EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
             return None;
         }
-        EventKind::Create(_) => (
-            translate_create_for_path(&path, cfg!(target_os = "macos")),
-            None,
-        ),
+        EventKind::Create(_) => (translate_create_for_path(&path, check_absent_create), None),
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
             if event.paths.len() >= 2 {
                 // paths[0] is the old path, paths[1] the destination.
@@ -2734,51 +2747,80 @@ mod tests {
     #[test]
     fn macos_create_for_absent_path_translates_to_remove_and_coalescing_keeps_remove() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("gone.txt");
-        assert_eq!(
-            translate_create_for_path(&missing, true),
-            WatchEventKind::Remove,
-            "an absent path with check_absent translates to Remove"
-        );
-        assert_eq!(
-            translate_create_for_path(&missing, false),
-            WatchEventKind::Create,
-            "without check_absent the kind stays Create"
-        );
-        // A deleted file is absent the same way.
+        // A deleted file is absent the same way a never-created path is.
         let deleted = dir.path().join("deleted.txt");
         std::fs::write(&deleted, b"x").unwrap();
         std::fs::remove_file(&deleted).unwrap();
-        assert_eq!(
-            translate_create_for_path(&deleted, true),
-            WatchEventKind::Remove,
-            "a deleted file with check_absent translates to Remove"
-        );
         let existing = dir.path().join("here.txt");
         std::fs::write(&existing, b"x").unwrap();
+
+        let pending_renames = Mutex::new(HashMap::new());
+        let watched_roots = Mutex::new(HashSet::new());
+
+        // A macOS FSEvents Create for an already-absent path (coalesced
+        // create-then-delete) translates to Remove; without the absent check
+        // the kind stays Create.
+        let deleted_file_event =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(deleted.clone());
+        let ev = translate_native_event_with_create_absent(
+            &deleted_file_event,
+            &pending_renames,
+            &watched_roots,
+            true,
+        )
+        .expect("a Create must translate");
         assert_eq!(
-            translate_create_for_path(&existing, true),
-            WatchEventKind::Create,
-            "an existing file with check_absent stays Create"
+            ev.kind,
+            WatchEventKind::Remove,
+            "deleted file Create must translate to Remove"
         );
+        assert!(ev.removed_file);
+
+        let ev = translate_native_event_with_create_absent(
+            &deleted_file_event,
+            &pending_renames,
+            &watched_roots,
+            false,
+        )
+        .expect("a Create must translate");
+        assert_eq!(ev.kind, WatchEventKind::Create);
 
         // The backend's Create label still names the removed kind.
-        assert!(
-            removed_file_for(
-                WatchEventKind::Remove,
-                &EventKind::Create(CreateKind::File),
-                None
-            ),
-            "CreateKind::File translated to Remove is a removed file"
-        );
-        assert!(
-            !removed_file_for(
-                WatchEventKind::Remove,
-                &EventKind::Create(CreateKind::Folder),
-                None
-            ),
-            "CreateKind::Folder translated to Remove is not a removed file"
-        );
+        let deleted_folder_event =
+            Event::new(EventKind::Create(CreateKind::Folder)).add_path(deleted.clone());
+        let ev = translate_native_event_with_create_absent(
+            &deleted_folder_event,
+            &pending_renames,
+            &watched_roots,
+            true,
+        )
+        .expect("a Create must translate");
+        assert_eq!(ev.kind, WatchEventKind::Remove);
+        assert!(!ev.removed_file);
+
+        let existing_file_event =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(existing.clone());
+        let ev = translate_native_event_with_create_absent(
+            &existing_file_event,
+            &pending_renames,
+            &watched_roots,
+            true,
+        )
+        .expect("a Create must translate");
+        assert_eq!(ev.kind, WatchEventKind::Create);
+        assert!(!ev.removed_file);
+
+        // The production entry point wires the platform default.
+        let ev = translate_native_event(&existing_file_event, &pending_renames, &watched_roots)
+            .expect("a Create must translate");
+        assert_eq!(ev.kind, WatchEventKind::Create);
+        #[cfg(target_os = "macos")]
+        {
+            let ev = translate_native_event(&deleted_file_event, &pending_renames, &watched_roots)
+                .expect("a Create must translate");
+            assert_eq!(ev.kind, WatchEventKind::Remove);
+            assert!(ev.removed_file);
+        }
 
         // A Remove behind a queued Create for the same path is staged, not
         // dropped; a second identical Remove coalesces.

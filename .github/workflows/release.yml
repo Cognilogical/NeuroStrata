@@ -207,14 +207,17 @@ jobs:
       - name: Test and receipt (macOS)
         if: startsWith(matrix.os, 'macos')
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           cargo test --release --locked --bin neurostrata-mcp -- --test-threads=1
           commit=$(git rev-parse HEAD)
           {
             echo "neurostrata release test receipt (macos)"
-            echo "tag=${{ inputs.tag || github.ref_name }}"
+            echo "tag=$RELEASE_TAG"
             echo "commit=$commit"
-            echo "os=${{ matrix.os }}"
+            echo "os=$MATRIX_OS"
             echo "command=cargo test --release --locked --bin neurostrata-mcp -- --test-threads=1"
             echo "finished=$(date -u +%FT%TZ)"
           } > test-receipt-macos.txt
