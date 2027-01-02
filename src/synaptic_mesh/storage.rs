@@ -930,9 +930,14 @@ fn probe_on_cancel(
                 return StreamEnd::CancelledLagging;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= quiet {
-                    return StreamEnd::CancelledIdle;
+                match empty_since {
+                    None => {
+                        empty_since = Some(Instant::now());
+                    }
+                    Some(since) if since.elapsed() >= quiet => {
+                        return StreamEnd::CancelledIdle;
+                    }
+                    Some(_) => {}
                 }
                 std::thread::sleep(GIT_POLL_INTERVAL);
             }
@@ -2273,7 +2278,7 @@ mod tests {
             probe_on_cancel(
                 |buf: &mut [u8]| {
                     calls += 1;
-                    if calls < 3 {
+                    if calls == 1 {
                         Err(io::Error::from(io::ErrorKind::WouldBlock))
                     } else {
                         buf[0] = b'y';
@@ -2285,6 +2290,10 @@ mod tests {
             ),
             StreamEnd::CancelledLagging,
             "bytes arriving inside the quiet window are not lost"
+        );
+        assert_eq!(
+            calls, 2,
+            "probe must re-read after the first empty read before certifying idle"
         );
         assert_eq!(sink.lock().unwrap().as_slice(), b"y");
         sink.lock().unwrap().clear();
