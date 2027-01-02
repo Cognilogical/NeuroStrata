@@ -1,8 +1,8 @@
 //! Post-dispatch receipt attribution and claim renewal.
 
 use super::{
-    check_namespace, claim, current_session_id, gate, receipt_ledger_root, resolve, tool_receipts,
-    Status,
+    Status, check_namespace, claim, current_session_id, gate, receipt_ledger_root, resolve,
+    tool_receipts,
 };
 use crate::traits::{SearchResult, VectorStore};
 use std::sync::Arc;
@@ -23,12 +23,15 @@ use std::sync::Arc;
 /// injects its own `cwd`, which need not be the claim's worktree. `None`
 /// renews the session's claim picked without a folder (no folder check in
 /// `resolve::renew_seen_at`) and also the session's own claim recorded in
-/// `caller_root`, when that is another task.
-pub async fn record_tool_receipt_renewing_in(
+/// `caller_root`, when that is another task. `session_folder` is the folder
+/// the session runs in (the stdio proxy's `cwd`): a claim this call revives
+/// signs the session there too, so its next end report from there passes.
+pub async fn record_tool_receipt_renewing_from(
     store: &Arc<dyn VectorStore>,
     mut fields: tool_receipts::ReceiptFields,
     caller_root: Option<&str>,
     renewal_folder: Option<&str>,
+    session_folder: Option<&str>,
 ) {
     if check_namespace(&fields.namespace).is_err() {
         return;
@@ -102,13 +105,13 @@ pub async fn record_tool_receipt_renewing_in(
                         .chain(here.map(|r| (r, caller.folder)));
                     for (row, folder) in renewals {
                         if resolve::renewal_due(row, &caller, now, claim::ReviveCall::Write) {
-                            resolve::renew_seen_at(
+                            resolve::renew_seen_at_signing(
                                 store,
                                 &ns,
                                 &row.id,
                                 session_id,
                                 now,
-                                folder,
+                                [folder, session_folder],
                                 claim::ReviveCall::Write,
                             )
                             .await;
@@ -141,4 +144,15 @@ pub async fn record_tool_receipt_renewing_in(
         tool_receipts::append_event(doc, fields.to_value());
         tool_receipts::bump_tool_invocation(doc, &tool);
     });
+}
+
+/// [`record_tool_receipt_renewing_from`] with no session folder.
+#[cfg(test)]
+pub async fn record_tool_receipt_renewing_in(
+    store: &Arc<dyn VectorStore>,
+    fields: tool_receipts::ReceiptFields,
+    caller_root: Option<&str>,
+    renewal_folder: Option<&str>,
+) {
+    record_tool_receipt_renewing_from(store, fields, caller_root, renewal_folder, None).await;
 }

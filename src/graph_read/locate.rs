@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::formal_kernel::allocate_hybrid_slots;
-use crate::graph_read::hybrid::{compute_symbol_match, SymbolMatchGrade};
+use crate::graph_read::hybrid::{SymbolMatchGrade, compute_symbol_match};
 use crate::rebac::{can_read_memory, resolve_principal};
 use crate::traits::{Embedder, GraphRead, SearchMode, SearchResult, VectorStore};
 
@@ -128,15 +128,15 @@ fn is_superseded_or_archived(meta: &Value) -> bool {
     {
         return true;
     }
-    if let Some(vt) = meta.get("valid_to") {
-        if !vt.is_null() {
-            if let Some(s) = vt.as_str() {
-                if !s.is_empty() {
-                    return true;
-                }
-            } else if vt.as_i64().is_some() {
+    if let Some(vt) = meta.get("valid_to")
+        && !vt.is_null()
+    {
+        if let Some(s) = vt.as_str() {
+            if !s.is_empty() {
                 return true;
             }
+        } else if vt.as_i64().is_some() {
+            return true;
         }
     }
     false
@@ -426,10 +426,9 @@ fn extract_dependency_ids(meta: &Value) -> BTreeSet<String> {
                     .get("target_id")
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str())
+                    && !id.is_empty()
                 {
-                    if !id.is_empty() {
-                        out.insert(id.to_string());
-                    }
+                    out.insert(id.to_string());
                 }
             }
         }
@@ -450,10 +449,9 @@ fn extract_caller_ids(meta: &Value) -> BTreeSet<String> {
                     .get("caller_id")
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str())
+                    && !id.is_empty()
                 {
-                    if !id.is_empty() {
-                        out.insert(id.to_string());
-                    }
+                    out.insert(id.to_string());
                 }
             }
         }
@@ -632,7 +630,10 @@ pub async fn execute_locate(
         request.principal.as_deref(),
     );
 
-    let all_rows = store.list(&namespace, None, None).await.unwrap_or_default();
+    let all_rows = store
+        .list(&namespace, None, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to list namespace '{namespace}': {e}"))?;
 
     let visible_rows: Vec<SearchResult> = all_rows
         .into_iter()
@@ -762,36 +763,36 @@ pub async fn execute_locate(
                 }
             }
         }
-        if let Some(emb) = embedder {
-            if let Ok(vec) = emb.embed(&query).await {
-                let hyb_limit = (slot_plan.normative_taken
-                    + slot_plan.expansion_taken
-                    + slot_plan.remaining_taken) as usize;
-                if let Ok(hyb_outcome) = ls
-                    .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                        principal: &principal,
-                        namespace: &namespace,
-                        vector: vec,
-                        limit: hyb_limit.max(fetch_limit),
-                        include_tasks: false,
-                        include_archived: false,
-                        include_code_ast: true,
-                        domains: &[],
-                        query_text: Some(&query),
-                        exact: false,
-                        search_mode: SearchMode::Hybrid,
-                        shown: None,
-                        keeps: None,
-                    })
-                    .await
-                {
-                    for (rank, hit) in hyb_outcome.results.iter().enumerate() {
-                        if rows_by_id.contains_key(&hit.id) {
-                            *rrf_scores.entry(hit.id.clone()).or_insert(0.0) += rrf_gain(rank);
-                            let reasons = match_reasons.entry(hit.id.clone()).or_default();
-                            if !reasons.iter().any(|r| r == "semantic vector") {
-                                reasons.push("semantic vector".to_string());
-                            }
+        if let Some(emb) = embedder
+            && let Ok(vec) = emb.embed(&query).await
+        {
+            let hyb_limit = (slot_plan.normative_taken
+                + slot_plan.expansion_taken
+                + slot_plan.remaining_taken) as usize;
+            if let Ok(hyb_outcome) = ls
+                .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                    principal: &principal,
+                    namespace: &namespace,
+                    vector: vec,
+                    limit: hyb_limit.max(fetch_limit),
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    query_text: Some(&query),
+                    exact: false,
+                    search_mode: SearchMode::Hybrid,
+                    shown: None,
+                    keeps: None,
+                })
+                .await
+            {
+                for (rank, hit) in hyb_outcome.results.iter().enumerate() {
+                    if rows_by_id.contains_key(&hit.id) {
+                        *rrf_scores.entry(hit.id.clone()).or_insert(0.0) += rrf_gain(rank);
+                        let reasons = match_reasons.entry(hit.id.clone()).or_default();
+                        if !reasons.iter().any(|r| r == "semantic vector") {
+                            reasons.push("semantic vector".to_string());
                         }
                     }
                 }
@@ -830,14 +831,14 @@ pub async fn execute_locate(
                 }
             }
         }
-        if let Some(scip_sym) = extract_scip_symbol(row) {
-            if scip_sym.to_ascii_lowercase().contains(&q_lower) {
-                bonus += 0.25;
-                match_reasons
-                    .entry(row.id.clone())
-                    .or_default()
-                    .push("SCIP symbol match".to_string());
-            }
+        if let Some(scip_sym) = extract_scip_symbol(row)
+            && scip_sym.to_ascii_lowercase().contains(&q_lower)
+        {
+            bonus += 0.25;
+            match_reasons
+                .entry(row.id.clone())
+                .or_default()
+                .push("SCIP symbol match".to_string());
         }
         if let Some(p) = extract_span_path(row) {
             let p_lower = p.to_ascii_lowercase();
@@ -1532,9 +1533,10 @@ mod tests {
         assert_eq!(top.callers_count, 2);
         assert_eq!(top.callees_count, 1);
         assert!(top.blast_radius_count >= 2);
-        assert!(top
-            .governing_rule_ids
-            .contains(&"neurostrata-p1ex".to_string()));
+        assert!(
+            top.governing_rule_ids
+                .contains(&"neurostrata-p1ex".to_string())
+        );
         assert!(
             !top.governing_rule_ids
                 .contains(&"cites-daemon-only".to_string()),
@@ -1542,10 +1544,11 @@ mod tests {
         );
         assert!(top.why.contains("check_caller_path"));
 
-        assert!(resp
-            .governing_rules
-            .iter()
-            .any(|r| r.id == "neurostrata-p1ex"));
+        assert!(
+            resp.governing_rules
+                .iter()
+                .any(|r| r.id == "neurostrata-p1ex")
+        );
         assert_eq!(resp.failed_attempts.len(), 1);
         assert_eq!(resp.failed_attempts[0].id, "attempt-symlink-bypass");
 

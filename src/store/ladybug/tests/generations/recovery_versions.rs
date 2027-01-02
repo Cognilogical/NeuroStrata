@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, publication_fixture, query_count, row_payload, stored_int, stored_metadata,
-    stored_namespace, FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, publication_fixture, query_count, row_payload, stored_int,
+    stored_metadata, stored_namespace,
 };
 
 /// A recovery that ADVANCES the pointer past an interrupted publication
@@ -480,8 +480,8 @@ async fn abort_pointer_restore_bumps_the_publication_version() {
     .await
     .expect("the restored pointer carries a stamp");
     assert_eq!(
-            version_after,
-            version_before + 1,
-            "a pointer-restoring abort is a pointer move and bumps the stamp exactly once: {version_before} -> {version_after}"
-        );
+        version_after,
+        version_before + 1,
+        "a pointer-restoring abort is a pointer move and bumps the stamp exactly once: {version_before} -> {version_after}"
+    );
 }

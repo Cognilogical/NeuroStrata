@@ -95,7 +95,7 @@ impl RecursionToken {
                 Ok(_) => {
                     return Some(Self {
                         depth: AtomicU8::new(current + 1),
-                    })
+                    });
                 }
                 Err(observed) => current = observed,
             }
@@ -118,6 +118,7 @@ impl<'a> SubscriberContext<'a> {
     /// whole struct: a downstream `SubscriberContext { store, namespace, ts }`
     /// literal keeps compiling. Durable identity is task-local state instead
     /// of a public field, so adding durability did not break that API.
+    #[allow(dead_code)]
     pub fn new(store: &'a dyn VectorStore, namespace: &'a str, ts: i64) -> Self {
         Self {
             store,
@@ -178,7 +179,13 @@ pub trait MemorySubscriber: Send + Sync {
     /// manifest epoch changes at runtime. Default no-op: every subscriber
     /// except `MeshOutbox` is mesh-agnostic. The daemon calls this from its
     /// drain loop, which already re-resolves the pointer each tick.
-    fn refresh_mesh_binding(&self, _binding: super::MeshCapture, _outbox_dir: &std::path::Path) {}
+    fn refresh_mesh_binding(
+        &self,
+        _binding: super::MeshCapture,
+        _outbox_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What the bus lost or had to interrupt, published on the backpressure watch

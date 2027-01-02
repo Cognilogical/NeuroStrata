@@ -11,21 +11,21 @@
 
 use crate::judgment::laya_onnx::LayaOnnxProvider;
 use crate::judgment::{DeduplicationChecker, JudgmentProvider};
-use crate::learning::reflection::{apply_negative_outcome, apply_positive_outcome, NegativeKind};
+use crate::learning::reflection::{NegativeKind, apply_negative_outcome, apply_positive_outcome};
 use crate::learning::trajectory::{
-    candidate_to_action_type, candidate_to_memory, is_receipt_reverted, mine_procedures,
-    TaskEvidence, TrajectoryStep,
+    TaskEvidence, TrajectoryStep, candidate_to_action_type, candidate_to_memory,
+    is_receipt_reverted, mine_procedures,
 };
 use crate::rdf::action::{
-    current_action_timestamp, is_active_payload, ActionApplyOutcome, ActionError,
-    ActionReceiptPayload, ActionRevertOutcome, ActionTypeDefinition, ActionWriteSet, ExpectedHead,
-    StagedMemoryWrite,
+    ActionApplyOutcome, ActionError, ActionReceiptPayload, ActionRevertOutcome,
+    ActionTypeDefinition, ActionWriteSet, ExpectedHead, StagedMemoryWrite,
+    current_action_timestamp, is_active_payload,
 };
 use crate::rdf::scenario::{fingerprint_live_row, sha256_fingerprint};
 use crate::store::ladybug::LadybugStore;
 use crate::task::machine::Status;
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,17 +95,17 @@ fn recorded_trigger(task: &MemoryPayload, receipts: &[ActionReceiptPayload]) -> 
         task.metadata.get("trigger"),
         task_obj.and_then(|t| t.get("trigger")),
     ] {
-        if let Some(s) = v.and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+        if let Some(s) = v.and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
         }
     }
     for r in receipts {
-        if let Some(s) = r.params.get("trigger").and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+        if let Some(s) = r.params.get("trigger").and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
         }
     }
     String::new()
@@ -257,10 +257,10 @@ fn referenced_ids_from_ledger(
         if attributed.is_empty() {
             continue;
         }
-        if let Some(tid) = task_id {
-            if attributed != tid {
-                continue;
-            }
+        if let Some(tid) = task_id
+            && attributed != tid
+        {
+            continue;
         }
         for key in [
             "returned_ids",
@@ -817,7 +817,7 @@ pub async fn on_task_completed(
     .await
 }
 
-// ── Hook: kinetic apply (after commit, un-reverted, linked task completed) ────
+// ── Hook: kinetic apply (after commit, un-reverted, with reachable kinetic outcomes) ────
 
 pub async fn on_action_applied(
     store: &LadybugStore,
@@ -834,16 +834,30 @@ pub async fn on_action_applied(
         ActionApplyOutcome::Rejected { .. } => return report, // no hook on rejected/dry runs
     };
     report.receipt_id = receipt_id.clone();
+    report.linked_completed_task = receipt.task_deltas.iter().any(|d| d.after_status == "done");
     if is_receipt_reverted(receipt) {
         return report; // positive only while un-reverted
     }
-    report.linked_completed_task = receipt
+
+    // Check for REACHABLE kinetic action outcomes:
+    // - TransitionTask effects (task status changes to open|in_progress|blocked)
+    // - Row deltas (memory upserts/supersedes from UpsertMemory/SupersedeMemory)
+    // - Twin deltas (digital twin state changes from SetTwinState)
+    // - Edge deltas (graph edges from LinkEdge)
+    // NOTE: TransitionTask can NEVER set status to "done" (Lock 2 owns done via
+    // neurostrata_task_complete), so the old after_status == "done" check was unreachable.
+    let has_kinetic_outcome = receipt
         .task_deltas
         .iter()
-        .any(|d| d.after_status == Status::Done.as_str());
-    if !report.linked_completed_task {
+        .any(|d| matches!(d.after_status.as_str(), "open" | "in_progress" | "blocked"))
+        || !receipt.row_deltas.is_empty()
+        || !receipt.twin_deltas.is_empty()
+        || !receipt.edge_deltas.is_empty();
+
+    if !has_kinetic_outcome {
         return report;
     }
+
     let rows = match store.list(namespace, None, None).await {
         Ok(r) => r,
         Err(e) => {
@@ -1121,10 +1135,12 @@ mod tests {
             task_id: id.to_string(),
             status: Status::Done,
             extracted_memory_ids: vec![format!("{id}-m")],
-            receipts: vec![ActionReceiptPayload::from_payload(
-                &receipt_row(&format!("r{id}"), id, "do-thing", reverted).payload,
-            )
-            .unwrap()],
+            receipts: vec![
+                ActionReceiptPayload::from_payload(
+                    &receipt_row(&format!("r{id}"), id, "do-thing", reverted).payload,
+                )
+                .unwrap(),
+            ],
             steps: vec![s.clone()],
         };
         let evidence = vec![mk("1", false), mk("2", true), mk("3", false)];
@@ -1296,12 +1312,11 @@ mod tests {
 
         // Non-completed task delta: no positive.
         let mut r = receipt_row("r1", "t1", "do-thing", false);
-        if let Some(ar) = r.payload.metadata.get_mut("action_receipt") {
-            if let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut()) {
-                if let Some(d) = deltas.first_mut() {
-                    d["after_status"] = j!("in_progress");
-                }
-            }
+        if let Some(ar) = r.payload.metadata.get_mut("action_receipt")
+            && let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut())
+            && let Some(d) = deltas.first_mut()
+        {
+            d["after_status"] = j!("in_progress");
         }
         let outcome = ActionApplyOutcome::Applied {
             receipt_id: "r1".to_string(),
@@ -1319,6 +1334,100 @@ mod tests {
         };
         let rep = on_action_applied(ls, "ns-e", &outcome, &root).await;
         assert_eq!(rep.positive_reflections, 0);
+    }
+
+    #[tokio::test]
+    async fn real_apply_action_emits_positive_reflection() {
+        let dir = tmp_dir("apply-real-action");
+        let store = LadybugStore::for_testing(&dir, 4).expect("store");
+        let ns = "ns-e";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "act-record-rule",
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "Action: record-rule".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: j!({
+                        "action_type": {
+                            "slug": "record-rule",
+                            "title": "Record Rule",
+                            "description": "records a rule",
+                            "required_role": "editor",
+                            "parameters": {
+                                "tag": { "param_type": "string", "required": true }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "upsert_memory",
+                                    "memory_type": "rule",
+                                    "content_template": "Recorded rule {{tag}}",
+                                    "metadata_template": {
+                                        "domain": "ops",
+                                        "source": { "kind": "action", "ref": "record-rule" }
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let emb = embedder().await;
+        let invocation = crate::rdf::action::ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "record-rule".to_string(),
+            security: crate::rdf::action::ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            params: std::collections::BTreeMap::from([("tag".to_string(), j!("steady"))]),
+        };
+        let outcome = crate::rdf::action::apply_action(&store, &invocation, emb.as_ref())
+            .await
+            .expect("real apply_action commits");
+        let (receipt_id, created_id) = match &outcome {
+            ActionApplyOutcome::Applied {
+                receipt_id,
+                receipt,
+            } => (
+                receipt_id.clone(),
+                receipt
+                    .created_ids
+                    .first()
+                    .cloned()
+                    .expect("created rule id"),
+            ),
+            ActionApplyOutcome::Rejected { failures } => panic!("apply rejected: {failures:?}"),
+        };
+
+        let (_, created) = store
+            .get(ns, &created_id)
+            .await
+            .unwrap()
+            .expect("created rule row");
+        assert_eq!(
+            created.metadata["outcome_stats"]["successes"], 1,
+            "real apply_action must emit a positive reflection for its created row"
+        );
+
+        // The hook is idempotent per receipt when invoked again.
+        let root = tmp_dir("apply-real-root");
+        let report = on_action_applied(&store, ns, &outcome, &root).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.receipt_id, receipt_id);
+        assert!(!report.linked_completed_task, "no task was completed");
+        assert_eq!(report.positive_reflections, 0);
     }
 
     #[tokio::test]
@@ -1401,8 +1510,8 @@ mod tests {
             fn drop(&mut self) {
                 for (name, value) in &self.previous {
                     match value {
-                        Some(v) => std::env::set_var(name, v),
-                        None => std::env::remove_var(name),
+                        Some(v) => unsafe { std::env::set_var(name, v) },
+                        None => unsafe { std::env::remove_var(name) },
                     }
                 }
             }
@@ -1425,8 +1534,8 @@ mod tests {
                 ),
             ],
         };
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root);
-        std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root) };
+        unsafe { std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir) };
         // Pre-existing legacy queue files: the hook must neither append to
         // them nor delete them. Nothing in production consumes the queue any
         // more, but deleting an operator's file is a purge decision, not a
@@ -1688,9 +1797,11 @@ mod tests {
         store.init("ns-e").await.unwrap();
         let def = valid_action_definition("learned-active");
         let task_ids = vec!["t1".to_string()];
-        assert!(surface_action_candidate(&store, "ns-e", &def, &task_ids, 4)
-            .await
-            .unwrap());
+        assert!(
+            surface_action_candidate(&store, "ns-e", &def, &task_ids, 4)
+                .await
+                .unwrap()
+        );
         assert!(
             !surface_action_candidate(&store, "ns-e", &def, &task_ids, 4)
                 .await

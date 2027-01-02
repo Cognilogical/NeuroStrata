@@ -90,11 +90,11 @@ fn split_metric_sample_id(id: &str) -> (Option<&str>, Option<&str>, Option<&str>
     let first = fields.next();
     let second = fields.next();
     let third = fields.next();
-    if let (Some(f0), Some(f1)) = (first, second) {
-        if MetricKind::from_str(f0).is_ok() {
-            // Legacy unprefixed id: metric :: stage :: ts :: seq
-            return (None, Some(f0), Some(f1));
-        }
+    if let (Some(f0), Some(f1)) = (first, second)
+        && MetricKind::from_str(f0).is_ok()
+    {
+        // Legacy unprefixed id: metric :: stage :: ts :: seq
+        return (None, Some(f0), Some(f1));
     }
     (first, second, third)
 }
@@ -190,10 +190,13 @@ pub struct Series {
     pub last_flushed: Instant,
 }
 
+/// Anomaly hook called once per abnormally scoped sample.
+pub type AnomalyCallback = Arc<dyn Fn(&SeriesKey, &Sample) + Send + Sync>;
+
 pub struct TimeSeriesStore {
     pub series: RwLock<BTreeMap<SeriesKey, Series>>,
     pub config: SeriesConfig,
-    pub anomaly_cb: Option<Arc<dyn Fn(&SeriesKey, &Sample) + Send + Sync>>,
+    pub anomaly_cb: Option<AnomalyCallback>,
     pub detector: crate::telemetry::AnomalyDetector,
     pub anomalies: RwLock<Vec<crate::telemetry::AnomalyEvent>>,
 }
@@ -209,10 +212,8 @@ impl TimeSeriesStore {
         }
     }
 
-    pub fn with_anomaly_callback(
-        mut self,
-        cb: Arc<dyn Fn(&SeriesKey, &Sample) + Send + Sync>,
-    ) -> Self {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_anomaly_callback(mut self, cb: AnomalyCallback) -> Self {
         self.anomaly_cb = Some(cb);
         self
     }
@@ -355,7 +356,7 @@ impl TimeSeriesStore {
         }
 
         let mut result: Vec<Sample> = merged.into_values().collect();
-        result.sort_by(|a, b| (a.ts, a.seq, a.id.clone()).cmp(&(b.ts, b.seq, b.id.clone())));
+        result.sort_by_key(|a| (a.ts, a.seq, a.id.clone()));
         result
     }
 
@@ -394,10 +395,10 @@ impl TimeSeriesStore {
         let guard = self.series.read().unwrap_or_else(|e| e.into_inner());
         let mut result: Vec<(SeriesKey, Vec<Sample>, u64)> = Vec::new();
         for (key, series) in guard.iter() {
-            if let Some(ns) = namespace {
-                if key.0 != ns {
-                    continue;
-                }
+            if let Some(ns) = namespace
+                && key.0 != ns
+            {
+                continue;
             }
             let samples: Vec<Sample> = series
                 .samples
@@ -443,7 +444,7 @@ impl TimeSeriesStore {
             let key = (namespace.to_string(), metric, st.to_string());
             if let Some(series) = guard.get(&key) {
                 for s in series.samples.iter() {
-                    if from.map_or(true, |f| s.ts >= f) && to.map_or(true, |t| s.ts <= t) {
+                    if from.is_none_or(|f| s.ts >= f) && to.is_none_or(|t| s.ts <= t) {
                         all_samples.push(s.clone());
                     }
                 }
@@ -452,7 +453,7 @@ impl TimeSeriesStore {
             for (key, series) in guard.iter() {
                 if key.0 == namespace && key.1 == metric {
                     for s in series.samples.iter() {
-                        if from.map_or(true, |f| s.ts >= f) && to.map_or(true, |t| s.ts <= t) {
+                        if from.is_none_or(|f| s.ts >= f) && to.is_none_or(|t| s.ts <= t) {
                             let samp = s.clone();
                             // Ensure stage field reflects stage from series key
                             // (already embedded via id, but keep as-is)
@@ -469,7 +470,7 @@ impl TimeSeriesStore {
         for s in all_samples {
             seen.insert(s.id.clone(), s);
         }
-        for (_, samp) in db_map.iter() {
+        for samp in db_map.values() {
             // DB sample ids embed their `namespace`, `metric` and `stage`
             // segments (`namespace::metric::stage::ts::seq`; legacy rows use
             // single colons). Every segment must match the query: a substring
@@ -483,20 +484,19 @@ impl TimeSeriesStore {
             if id_metric != Some(metric.as_str()) {
                 continue;
             }
-            if let Some(req_stage) = stage {
-                if id_stage != Some(req_stage) {
-                    continue;
-                }
+            if let Some(req_stage) = stage
+                && id_stage != Some(req_stage)
+            {
+                continue;
             }
             // Include DB sample if it matches range
-            if from.map_or(true, |f| samp.ts >= f) && to.map_or(true, |t| samp.ts <= t) {
+            if from.is_none_or(|f| samp.ts >= f) && to.is_none_or(|t| samp.ts <= t) {
                 seen.insert(samp.id.clone(), samp.clone());
             }
         }
 
         let mut result_samples: Vec<Sample> = seen.into_values().collect();
-        result_samples
-            .sort_by(|a, b| (a.ts, a.seq, a.id.clone()).cmp(&(b.ts, b.seq, b.id.clone())));
+        result_samples.sort_by_key(|a| (a.ts, a.seq, a.id.clone()));
 
         // Compute aggregate
         let count = result_samples.len() as u64;

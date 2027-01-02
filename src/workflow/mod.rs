@@ -6,11 +6,5 @@
 pub mod connector;
 pub mod machine;
 
-pub use connector::{
-    resolve_workflow_connector, GitWorkflowConnector, ManifestWorkflowConnector,
-    TriggerInstallReport, WorkflowConnector,
-};
-pub use machine::{
-    evaluate_workflow_transition, WorkflowEdgeSpec, WorkflowEvent, WorkflowStage,
-    WorkflowTransitionOutcome, WORKFLOW_TABLE,
-};
+pub use connector::resolve_workflow_connector;
+pub use machine::{WORKFLOW_TABLE, WorkflowEvent, WorkflowStage, evaluate_workflow_transition};

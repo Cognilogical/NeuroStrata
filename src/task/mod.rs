@@ -11,43 +11,47 @@ pub mod gate;
 pub mod graph_advisories;
 pub mod harness_plugins;
 mod hit_visibility;
-use hit_visibility::{rule_hit_is_visible, RuleHitVisibility};
+use hit_visibility::{RuleHitVisibility, rule_hit_is_visible};
 pub mod intake;
 pub mod intent;
 pub mod machine;
+mod notes_page;
 pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
 mod replacement;
+pub use receipt_renewal::record_tool_receipt_renewing_from;
+#[cfg(test)]
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
 mod rule_reread;
 mod ruling_text;
 pub mod session_events;
+pub(crate) mod similar_tasks;
 
 use replacement::refuse_write_to_replaced;
 pub(crate) use replacement::{
     changed_while_read, lock_task_supersede, refuse_other_row, replaced_by,
 };
 pub(crate) use rule_reread::GoldenRule;
-use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
+use rule_reread::{RereadRules, RuleFields, reread_public_golden_rules};
 use ruling_text::ruling_nudge;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
 
 use crate::formal_kernel::{
-    evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
+    KernelClaimDecision, KernelClaimState, KernelHolderRelation, evaluate_claim_decision,
 };
 use crate::judgment::DeduplicationChecker;
 
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use intake::undisposed_high_confidence_obligations;
-use machine::{annotate, apply, Ctx, Status, Task};
-use serde_json::{json, Map, Value};
+use machine::{Ctx, Status, Task, annotate, apply};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use unicode_segmentation::UnicodeSegmentation;
@@ -234,10 +238,12 @@ fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
 /// The `redactions` reply field: one `{"category": ...}` per secret replaced,
 /// empty when none. Never the secret itself.
 fn redactions_json(found: &[&'static str]) -> Value {
-    json!(found
-        .iter()
-        .map(|category| json!({ "category": category }))
-        .collect::<Vec<_>>())
+    json!(
+        found
+            .iter()
+            .map(|category| json!({ "category": category }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// Whether the effective caller `principal` may read this row. `None` is an
@@ -906,10 +912,10 @@ async fn activate_staged_follow_up(
     if !follow_up_is_staged(&payload) || replacement::takes_no_work(&payload.metadata) {
         return Ok(false);
     }
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
-            t.remove("follow_up_staged");
-        }
+    if let Some(obj) = payload.metadata.as_object_mut()
+        && let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut)
+    {
+        t.remove("follow_up_staged");
     }
     let task = Task {
         id: id.to_string(),
@@ -967,11 +973,14 @@ fn is_ready(
 
 /// The base record every tool returns alongside its own fields.
 ///
-/// The note history is the crash-recovery read: a fresh claim (a new
-/// session, or one taking over a stale claim) gets it whole to see where the
-/// work stopped (`with_history`). Every other reply goes to the session that
-/// wrote that history -- claims are exclusive per session -- so it carries
-/// only `history_count`; task_list returns the history on request.
+/// `with_history` puts the whole note history in `history`; otherwise only
+/// `history_count`. Replies that go to the session that wrote that history --
+/// claims are exclusive per session -- carry only the count; task_list
+/// returns the history on request. The crash-recovery read (a fresh claim by
+/// a new session, or one taking over a stale claim) and task_get start from
+/// the whole history and cut it to the latest notes and the handoff
+/// ([`notes_page::put_recent`]); a fresh claim also adds a pointer to older
+/// pages ([`fresh_claim_summary`]).
 pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Value {
     let task = payload.metadata.get("task");
     let field = |key: &str| {
@@ -1234,10 +1243,10 @@ pub fn stage_task_transition_at(
             "updated_at".to_string(),
             serde_json::Value::String(at.clone()),
         );
-        if let Some(history) = task_obj.get_mut("history").and_then(|h| h.as_array_mut()) {
-            if let Some(last) = history.last_mut().and_then(|e| e.as_object_mut()) {
-                last.insert("at".to_string(), serde_json::Value::String(at));
-            }
+        if let Some(history) = task_obj.get_mut("history").and_then(|h| h.as_array_mut())
+            && let Some(last) = history.last_mut().and_then(|e| e.as_object_mut())
+        {
+            last.insert("at".to_string(), serde_json::Value::String(at));
         }
     }
 
@@ -2604,7 +2613,7 @@ fn claim_reply_view(task: Option<&Value>, now: i64) -> Value {
 
 /// Sent beside `related_rulings_already_delivered`: a context can be emptied,
 /// or a reply lost, without the daemon hearing of it.
-const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id and include_history: true.";
+const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id: notes_query with words you expect in it, or page back from the newest note with notes_limit and then notes_before (each page's next_before), and read every note whose at falls in the same UTC second as the marker's (a stored at may be Unix seconds or carry fractions, so compare the time, not the string; several notes can share one second, across pages) to find the ruling by its text.";
 
 /// Leaves out of a task reply (`neurostrata_task_get` or
 /// `neurostrata_task_claim`) each related ruling the session's context
@@ -2617,7 +2626,7 @@ fn leave_out_delivered_rulings(
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
 ) -> Vec<String> {
-    use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
+    use crate::context::delivered::{DeliveryItem, delivery_key, plan_once};
     let Some(rulings) = reply["related_rulings"].as_array().cloned() else {
         return Vec::new();
     };
@@ -2731,35 +2740,33 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
     if let Some(obj) = restored.as_object_mut() {
         obj.remove("already_delivered");
         obj.remove("already_delivered_note");
-        if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-            if let Some(held_arr) = held.as_array() {
-                match obj.get_mut("golden_rules") {
-                    Some(golden) if golden.is_array() => {
-                        if let Some(golden_arr) = golden.as_array_mut() {
-                            let existing: std::collections::HashSet<String> = golden_arr
-                                .iter()
-                                .filter_map(|v| {
-                                    v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
-                                })
-                                .collect();
-                            let mut merged: Vec<Value> = held_arr
-                                .iter()
-                                .filter(|v| {
-                                    v.get("id")
-                                        .and_then(|x| x.as_str())
-                                        .map(|id| !existing.contains(id))
-                                        .unwrap_or(true)
-                                })
-                                .cloned()
-                                .collect();
-                            merged.append(golden_arr);
-                            *golden_arr = merged;
-                        }
+        if let Some(held) = obj.remove("held_golden_rules_snapshot")
+            && let Some(held_arr) = held.as_array()
+        {
+            match obj.get_mut("golden_rules") {
+                Some(golden) if golden.is_array() => {
+                    if let Some(golden_arr) = golden.as_array_mut() {
+                        let existing: std::collections::HashSet<String> = golden_arr
+                            .iter()
+                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                            .collect();
+                        let mut merged: Vec<Value> = held_arr
+                            .iter()
+                            .filter(|v| {
+                                v.get("id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|id| !existing.contains(id))
+                                    .unwrap_or(true)
+                            })
+                            .cloned()
+                            .collect();
+                        merged.append(golden_arr);
+                        *golden_arr = merged;
                     }
-                    _ => {
-                        // golden_rules absent or not an array: preserve the held snapshot.
-                        obj.insert("golden_rules".to_owned(), Value::Array(held_arr.clone()));
-                    }
+                }
+                _ => {
+                    // golden_rules absent or not an array: preserve the held snapshot.
+                    obj.insert("golden_rules".to_owned(), Value::Array(held_arr.clone()));
                 }
             }
         }
@@ -4160,15 +4167,15 @@ fn persist_session_file_classified(
         }
     }
 
-    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
-        if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
-            tracing::warn!(
-                operation = "persist_active_session",
-                path = %session_path.display(),
-                error = %err,
-                "could not write the session file"
-            );
-        }
+    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active)
+        && let Err(err) = harness_plugins::write_atomically(&session_path, &serialized)
+    {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %session_path.display(),
+            error = %err,
+            "could not write the session file"
+        );
     }
 }
 
@@ -5595,35 +5602,33 @@ pub(crate) fn session_root_denial(
         Err(err) => {
             return Some(RootDenial::UnreadableSessionFile(format!(
                 "an active_session.json that could not be read ({err})"
-            )))
+            )));
         }
     };
-    if let Some(active) = active {
-        if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
-            let existing = existing.trim();
-            if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
-                return Some(Foreign(format!(
-                    "an active_session.json for namespace '{existing}'"
-                )));
-            }
+    if let Some(active) = active
+        && let Some(existing) = active.get("namespace").and_then(Value::as_str)
+    {
+        let existing = existing.trim();
+        if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
+            return Some(Foreign(format!(
+                "an active_session.json for namespace '{existing}'"
+            )));
         }
     }
-    if !marker_matches {
-        if let Some(reg) = registry_root {
-            let root_main = crate::paths::main_checkout_root(&root.to_string_lossy());
-            let reg_main = crate::paths::main_checkout_root(&reg.to_string_lossy());
-            if let (Some(root_main), Some(reg_main)) = (root_main, reg_main) {
-                if !crate::paths::same_location(
-                    &root_main.to_string_lossy(),
-                    &reg_main.to_string_lossy(),
-                ) {
-                    return Some(Foreign(format!(
-                        "a different git checkout ({}) than the registry root ({})",
-                        root_main.display(),
-                        reg_main.display()
-                    )));
-                }
-            }
+    if !marker_matches && let Some(reg) = registry_root {
+        let root_main = crate::paths::main_checkout_root(&root.to_string_lossy());
+        let reg_main = crate::paths::main_checkout_root(&reg.to_string_lossy());
+        if let (Some(root_main), Some(reg_main)) = (root_main, reg_main)
+            && !crate::paths::same_location(
+                &root_main.to_string_lossy(),
+                &reg_main.to_string_lossy(),
+            )
+        {
+            return Some(Foreign(format!(
+                "a different git checkout ({}) than the registry root ({})",
+                root_main.display(),
+                reg_main.display()
+            )));
         }
     }
     None
@@ -6321,10 +6326,10 @@ async fn refresh_session_file_with_proof(
     // The task selected as the file's active top-level is live by construction
     // (revalidated above). Its holder must be attestable even if the pre-lock
     // scan missed it.
-    if let Some((_, ref payload)) = fresh {
-        if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
-            scan.verified_live.insert(holder.to_string());
-        }
+    if let Some((_, ref payload)) = fresh
+        && let Some(holder) = claim::holder_of(payload.metadata.get("task"))
+    {
+        scan.verified_live.insert(holder.to_string());
     }
     persist_active_session_file_async(
         project_root,
@@ -6437,15 +6442,15 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
 
     let mut seen = HashSet::new();
     let mut candidates: Vec<(std::path::PathBuf, bool)> = Vec::new();
-    if let Some(root) = explicit_root {
-        if seen.insert(root.join(".NeuroStrata")) {
-            candidates.push((root, true));
-        }
+    if let Some(root) = explicit_root
+        && seen.insert(root.join(".NeuroStrata"))
+    {
+        candidates.push((root, true));
     }
-    if let Some(root) = registry_root.clone() {
-        if seen.insert(root.join(".NeuroStrata")) {
-            candidates.push((root, false));
-        }
+    if let Some(root) = registry_root.clone()
+        && seen.insert(root.join(".NeuroStrata"))
+    {
+        candidates.push((root, false));
     }
     if candidates.is_empty() {
         return;
@@ -7269,15 +7274,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 return Ok(());
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
-            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
-                if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
-                    tracing::warn!(
-                        operation = "clear_finished_task",
-                        path = %write_path.display(),
-                        error = %err,
-                        "could not write the cleaned session file"
-                    );
-                }
+            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active)
+                && let Err(err) = harness_plugins::write_atomically(&write_path, &serialized)
+            {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %write_path.display(),
+                    error = %err,
+                    "could not write the cleaned session file"
+                );
             }
             Ok(())
         })
@@ -8375,7 +8380,7 @@ fn leave_out_delivered(
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
 ) -> Vec<String> {
-    use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
+    use crate::context::delivered::{DeliveryItem, delivery_key, plan_once};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
     // Plan over every memory list (golden_rules, items, normative_memories,
     // structural_anchors). Some rows may appear in only one list after #743
@@ -8772,10 +8777,10 @@ pub fn resolve_session_root_dir(dir: &std::path::Path) -> std::path::PathBuf {
         // project. Hand back the home folder, which every writer rejects.
         let check = dunce::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
         for home in session_home_dirs() {
-            if let Ok(canonical) = dunce::canonicalize(&home) {
-                if check.starts_with(&canonical) {
-                    return canonical;
-                }
+            if let Ok(canonical) = dunce::canonicalize(&home)
+                && check.starts_with(&canonical)
+            {
+                return canonical;
             }
         }
     }
@@ -8793,7 +8798,7 @@ static TEST_HOME_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::
 /// Also treat `home` as a home folder until the guard drops. Hold
 /// `daemon::project_root_env_test_lock()` while the guard lives.
 #[cfg(test)]
-pub(crate) fn override_home_dir_for_test(home: &std::path::Path) -> impl Drop {
+pub(crate) fn override_home_dir_for_test(home: &std::path::Path) -> impl Drop + use<> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -9003,10 +9008,9 @@ pub(crate) async fn receipt_ledger_root_for_caller(
                 .get("project_root")
                 .and_then(Value::as_str)
                 .filter(|p| !p.trim().is_empty())
+                && let Some(root) = walk_to_worktree_marker(std::path::Path::new(p))
             {
-                if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
-                    return Some(root);
-                }
+                return Some(root);
             }
         }
         Ok(None) | Ok(Some(_)) => {}
@@ -9028,10 +9032,9 @@ pub(crate) async fn receipt_ledger_root_for_caller(
                 .metadata
                 .get("absolute_path")
                 .and_then(Value::as_str)
+                && let Some(root) = walk_to_worktree_marker(std::path::Path::new(p))
             {
-                if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
-                    return Some(root);
-                }
+                return Some(root);
             }
         }
     }
@@ -9193,20 +9196,20 @@ async fn record_graph_query_inner(
             }
         }
     }
-    if project_root.is_none() && !hint_under_home {
-        if let Ok(dirs) = store.list(&ns, None, Some("directory")).await {
-            for d in &dirs {
-                if let Some(p) = d
-                    .payload
-                    .metadata
-                    .get("absolute_path")
-                    .and_then(|v| v.as_str())
-                {
-                    if std::path::Path::new(p).join(".git").exists() {
-                        project_root = Some(p.to_string());
-                        break;
-                    }
-                }
+    if project_root.is_none()
+        && !hint_under_home
+        && let Ok(dirs) = store.list(&ns, None, Some("directory")).await
+    {
+        for d in &dirs {
+            if let Some(p) = d
+                .payload
+                .metadata
+                .get("absolute_path")
+                .and_then(|v| v.as_str())
+                && std::path::Path::new(p).join(".git").exists()
+            {
+                project_root = Some(p.to_string());
+                break;
             }
         }
     }
@@ -9368,7 +9371,7 @@ pub async fn task_create_with_delivery(
         Some(other) => {
             return format!(
                 "ERROR: neurostrata_task_create.include_context must be a boolean, got {other}"
-            )
+            );
         }
     };
     let principal =
@@ -9393,10 +9396,10 @@ pub async fn task_create_with_delivery(
     // The parent id is an address checked before resolve_namespace lists the
     // catalog; a malformed value must never reach a store read.
     let mut parent_id = arg_str(&args, "parent_id").map(|s| s.to_string());
-    if let Some(parent) = &parent_id {
-        if let Err(e) = crate::domain::validate_id(parent) {
-            return e.to_string();
-        }
+    if let Some(parent) = &parent_id
+        && let Err(e) = crate::domain::validate_id(parent)
+    {
+        return e.to_string();
     }
     let mut redactions = Vec::new();
     let title = match arg_str(&args, "title") {
@@ -9419,10 +9422,10 @@ pub async fn task_create_with_delivery(
         }
     };
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Some(parent) = &parent_id {
-        if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
-            return e.to_string();
-        }
+    if let Some(parent) = &parent_id
+        && let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace)
+    {
+        return e.to_string();
     }
 
     // A typo'd namespace would silently fork the stratum. New projects seed
@@ -9523,15 +9526,41 @@ pub async fn task_create_with_delivery(
     .await
     {
         Ok((id, mut payload)) => {
+            // The task is written first: the lookup only lists similar work
+            // and never stops the create. The title is embedded again only
+            // when the context or the lookup will use it.
+            let lookup_runs = similar_tasks::cutoff_applies_to(&emb.embedding_descriptor());
+            let vector = if include_context || lookup_runs {
+                emb.embed(&payload.content).await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "task_create: could not embed the title again");
+                    Vec::new()
+                })
+            } else {
+                Vec::new()
+            };
+            let similar = if lookup_runs {
+                similar_tasks::find(
+                    store.as_ref(),
+                    emb.as_ref(),
+                    &namespace,
+                    &id,
+                    &vector,
+                    &principal,
+                )
+                .await
+            } else {
+                similar_tasks::SimilarTasks::Failed(similar_tasks::MODEL_UNSUPPORTED)
+            };
             if !include_context {
-                return encode_task_reply(json!({
+                let mut reply = json!({
                     "id": id,
                     "namespace": namespace,
                     "task": task_summary(&id, &payload, false),
                     "redactions": redactions_json(&redactions),
-                }));
+                });
+                similar.add_to(&mut reply);
+                return encode_task_reply(reply);
             }
-            let vector = emb.embed(&payload.content).await.unwrap_or_default();
             let (mut hits_json, subagent_prompt) =
                 build_task_graph_context_with_delivery_for_principal(
                     &store,
@@ -9604,90 +9633,78 @@ pub async fn task_create_with_delivery(
                 // full row was not delivered before (short->full mode switch). If the
                 // full-row key is already delivered, keep held (full->full).
                 let mut restored = hits_json;
-                if let Some(obj) = restored.as_object_mut() {
-                    if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                        if let (Some(golden), Some(held_arr)) =
-                            (obj.get_mut("golden_rules"), held.as_array())
-                        {
-                            if let Some(golden_arr) = golden.as_array_mut() {
-                                let existing: std::collections::HashSet<String> = golden_arr
-                                    .iter()
-                                    .filter_map(|v| {
-                                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
-                                    })
-                                    .collect();
-                                let mut resend_ids: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                if let Some(ref mut k) = keys {
-                                    for row in held_arr.iter() {
-                                        let id = row
-                                            .get("id")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or_default()
-                                            .to_string();
-                                        if existing.contains(&id) {
-                                            continue;
-                                        }
-                                        let meta_key = crate::context::delivered::delivery_key(
-                                            &id,
-                                            &metadata_fingerprint(row),
-                                        );
-                                        let full_key = crate::context::delivered::delivery_key(
-                                            &id,
-                                            &full_row_text(row),
-                                        );
-                                        // The decision is the fingerprint alone: it
-                                        // suppresses an unchanged resend, while content
-                                        // or metadata changes miss.
-                                        let already = reply_scope.as_ref().is_some_and(|rc| {
-                                            delivered.is_delivered(&rc.scope, &meta_key)
-                                        });
-                                        if already {
-                                            continue;
-                                        }
-                                        resend_ids.insert(id.clone());
-                                        // Record only keys for the form actually sent (full row).
-                                        k.push(meta_key);
-                                        k.push(full_key);
-                                    }
-                                } else {
-                                    for row in held_arr.iter() {
-                                        if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                                            if !existing.contains(id) {
-                                                resend_ids.insert(id.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                                let mut merged: Vec<Value> = held_arr
-                                    .iter()
-                                    .filter(|v| {
-                                        v.get("id")
-                                            .and_then(|x| x.as_str())
-                                            .map(|id| resend_ids.contains(id))
-                                            .unwrap_or(false)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                merged.append(golden_arr);
-                                *golden_arr = merged;
-                                if !resend_ids.is_empty() {
-                                    if let Some(ad) = obj
-                                        .get_mut("already_delivered")
-                                        .and_then(|v| v.as_array_mut())
-                                    {
-                                        ad.retain(|v| {
-                                            v.as_str()
-                                                .map(|s| !resend_ids.contains(s))
-                                                .unwrap_or(true)
-                                        });
-                                        if ad.is_empty() {
-                                            obj.remove("already_delivered");
-                                            obj.remove("already_delivered_note");
-                                        }
-                                    }
-                                }
+                if let Some(obj) = restored.as_object_mut()
+                    && let Some(held) = obj.remove("held_golden_rules_snapshot")
+                    && let (Some(golden), Some(held_arr)) =
+                        (obj.get_mut("golden_rules"), held.as_array())
+                    && let Some(golden_arr) = golden.as_array_mut()
+                {
+                    let existing: std::collections::HashSet<String> = golden_arr
+                        .iter()
+                        .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                        .collect();
+                    let mut resend_ids: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Some(ref mut k) = keys {
+                        for row in held_arr.iter() {
+                            let id = row
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if existing.contains(&id) {
+                                continue;
                             }
+                            let meta_key = crate::context::delivered::delivery_key(
+                                &id,
+                                &metadata_fingerprint(row),
+                            );
+                            let full_key =
+                                crate::context::delivered::delivery_key(&id, &full_row_text(row));
+                            // The decision is the fingerprint alone: it
+                            // suppresses an unchanged resend, while content
+                            // or metadata changes miss.
+                            let already = reply_scope
+                                .as_ref()
+                                .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
+                            if already {
+                                continue;
+                            }
+                            resend_ids.insert(id.clone());
+                            // Record only keys for the form actually sent (full row).
+                            k.push(meta_key);
+                            k.push(full_key);
+                        }
+                    } else {
+                        for row in held_arr.iter() {
+                            if let Some(id) = row.get("id").and_then(|v| v.as_str())
+                                && !existing.contains(id)
+                            {
+                                resend_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                    let mut merged: Vec<Value> = held_arr
+                        .iter()
+                        .filter(|v| {
+                            v.get("id")
+                                .and_then(|x| x.as_str())
+                                .map(|id| resend_ids.contains(id))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
+                    merged.append(golden_arr);
+                    *golden_arr = merged;
+                    if !resend_ids.is_empty()
+                        && let Some(ad) = obj
+                            .get_mut("already_delivered")
+                            .and_then(|v| v.as_array_mut())
+                    {
+                        ad.retain(|v| v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true));
+                        if ad.is_empty() {
+                            obj.remove("already_delivered");
+                            obj.remove("already_delivered_note");
                         }
                     }
                 }
@@ -9698,41 +9715,41 @@ pub async fn task_create_with_delivery(
             if let Some(obj) = hits_for_reply.as_object_mut() {
                 obj.remove("held_golden_rules_snapshot");
             }
-            if !stale_epoch {
-                if let Some((rc, keys)) = reply_scope.zip(keys) {
-                    #[cfg(test)]
-                    if let Some(hook) = take_task_delivery_before_record_hook() {
-                        hook();
-                    }
-                    if !delivered
-                        .record_with_generation(
-                            &rc.scope,
-                            Some(rc.epoch),
-                            Some(rc.generation),
-                            rc.request.as_deref(),
-                            rc.pending,
-                            &keys,
-                        )
-                        .is_recorded()
-                    {
-                        // The record was refused (stale epoch, wildcard recovery,
-                        // or given-up request): the new context never got what
-                        // this reply left out, so send it whole.
-                        hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
-                        if let Some(obj) = hits_for_reply.as_object_mut() {
-                            obj.remove("held_golden_rules_snapshot");
-                        }
+            if !stale_epoch && let Some((rc, keys)) = reply_scope.zip(keys) {
+                #[cfg(test)]
+                if let Some(hook) = take_task_delivery_before_record_hook() {
+                    hook();
+                }
+                if !delivered
+                    .record_with_generation(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        Some(rc.generation),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    )
+                    .is_recorded()
+                {
+                    // The record was refused (stale epoch, wildcard recovery,
+                    // or given-up request): the new context never got what
+                    // this reply left out, so send it whole.
+                    hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
+                    if let Some(obj) = hits_for_reply.as_object_mut() {
+                        obj.remove("held_golden_rules_snapshot");
                     }
                 }
             }
-            encode_task_reply(json!({
+            let mut reply = json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }))
+            });
+            similar.add_to(&mut reply);
+            encode_task_reply(reply)
         }
         Err(e) => e,
     }
@@ -10143,10 +10160,10 @@ async fn resolve_task_scope(
     if let Some(ref r) = explicit_root {
         candidates.push(r.clone());
     } else {
-        if let Some(r) = registry_root {
-            if !candidates.contains(&r) {
-                candidates.push(r);
-            }
+        if let Some(r) = registry_root
+            && !candidates.contains(&r)
+        {
+            candidates.push(r);
         }
         if !candidates.contains(&daemon_root) {
             candidates.push(daemon_root.clone());
@@ -10169,15 +10186,15 @@ async fn resolve_task_scope(
     if let Some(explicit_branch) = arg_str(args, "branch") {
         scope.branch = Some(explicit_branch.to_string());
     }
-    if scope.worktree.is_none() {
-        if let Some(ref explicit_wt) = explicit_root {
-            let root_dir = resolve_session_root_dir(explicit_wt);
-            let canonical = root_dir
-                .canonicalize()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| root_dir.to_string_lossy().into_owned());
-            scope.worktree = Some(canonical);
-        }
+    if scope.worktree.is_none()
+        && let Some(ref explicit_wt) = explicit_root
+    {
+        let root_dir = resolve_session_root_dir(explicit_wt);
+        let canonical = root_dir
+            .canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| root_dir.to_string_lossy().into_owned());
+        scope.worktree = Some(canonical);
     }
     Ok((chosen_root, scope))
 }
@@ -10957,6 +10974,17 @@ pub async fn task_claim_with_delivery(
     {
         Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
         Ok(ClaimOutcome::Held { wrote, scope }) => {
+            // Read before the save: a refusal after it would report BLOCKED
+            // for a claim already committed.
+            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+            let registry_root = match registry_project_root(&store, &namespace).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return format!(
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    );
+                }
+            };
             if wrote {
                 task.payload =
                     task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -10976,15 +11004,6 @@ pub async fn task_claim_with_delivery(
             // a missing/stale session-map entry (e.g. after cleanup race)
             // must be restored so this session's context lookup resolves
             // to its own task.
-            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = match registry_project_root(&store, &namespace).await {
-                Ok(r) => r,
-                Err(e) => {
-                    return format!(
-                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-                    );
-                }
-            };
             // A repeat that names no worktree or project root keeps the claim
             // where it is recorded: its `cwd` (the proxy's folder) is where
             // the session runs, not where the task belongs.
@@ -11023,40 +11042,39 @@ pub async fn task_claim_with_delivery(
                     );
                 }
             }
-            if let Some(root) = session_root {
-                if session_root_denied(
+            if let Some(root) = session_root
+                && session_root_denied(
                     &root,
                     &namespace,
                     registry_root.as_deref(),
                     &session_home_dirs(),
                 )
                 .is_none()
-                {
-                    // One refresh call for both outcomes of the rule read, so
-                    // a failed read cannot sign what a healthy one would not.
-                    let claimed = may_sign.then_some((id.as_str(), &task.payload));
-                    let golden = match try_collect_golden_rules_public(&store, &namespace).await {
-                        Ok(golden) => Some(golden),
-                        Err(err) => {
-                            tracing::warn!(
-                                operation = "task_claim",
-                                task_id = %id,
-                                error = %err,
-                                "could not read Golden Rules; the session file keeps its rules"
-                            );
-                            None
-                        }
-                    };
-                    refresh_active_session_file_or_keep_rules(
-                        &store,
-                        &root,
-                        &namespace,
-                        golden.as_deref(),
-                        claimed,
-                        None,
-                    )
-                    .await;
-                }
+            {
+                // One refresh call for both outcomes of the rule read, so
+                // a failed read cannot sign what a healthy one would not.
+                let claimed = may_sign.then_some((id.as_str(), &task.payload));
+                let golden = match try_collect_golden_rules_public(&store, &namespace).await {
+                    Ok(golden) => Some(golden),
+                    Err(err) => {
+                        tracing::warn!(
+                            operation = "task_claim",
+                            task_id = %id,
+                            error = %err,
+                            "could not read Golden Rules; the session file keeps its rules"
+                        );
+                        None
+                    }
+                };
+                refresh_active_session_file_or_keep_rules(
+                    &store,
+                    &root,
+                    &namespace,
+                    golden.as_deref(),
+                    claimed,
+                    None,
+                )
+                .await;
             }
             let mut body = json!({
                 "id": id,
@@ -11130,6 +11148,17 @@ pub async fn task_claim_with_delivery(
         );
         obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
+    // Read before the save: a refusal after it would report BLOCKED for a
+    // claim already committed.
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+            );
+        }
+    };
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
     task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -11148,15 +11177,7 @@ pub async fn task_claim_with_delivery(
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
-    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = match registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            return format!(
-                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-            );
-        }
-    };
+    // The registry root was read before the save.
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -11246,14 +11267,15 @@ pub async fn task_claim_with_delivery(
     }
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
-    // A fresh claim is the crash-recovery read: it carries the whole history.
+    // A fresh claim is the crash-recovery read: the handoff whole, the latest
+    // notes, and one line on reading older ones in pages with task_get.
     let mut reply = json!({
         "id": id,
         "namespace": namespace,
         "status": task.status().as_str(),
         "claimed": true,
         "transition": { "from": from.as_str(), "to": "in_progress" },
-        "task": task_summary(&id, &task.payload, true),
+        "task": fresh_claim_summary(&id, &task.payload),
         "claim": claim_reply_view(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
@@ -11293,12 +11315,10 @@ pub async fn task_claim_with_delivery(
     // context, so a stale reply sends them whole instead of naming them
     // already delivered. Kept so a refused record below can put them back.
     let rulings_before = ruling_sections(&reply);
-    if !stale_epoch {
-        if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
-            keys.extend(leave_out_delivered_rulings(
-                &mut reply, delivered, &rc.scope,
-            ));
-        }
+    if !stale_epoch && let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
+        keys.extend(leave_out_delivered_rulings(
+            &mut reply, delivered, &rc.scope,
+        ));
     }
     let mut ctx = if stale_epoch {
         // Stale epoch: nothing was delivered in the new epoch, so restore
@@ -11309,86 +11329,75 @@ pub async fn task_claim_with_delivery(
         // full row was not delivered before (short->full mode switch). If the
         // full-row key is already delivered, keep held (full->full).
         let mut restored = hits_json;
-        if let Some(obj) = restored.as_object_mut() {
-            if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                if let (Some(golden), Some(held_arr)) =
-                    (obj.get_mut("golden_rules"), held.as_array())
-                {
-                    if let Some(golden_arr) = golden.as_array_mut() {
-                        let existing: std::collections::HashSet<String> = golden_arr
-                            .iter()
-                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
-                            .collect();
-                        let mut resend_ids: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        if let Some(ref mut k) = keys {
-                            for row in held_arr.iter() {
-                                let id = row
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                if existing.contains(&id) {
-                                    continue;
-                                }
-                                let meta_key = crate::context::delivered::delivery_key(
-                                    &id,
-                                    &metadata_fingerprint(row),
-                                );
-                                let full_key = crate::context::delivered::delivery_key(
-                                    &id,
-                                    &full_row_text(row),
-                                );
-                                // The decision is the fingerprint alone: it
-                                // suppresses an unchanged resend, while content or
-                                // metadata changes miss.
-                                let already = reply_scope
-                                    .as_ref()
-                                    .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
-                                if already {
-                                    continue;
-                                }
-                                resend_ids.insert(id.clone());
-                                // Record only keys for the form actually sent (full row).
-                                k.push(meta_key);
-                                k.push(full_key);
-                            }
-                        } else {
-                            for row in held_arr.iter() {
-                                if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                                    if !existing.contains(id) {
-                                        resend_ids.insert(id.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        let mut merged: Vec<Value> = held_arr
-                            .iter()
-                            .filter(|v| {
-                                v.get("id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|id| resend_ids.contains(id))
-                                    .unwrap_or(false)
-                            })
-                            .cloned()
-                            .collect();
-                        merged.append(golden_arr);
-                        *golden_arr = merged;
-                        if !resend_ids.is_empty() {
-                            if let Some(ad) = obj
-                                .get_mut("already_delivered")
-                                .and_then(|v| v.as_array_mut())
-                            {
-                                ad.retain(|v| {
-                                    v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
-                                });
-                                if ad.is_empty() {
-                                    obj.remove("already_delivered");
-                                    obj.remove("already_delivered_note");
-                                }
-                            }
-                        }
+        if let Some(obj) = restored.as_object_mut()
+            && let Some(held) = obj.remove("held_golden_rules_snapshot")
+            && let (Some(golden), Some(held_arr)) = (obj.get_mut("golden_rules"), held.as_array())
+            && let Some(golden_arr) = golden.as_array_mut()
+        {
+            let existing: std::collections::HashSet<String> = golden_arr
+                .iter()
+                .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                .collect();
+            let mut resend_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Some(ref mut k) = keys {
+                for row in held_arr.iter() {
+                    let id = row
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if existing.contains(&id) {
+                        continue;
                     }
+                    let meta_key =
+                        crate::context::delivered::delivery_key(&id, &metadata_fingerprint(row));
+                    let full_key =
+                        crate::context::delivered::delivery_key(&id, &full_row_text(row));
+                    // The decision is the fingerprint alone: it
+                    // suppresses an unchanged resend, while content or
+                    // metadata changes miss.
+                    let already = reply_scope
+                        .as_ref()
+                        .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
+                    if already {
+                        continue;
+                    }
+                    resend_ids.insert(id.clone());
+                    // Record only keys for the form actually sent (full row).
+                    k.push(meta_key);
+                    k.push(full_key);
+                }
+            } else {
+                for row in held_arr.iter() {
+                    if let Some(id) = row.get("id").and_then(|v| v.as_str())
+                        && !existing.contains(id)
+                    {
+                        resend_ids.insert(id.to_string());
+                    }
+                }
+            }
+            let mut merged: Vec<Value> = held_arr
+                .iter()
+                .filter(|v| {
+                    v.get("id")
+                        .and_then(|x| x.as_str())
+                        .map(|id| resend_ids.contains(id))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            merged.append(golden_arr);
+            *golden_arr = merged;
+            if !resend_ids.is_empty()
+                && let Some(ad) = obj
+                    .get_mut("already_delivered")
+                    .and_then(|v| v.as_array_mut())
+            {
+                ad.retain(|v| v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true));
+                if ad.is_empty() {
+                    obj.remove("already_delivered");
+                    obj.remove("already_delivered_note");
                 }
             }
         }
@@ -11399,31 +11408,29 @@ pub async fn task_claim_with_delivery(
     if let Some(obj) = ctx.as_object_mut() {
         obj.remove("held_golden_rules_snapshot");
     }
-    if !stale_epoch {
-        if let Some((rc, keys)) = reply_scope.zip(keys) {
-            #[cfg(test)]
-            if let Some(hook) = take_task_delivery_before_record_hook() {
-                hook();
-            }
-            if !delivered
-                .record_with_generation(
-                    &rc.scope,
-                    Some(rc.epoch),
-                    Some(rc.generation),
-                    rc.request.as_deref(),
-                    rc.pending,
-                    &keys,
-                )
-                .is_recorded()
-            {
-                // The record was refused (stale epoch, wildcard recovery, or
-                // given-up request): the new context never got what this reply
-                // left out, so send it whole instead.
-                restore_ruling_sections(&mut reply, rulings_before);
-                ctx = restored_task_context(full_context_snapshot, full_rows);
-                if let Some(obj) = ctx.as_object_mut() {
-                    obj.remove("held_golden_rules_snapshot");
-                }
+    if !stale_epoch && let Some((rc, keys)) = reply_scope.zip(keys) {
+        #[cfg(test)]
+        if let Some(hook) = take_task_delivery_before_record_hook() {
+            hook();
+        }
+        if !delivered
+            .record_with_generation(
+                &rc.scope,
+                Some(rc.epoch),
+                Some(rc.generation),
+                rc.request.as_deref(),
+                rc.pending,
+                &keys,
+            )
+            .is_recorded()
+        {
+            // The record was refused (stale epoch, wildcard recovery, or
+            // given-up request): the new context never got what this reply
+            // left out, so send it whole instead.
+            restore_ruling_sections(&mut reply, rulings_before);
+            ctx = restored_task_context(full_context_snapshot, full_rows);
+            if let Some(obj) = ctx.as_object_mut() {
+                obj.remove("held_golden_rules_snapshot");
             }
         }
     }
@@ -11804,9 +11811,16 @@ pub async fn handle_task_update(
             // invariant, and task_update may be the only claim action a
             // session makes. `claim_into` judges the row's existing claim
             // (idempotent, live refusal, stale takeover) before any move. An
-            // Open row that still carries another holder's attribution is
-            // left to the bare move below, which keeps that attribution.
-            if claiming && caller_session.is_some() && (from_blocked || unclaimed) {
+            // Open legacy row with holder fields but no branch/worktree scope
+            // also takes a claim so the strict push gate can scope it; an Open
+            // row that already carries another holder's branch/worktree
+            // attribution is left to the bare move below.
+            let legacy_unscoped = from == Status::Open
+                && claim::is_legacy_unscoped(task.payload.metadata.get("task"));
+            if claiming
+                && caller_session.is_some()
+                && (from_blocked || unclaimed || legacy_unscoped)
+            {
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
@@ -11917,12 +11931,12 @@ pub async fn handle_task_update(
     // A rename that rides a status transition is still history: `apply`
     // records only the caller's note (or none), so annotate the rename fact
     // beside it rather than losing it from Working Memory.
-    if transition.is_some() {
-        if let Some(reason) = rename_note.clone() {
-            let mut hist_ctx = ctx.clone();
-            hist_ctx.reason = reason;
-            task = annotate(&task, &hist_ctx);
-        }
+    if transition.is_some()
+        && let Some(reason) = rename_note.clone()
+    {
+        let mut hist_ctx = ctx.clone();
+        hist_ctx.reason = reason;
+        task = annotate(&task, &hist_ctx);
     }
 
     // Parent and blocker changes are history facts too: a handoff reading the
@@ -11930,30 +11944,30 @@ pub async fn handle_task_update(
     // compared order-insensitively, and an unchanged value adds nothing.
     {
         let mut notes: Vec<String> = Vec::new();
-        if let Some((old_parents, new_parent, changed)) = &parent_plan {
-            if *changed {
-                let render = |ps: &[String]| {
-                    if ps.is_empty() {
-                        "none".to_string()
-                    } else if ps.len() == 1 {
-                        format!("'{}'", ps[0])
-                    } else {
-                        format!(
-                            "[{}]",
-                            ps.iter()
-                                .map(|id| format!("'{id}'"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    }
-                };
-                let new_parents: Vec<String> = new_parent.iter().cloned().collect();
-                notes.push(format!(
-                    "parent: {} -> {}",
-                    render(old_parents),
-                    render(&new_parents)
-                ));
-            }
+        if let Some((old_parents, new_parent, changed)) = &parent_plan
+            && *changed
+        {
+            let render = |ps: &[String]| {
+                if ps.is_empty() {
+                    "none".to_string()
+                } else if ps.len() == 1 {
+                    format!("'{}'", ps[0])
+                } else {
+                    format!(
+                        "[{}]",
+                        ps.iter()
+                            .map(|id| format!("'{id}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            };
+            let new_parents: Vec<String> = new_parent.iter().cloned().collect();
+            notes.push(format!(
+                "parent: {} -> {}",
+                render(old_parents),
+                render(&new_parents)
+            ));
         }
         if has_blocked_by {
             let mut before = blocked_by_of(&task.payload);
@@ -11986,10 +12000,10 @@ pub async fn handle_task_update(
     // matching the old words.
     if let Some(t) = &new_title {
         task.payload.content = t.clone();
-        if rename_note.is_some() {
-            if let Some(precomputed) = &precomputed_title_vector {
-                vector = precomputed.clone();
-            }
+        if rename_note.is_some()
+            && let Some(precomputed) = &precomputed_title_vector
+        {
+            vector = precomputed.clone();
         }
     }
 
@@ -12081,46 +12095,24 @@ pub async fn handle_task_update(
     // The parent lives at the top level of metadata, as create writes it. The
     // upsert below materializes the new parent's CONTAINS edge from this
     // declaration; stale old-parent edges are reconciled after the save.
-    if let Some((_, new_parent, changed)) = &parent_plan {
-        if *changed {
-            if !task.payload.metadata.is_object() {
-                task.payload.metadata = json!({});
-            }
-            if let Some(meta) = task.payload.metadata.as_object_mut() {
-                match new_parent {
-                    Some(parent) => {
-                        meta.insert("contained_by".to_string(), json!([parent]));
-                    }
-                    None => {
-                        meta.remove("contained_by");
-                    }
+    if let Some((_, new_parent, changed)) = &parent_plan
+        && *changed
+    {
+        if !task.payload.metadata.is_object() {
+            task.payload.metadata = json!({});
+        }
+        if let Some(meta) = task.payload.metadata.as_object_mut() {
+            match new_parent {
+                Some(parent) => {
+                    meta.insert("contained_by".to_string(), json!([parent]));
+                }
+                None => {
+                    meta.remove("contained_by");
                 }
             }
         }
     }
 
-    // Sanitize before saving: drop entries whose row visibility/retirement
-    // cannot be verified.
-    task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
-    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
-        return e;
-    }
-    // Reconcile containment edges whenever parent_id was supplied, even when
-    // the logical parent did not change, so a retry after a failed cleanup
-    // converges by removing stale old edges.
-    if let Some((_, new_parent, _)) = &parent_plan {
-        let keep: Vec<String> = new_parent.iter().cloned().collect();
-        if let Err(e) = store
-            .reconcile_contains_parents(&namespace, &id, &keep)
-            .await
-        {
-            return format!(
-                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}",
-                id, e
-            );
-        }
-    }
-    drop(parent_guard);
     // The session file is only refreshed for a real claim: a holder-less
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
@@ -12138,10 +12130,11 @@ pub async fn handle_task_update(
     );
     let blocked_return =
         from == Status::Blocked && task.status() == Status::InProgress && caller_matches_holder;
-    let should_refresh = effective_session.is_some() && (new_claim || blocked_return);
-    if from == Status::InProgress && task.status() != Status::InProgress {
-        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
-    } else if should_refresh {
+    let finished = from == Status::InProgress && task.status() != Status::InProgress;
+    let should_refresh = !finished && effective_session.is_some() && (new_claim || blocked_return);
+    // The refresh's roots are read before the save: a refusal after it would
+    // report BLOCKED for a claim already committed.
+    let refresh_roots = if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
         let registry_root = match registry_project_root(&store, &namespace).await {
             Ok(r) => r,
@@ -12167,12 +12160,43 @@ pub async fn handle_task_update(
                 );
             }
         };
+        Some((explicit_root, registry_root, session_root))
+    } else {
+        None
+    };
+    // Sanitize before saving: drop entries whose row visibility/retirement
+    // cannot be verified.
+    task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
+    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
+        return e;
+    }
+    // Reconcile containment edges whenever parent_id was supplied, even when
+    // the logical parent did not change, so a retry after a failed cleanup
+    // converges by removing stale old edges. A failure is reported after any
+    // session-file work the update calls for: the update itself is saved.
+    let mut reconcile_error = None;
+    if let Some((_, new_parent, _)) = &parent_plan {
+        let keep: Vec<String> = new_parent.iter().cloned().collect();
+        if let Err(e) = store
+            .reconcile_contains_parents(&namespace, &id, &keep)
+            .await
+        {
+            reconcile_error = Some(format!(
+                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}. The rest of the update was saved.",
+                id, e
+            ));
+        }
+    }
+    drop(parent_guard);
+    if finished {
+        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
+    } else if let Some((explicit_root, registry_root, session_root)) = refresh_roots {
         // An update that claims for another worktree is a claim route too:
         // the folder the session runs in gets its proof, as in task_claim.
-        if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
-            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
-                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
-            }
+        if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref())
+            && let Some(caller_root) = claim_caller_root(&args, session_root.as_deref())
+        {
+            write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
         }
         if let Some(root) = session_root {
             let denied = session_root_denied(
@@ -12235,6 +12259,9 @@ pub async fn handle_task_update(
         }
     } else if note.is_some() && task.status() == Status::InProgress {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots, None).await;
+    }
+    if let Some(error) = reconcile_error {
+        return error;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -12318,16 +12345,43 @@ fn label_history_row(summary: &mut Value, payload: &MemoryPayload, retired: bool
     }
 }
 
-/// Notes a `neurostrata_task_get` reply carries without `include_history`:
-/// the latest ones, where a handoff note lands.
-const TASK_GET_RECENT_NOTES: usize = 5;
+/// The task record a fresh claim returns: the latest notes with their index,
+/// `history_count`, `last_handoff` when the handoff's index is below theirs,
+/// and `older_notes` naming how to page back when older notes exist. The
+/// claim's transitions have already replaced a stored history that is not a
+/// list with a new list (`machine::apply`, as before paging): one claim entry
+/// for a direct claim, a release entry and then the claim entry for a
+/// takeover (of a stale holder, or an authorized one of a live holder). So
+/// the claim reply never shows the old value; the non-list arm below only
+/// keeps such a value from reading as an empty history.
+fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
+    let mut summary = task_summary(id, payload, true);
+    let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
+    if let Some(obj) = summary.as_object_mut() {
+        let Some(notes) = notes else {
+            obj.insert("history_count".to_string(), json!(0));
+            return summary;
+        };
+        if let Some(oldest) = notes_page::put_recent(obj, &notes).filter(|&i| i > 0) {
+            obj.insert(
+                "older_notes".to_string(),
+                json!(notes_page::older_notes_hint(oldest, oldest)),
+            );
+        }
+    }
+    summary
+}
 
 /// `neurostrata_task_get`: one task's status, holder, worktree and notes,
 /// read without claiming it. A claim is a write: it is refused on a task a
 /// live session holds or a finished one, takes over a stale holder, and marks
 /// the task in progress, so it cannot stand in for a read. The reply carries
 /// the latest notes and `history_count`; `include_history: true` returns every
-/// note. A retired or archived row is still returned, labelled as
+/// note; `notes_before` / `notes_limit` / `notes_query` return one page of
+/// older notes ([`notes_page::put_page`]). Every note carries its `index`.
+/// A missing or null stored history reads as an empty list; any other stored
+/// history that is not a list is returned as stored, with a count of 0, as
+/// before paging. A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
 pub async fn task_get_with_delivery(
     args: Value,
@@ -12375,31 +12429,30 @@ pub async fn task_get_with_delivery(
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let paging = match notes_page::parse_paging(&args, include_history) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
         Ok(row) => row,
         Err(e) => return e,
     };
     let mut summary = task_summary(&id, &payload, true);
-    let notes = summary
-        .get("history")
-        .and_then(|h| h.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
     if let Some(obj) = summary.as_object_mut() {
-        if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
-            // An older version kept the handoff in the history, where the cut
-            // would hide it.
-            let full = json!({ "history": notes });
-            let handoff = session_events::handoff_entry(&full)
-                .filter(|h| cut.contains(h) && !recent.contains(h))
-                .cloned();
-            if let Some(handoff) = handoff {
-                obj.insert("last_handoff".to_string(), handoff);
+        match (notes, paging.as_ref()) {
+            (None, _) => {
+                obj.insert("history_count".to_string(), json!(0));
             }
-            obj.insert("history".to_string(), json!(recent));
+            (Some(notes), _) if include_history => {
+                obj.insert("history".to_string(), json!(notes_page::all_notes(&notes)));
+                obj.insert("history_count".to_string(), json!(notes.len()));
+            }
+            (Some(notes), Some(paging)) => notes_page::put_page(obj, &notes, paging),
+            (Some(notes), None) => {
+                notes_page::put_recent(obj, &notes);
+            }
         }
-        obj.insert("history_count".to_string(), json!(notes.len()));
     }
     let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &payload, retired);
@@ -12417,10 +12470,8 @@ pub async fn task_get_with_delivery(
     let _turn = delivered.reply_turn();
     // A stale epoch means the context was emptied, so nothing is omitted
     // there: the rulings are sent whole and not recorded.
-    if !stale_epoch {
-        if let Some(rc) = reply_scope.as_ref() {
-            leave_out_and_record_rulings(&mut reply, delivered, rc);
-        }
+    if !stale_epoch && let Some(rc) = reply_scope.as_ref() {
+        leave_out_and_record_rulings(&mut reply, delivered, rc);
     }
     encode(&reply)
 }
@@ -13382,67 +13433,67 @@ pub async fn handle_task_complete(
         }
     }
 
-    if let Some(fu) = args.get("follow_up_tasks") {
-        if !fu.is_null() {
-            let arr = match fu.as_array() {
-                Some(a) => a,
+    if let Some(fu) = args.get("follow_up_tasks")
+        && !fu.is_null()
+    {
+        let arr = match fu.as_array() {
+            Some(a) => a,
+            None => {
+                return Err("ERROR: 'follow_up_tasks' must be an array.".to_string());
+            }
+        };
+        for (i, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(format!("ERROR: follow_up_tasks[{}] must be an object.", i));
+            }
+            let title = match item.get("title").and_then(|t| t.as_str()) {
+                Some(t) => match check_title_redacted(t, &mut redactions) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e));
+                    }
+                },
                 None => {
-                    return Err("ERROR: 'follow_up_tasks' must be an array.".to_string());
+                    return Err(format!(
+                        "ERROR: follow_up_tasks[{}] requires a non-empty 'title'.",
+                        i
+                    ));
                 }
             };
-            for (i, item) in arr.iter().enumerate() {
-                if !item.is_object() {
-                    return Err(format!("ERROR: follow_up_tasks[{}] must be an object.", i));
+            let description = item
+                .get("description")
+                .and_then(|s| s.as_str())
+                .map(|s| redact_into(s, &mut redactions))
+                .filter(|s| !s.is_empty());
+            let task_type = match item.get("task_type").and_then(|t| t.as_str()) {
+                None => "task".to_string(),
+                Some(t) if ["task", "bug", "feature", "epic"].contains(&t) => t.to_string(),
+                Some(t) => {
+                    return Err(format!(
+                        "ERROR: follow_up_tasks[{}].task_type '{}' invalid.",
+                        i, t
+                    ));
                 }
-                let title = match item.get("title").and_then(|t| t.as_str()) {
-                    Some(t) => match check_title_redacted(t, &mut redactions) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e));
-                        }
-                    },
-                    None => {
-                        return Err(format!(
-                            "ERROR: follow_up_tasks[{}] requires a non-empty 'title'.",
-                            i
-                        ));
-                    }
-                };
-                let description = item
-                    .get("description")
-                    .and_then(|s| s.as_str())
-                    .map(|s| redact_into(s, &mut redactions))
-                    .filter(|s| !s.is_empty());
-                let task_type = match item.get("task_type").and_then(|t| t.as_str()) {
-                    None => "task".to_string(),
-                    Some(t) if ["task", "bug", "feature", "epic"].contains(&t) => t.to_string(),
-                    Some(t) => {
-                        return Err(format!(
-                            "ERROR: follow_up_tasks[{}].task_type '{}' invalid.",
-                            i, t
-                        ));
-                    }
-                };
-                let priority = match item.get("priority") {
-                    None => 2i64,
-                    Some(Value::Number(n))
-                        if n.as_i64().map(|p| (0..=4).contains(&p)).unwrap_or(false) =>
-                    {
-                        n.as_i64().unwrap_or(2)
-                    }
-                    Some(_) => {
-                        return Err(format!(
-                            "ERROR: follow_up_tasks[{}].priority must be an integer 0-4.",
-                            i
-                        ));
-                    }
-                };
-                let labels = match string_list(item, "labels") {
-                    Ok(v) => v,
-                    Err(e) => return Err(format!("ERROR: follow_up_tasks[{}].labels: {}", i, e)),
-                };
-                follow_up_specs.push((title, description, task_type, priority, labels));
-            }
+            };
+            let priority = match item.get("priority") {
+                None => 2i64,
+                Some(Value::Number(n))
+                    if n.as_i64().map(|p| (0..=4).contains(&p)).unwrap_or(false) =>
+                {
+                    n.as_i64().unwrap_or(2)
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "ERROR: follow_up_tasks[{}].priority must be an integer 0-4.",
+                        i
+                    ));
+                }
+            };
+            let labels = match string_list(item, "labels") {
+                Ok(v) => v,
+                Err(e) => return Err(format!("ERROR: follow_up_tasks[{}].labels: {}", i, e)),
+            };
+            follow_up_specs.push((title, description, task_type, priority, labels));
         }
     }
 
@@ -13505,239 +13556,231 @@ pub async fn handle_task_complete(
     let mut follow_up_created_ids: Vec<String> = Vec::new();
 
     // Path 2: link an existing memory.
-    if !edge {
-        if let Some(link_id) = &link_memory_id {
-            crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
-            crate::domain::validate_id_for_namespace(link_id, &namespace)
-                .map_err(|e| e.to_string())?;
-            let (effective_link_id, existing_vector, mut payload) =
-                match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await
-                {
-                    Ok(Some((effective, vector, payload))) => {
-                        // Linking is a read-then-modify: a caller who cannot
-                        // read the row gets the same answer a missing row does,
-                        // before any provenance or retirement check can leak it.
-                        // Linking is the read-scoped operation #839 permits a
-                        // viewer, but an access-listed row is only writable by
-                        // a principal the list admits. A viewer link therefore
-                        // writes a fresh row carrying the same content and ACL
-                        // instead of mutating the restricted row in place.
-                        if !crate::rebac::can_read_memory(
-                            &principal,
-                            &payload.user_id,
-                            &payload.metadata,
-                        ) {
-                            return Err(format!(
-                                "ERROR: no memory with id '{}' in namespace '{}' to link.",
-                                link_id, namespace
-                            ));
-                        }
-                        (effective, vector, payload)
-                    }
-                    Ok(None) => {
+    if !edge && let Some(link_id) = &link_memory_id {
+        crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
+        crate::domain::validate_id_for_namespace(link_id, &namespace).map_err(|e| e.to_string())?;
+        let (effective_link_id, existing_vector, mut payload) =
+            match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await {
+                Ok(Some((effective, vector, payload))) => {
+                    // Linking is a read-then-modify: a caller who cannot
+                    // read the row gets the same answer a missing row does,
+                    // before any provenance or retirement check can leak it.
+                    // Linking is the read-scoped operation #839 permits a
+                    // viewer, but an access-listed row is only writable by
+                    // a principal the list admits. A viewer link therefore
+                    // writes a fresh row carrying the same content and ACL
+                    // instead of mutating the restricted row in place.
+                    if !crate::rebac::can_read_memory(
+                        &principal,
+                        &payload.user_id,
+                        &payload.metadata,
+                    ) {
                         return Err(format!(
                             "ERROR: no memory with id '{}' in namespace '{}' to link.",
                             link_id, namespace
                         ));
                     }
-                    Err(e) => {
-                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e));
-                    }
-                };
-            if effective_link_id == id {
-                return Err(format!(
-                    "ERROR: link_memory_id must be a memory, not the task itself ('{}').",
-                    id
-                ));
-            }
-            // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
-            let metadata = payload.metadata.as_object();
-            if let Some(mesh) = metadata
-                .and_then(|m| m.get("mesh"))
-                .and_then(|m| m.as_object())
-            {
-                if let Some(origin) = mesh.get("origin").and_then(|o| o.as_str()) {
-                    if origin.eq_ignore_ascii_case("foreign")
-                        || origin.eq_ignore_ascii_case("mesh-import")
-                    {
-                        return Err(format!(
-                            "ERROR: cannot link memory '{}' with foreign mesh provenance.",
-                            effective_link_id
-                        ));
-                    }
+                    (effective, vector, payload)
                 }
-            }
-            if !payload.metadata.is_object() {
-                return Err(format!(
-                    "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
-                    effective_link_id
-                ));
-            }
-            let now_ts = chrono::Utc::now().timestamp();
-            if gate::is_retired(&payload.metadata, now_ts) {
-                // A non-string superseded_by still retires the row (the
-                // store predicate reads any non-blank value), but there is
-                // no successor id to name - record that shape once in the
-                // log instead of falling through silently.
-                if payload
-                    .metadata
-                    .get("superseded_by")
-                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
-                {
-                    tracing::warn!(
-                        "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
-                    );
-                }
-                let successor = payload
-                    .metadata
-                    .get("superseded_by")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                if successor.is_some() {
+                Ok(None) => {
                     return Err(format!(
-                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (a successor exists; look up the active replacement memory and link it instead).",
-                        effective_link_id
+                        "ERROR: no memory with id '{}' in namespace '{}' to link.",
+                        link_id, namespace
                     ));
                 }
-                return Err(format!(
-                    "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
-                    effective_link_id
-                ));
-            }
-            let declared = payload.metadata.get("extracted_from").cloned();
-            let mut arr: Vec<Value> = match declared {
-                None => Vec::new(),
-                Some(Value::Array(a)) => a,
-                Some(_) => {
-                    return Err(format!(
-                        "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
-                        effective_link_id
-                    ));
+                Err(e) => {
+                    return Err(format!("ERROR: could not read memory '{}': {}", link_id, e));
                 }
             };
-            // Capture the original payload before mutation so RowFingerprint CAS
-            // can detect any concurrent modification when no timestamp is available.
-            let original_linked_payload = payload.clone();
-            if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
-                arr.push(json!(id.as_str()));
+        if effective_link_id == id {
+            return Err(format!(
+                "ERROR: link_memory_id must be a memory, not the task itself ('{}').",
+                id
+            ));
+        }
+        // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
+        let metadata = payload.metadata.as_object();
+        if let Some(mesh) = metadata
+            .and_then(|m| m.get("mesh"))
+            .and_then(|m| m.as_object())
+            && let Some(origin) = mesh.get("origin").and_then(|o| o.as_str())
+            && (origin.eq_ignore_ascii_case("foreign")
+                || origin.eq_ignore_ascii_case("mesh-import"))
+        {
+            return Err(format!(
+                "ERROR: cannot link memory '{}' with foreign mesh provenance.",
+                effective_link_id
+            ));
+        }
+        if !payload.metadata.is_object() {
+            return Err(format!(
+                "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
+                effective_link_id
+            ));
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if gate::is_retired(&payload.metadata, now_ts) {
+            // A non-string superseded_by still retires the row (the
+            // store predicate reads any non-blank value), but there is
+            // no successor id to name - record that shape once in the
+            // log instead of falling through silently.
+            if payload
+                .metadata
+                .get("superseded_by")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                tracing::warn!(
+                    "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
+                );
             }
-            // Linking is read-scoped (#839), but an access-listed row is only
-            // writable by a principal its list admits. A viewer who may read
-            // but not write the row must not mutate it in place: write a fresh
-            // row instead, carrying the same content and access list plus the
-            // extraction link. Legacy rows without an access list stay in place.
-            let viewer_only = crate::rebac::has_access_list(&payload.metadata)
-                && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata);
-            if viewer_only {
-                let fresh_id = uuid::Uuid::new_v4().to_string();
-                let mut fresh = payload;
-                fresh
-                    .metadata
-                    .as_object_mut()
-                    .expect("object checked above")
-                    .insert("extracted_from".to_string(), Value::Array(arr));
-                fresh
-                    .metadata
-                    .as_object_mut()
-                    .expect("object checked above")
-                    .insert(
-                        "linked_memory_id".to_string(),
-                        json!(effective_link_id.as_str()),
-                    );
-                expected_heads.push(crate::rdf::action::ExpectedHead::AbsentOrInactive {
-                    row_id: fresh_id.clone(),
+            let successor = payload
+                .metadata
+                .get("superseded_by")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            if successor.is_some() {
+                return Err(format!(
+                    "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (a successor exists; look up the active replacement memory and link it instead).",
+                    effective_link_id
+                ));
+            }
+            return Err(format!(
+                "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
+                effective_link_id
+            ));
+        }
+        let declared = payload.metadata.get("extracted_from").cloned();
+        let mut arr: Vec<Value> = match declared {
+            None => Vec::new(),
+            Some(Value::Array(a)) => a,
+            Some(_) => {
+                return Err(format!(
+                    "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
+                    effective_link_id
+                ));
+            }
+        };
+        // Capture the original payload before mutation so RowFingerprint CAS
+        // can detect any concurrent modification when no timestamp is available.
+        let original_linked_payload = payload.clone();
+        if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
+            arr.push(json!(id.as_str()));
+        }
+        // Linking is read-scoped (#839), but an access-listed row is only
+        // writable by a principal its list admits. A viewer who may read
+        // but not write the row must not mutate it in place: write a fresh
+        // row instead, carrying the same content and access list plus the
+        // extraction link. Legacy rows without an access list stay in place.
+        let viewer_only = crate::rebac::has_access_list(&payload.metadata)
+            && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata);
+        if viewer_only {
+            let fresh_id = uuid::Uuid::new_v4().to_string();
+            let mut fresh = payload;
+            fresh
+                .metadata
+                .as_object_mut()
+                .expect("object checked above")
+                .insert("extracted_from".to_string(), Value::Array(arr));
+            fresh
+                .metadata
+                .as_object_mut()
+                .expect("object checked above")
+                .insert(
+                    "linked_memory_id".to_string(),
+                    json!(effective_link_id.as_str()),
+                );
+            expected_heads.push(crate::rdf::action::ExpectedHead::AbsentOrInactive {
+                row_id: fresh_id.clone(),
+            });
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: fresh_id.clone(),
+                vector: existing_vector,
+                payload: fresh,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: fresh_id,
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            edge = true;
+        } else {
+            payload
+                .metadata
+                .as_object_mut()
+                .expect("object checked above")
+                .insert("extracted_from".to_string(), Value::Array(arr));
+            // The store CAS reproduces this same extraction rule (task clock
+            // first, then the root stamp, integer or RFC3339), shared through
+            // `extract_row_updated_at_epoch`: a linked non-task row has no
+            // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
+            // parsed to epoch seconds rather than dropped to None (which would
+            // silently disable the concurrency check). A malformed stamp stays
+            // None, falling back to the fingerprint below, not garbage.
+            let expected_updated =
+                crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
+            if let Some(expected_updated) = expected_updated {
+                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                    row_id: effective_link_id.clone(),
+                    twin_id: None,
+                    expected_twin_version: None,
+                    expected_task_status: None,
+                    expected_updated_at: Some(expected_updated),
                 });
-                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                    id: fresh_id.clone(),
-                    vector: existing_vector,
-                    payload: fresh,
-                });
-                batch_edges.push(crate::rdf::action::EdgeDelta {
-                    source: fresh_id,
-                    relation: "EXTRACTED_FROM".to_string(),
-                    target: id.clone(),
-                    existed_before: false,
-                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                });
-                edge = true;
             } else {
-                payload
-                    .metadata
-                    .as_object_mut()
-                    .expect("object checked above")
-                    .insert("extracted_from".to_string(), Value::Array(arr));
-                // The store CAS reproduces this same extraction rule (task clock
-                // first, then the root stamp, integer or RFC3339), shared through
-                // `extract_row_updated_at_epoch`: a linked non-task row has no
-                // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
-                // parsed to epoch seconds rather than dropped to None (which would
-                // silently disable the concurrency check). A malformed stamp stays
-                // None, falling back to the fingerprint below, not garbage.
-                let expected_updated =
-                    crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
-                if let Some(expected_updated) = expected_updated {
-                    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                        row_id: effective_link_id.clone(),
-                        twin_id: None,
-                        expected_twin_version: None,
-                        expected_task_status: None,
-                        expected_updated_at: Some(expected_updated),
-                    });
-                } else {
-                    // No usable timestamp: fall back to content/metadata fingerprint
-                    // so any concurrent modification is caught by CAS.
-                    expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
-                        row_id: effective_link_id.clone(),
-                        expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                            Some(&original_linked_payload),
-                            0,
-                        ),
-                    });
-                }
-                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                    id: effective_link_id.clone(),
-                    vector: existing_vector,
-                    payload,
+                // No usable timestamp: fall back to content/metadata fingerprint
+                // so any concurrent modification is caught by CAS.
+                expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                    row_id: effective_link_id.clone(),
+                    expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                        Some(&original_linked_payload),
+                        0,
+                    ),
                 });
-                batch_edges.push(crate::rdf::action::EdgeDelta {
-                    source: effective_link_id.clone(),
-                    relation: "EXTRACTED_FROM".to_string(),
-                    target: id.clone(),
-                    existed_before: false,
-                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                });
-                edge = true;
             }
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: effective_link_id.clone(),
+                vector: existing_vector,
+                payload,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: effective_link_id.clone(),
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            edge = true;
         }
     }
 
     // Path 3: inline memory extraction.
-    if !edge {
-        if let Some(mem) = &memory {
-            if !mem.is_object() {
-                return Err(
-                    "ERROR: 'memory' must be an object with at least a non-empty 'content'."
-                        .to_string(),
-                );
+    if !edge && let Some(mem) = &memory {
+        if !mem.is_object() {
+            return Err(
+                "ERROR: 'memory' must be an object with at least a non-empty 'content'."
+                    .to_string(),
+            );
+        }
+        let content = match mem.get("content").and_then(|c| c.as_str()) {
+            Some(c) if !c.trim().is_empty() => c.to_string(),
+            _ => {
+                return Err(format!(
+                    "The `memory` argument needs a non-empty `content`: {}",
+                    blocked_message(&id)
+                ));
             }
-            let content = match mem.get("content").and_then(|c| c.as_str()) {
-                Some(c) if !c.trim().is_empty() => c.to_string(),
-                _ => {
-                    return Err(format!(
-                        "The `memory` argument needs a non-empty `content`: {}",
-                        blocked_message(&id)
-                    ));
-                }
-            };
-            let memory_type = mem
-                .get("memory_type")
-                .and_then(|m| m.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("fact")
-                .to_string();
-            let user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
-            let agent_name = arg_str(&args, "agent_name").map(|s| s.to_string());
-            let mut meta = match mem.get("metadata") {
+        };
+        let memory_type = mem
+            .get("memory_type")
+            .and_then(|m| m.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fact")
+            .to_string();
+        let user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
+        let agent_name = arg_str(&args, "agent_name").map(|s| s.to_string());
+        let mut meta = match mem.get("metadata") {
                 None | Some(Value::Null) => json!({}),
                 Some(m) if m.is_object() => m.clone(),
                 Some(_) => {
@@ -13746,26 +13789,26 @@ pub async fn handle_task_complete(
                     )
                 }
             };
-            // Caller-supplied exact_edge_targets/vault_source must not
-            // suppress AC4 precheck or mint vault provenance (the store
-            // boundary strips both again on commit). Only vault-sync sets
-            // these on its own rows.
-            if let Some(obj) = meta.as_object_mut() {
-                obj.remove("exact_edge_targets");
-                obj.remove("vault_source");
-            }
-            let now_ts = chrono::Utc::now().timestamp();
-            if gate::is_retired(&meta, now_ts) {
-                return Err(format!(
-                    "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
-                ));
-            }
-            if !meta
-                .get("extracted_from")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some(id.as_str())))
-            {
-                match meta.get_mut("extracted_from") {
+        // Caller-supplied exact_edge_targets/vault_source must not
+        // suppress AC4 precheck or mint vault provenance (the store
+        // boundary strips both again on commit). Only vault-sync sets
+        // these on its own rows.
+        if let Some(obj) = meta.as_object_mut() {
+            obj.remove("exact_edge_targets");
+            obj.remove("vault_source");
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if gate::is_retired(&meta, now_ts) {
+            return Err(format!(
+                "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
+            ));
+        }
+        if !meta
+            .get("extracted_from")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some(id.as_str())))
+        {
+            match meta.get_mut("extracted_from") {
                     None => meta["extracted_from"] = json!([id.as_str()]),
                     Some(Value::Array(arr)) => arr.push(json!(id.as_str())),
                     Some(_) => {
@@ -13774,172 +13817,304 @@ pub async fn handle_task_complete(
                         )
                     }
                 }
-            }
-            let mut location = String::new();
-            let mut location_lines = String::new();
-            if let Some(locations) = mem.get("locations").and_then(|l| l.as_array()) {
-                let (first, lines) = crate::server::first_location(locations);
-                location = first;
-                location_lines = lines;
-                crate::server::stamp_locations(&mut meta, locations);
-            }
-            crate::server::stamp_new_memory(&mut meta);
-            if memory_type == "procedure" {
-                crate::tools::procedure::stamp_local_trust(&mut meta);
-            }
-            let mut scan_meta = meta.clone();
-            if let Some(obj) = scan_meta.as_object_mut() {
-                obj.insert("memory_type".to_string(), json!(memory_type));
-            }
-            if let Some(rejection) =
-                crate::secrets::scan_entry_point(&content, &scan_meta, "task_complete")
-            {
-                return Err(rejection.to_string());
-            }
-            if let Some(slug) = crate::domain::domain_key(&meta) {
-                if let Some(meta_obj) = meta.as_object_mut() {
-                    meta_obj.insert("domain".to_string(), Value::String(slug));
-                }
-            }
-            if let Some(raw) = meta.get("domain").cloned() {
-                let register_domain = args
-                    .get("register_domain")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                match crate::registry::check_domain(&store, &namespace, &raw, register_domain).await
-                {
-                    Ok(check) => {
-                        pending_registry = check.cache;
-                        if let Some(warning) = check.warning {
-                            registry_warnings.push(warning);
-                        }
+        }
+        let mut location = String::new();
+        let mut location_lines = String::new();
+        if let Some(locations) = mem.get("locations").and_then(|l| l.as_array()) {
+            let (first, lines) = crate::server::first_location(locations);
+            location = first;
+            location_lines = lines;
+            crate::server::stamp_locations(&mut meta, locations);
+        }
+        crate::server::stamp_new_memory(&mut meta);
+        if memory_type == "procedure" {
+            crate::tools::procedure::stamp_local_trust(&mut meta);
+        }
+        let mut scan_meta = meta.clone();
+        if let Some(obj) = scan_meta.as_object_mut() {
+            obj.insert("memory_type".to_string(), json!(memory_type));
+        }
+        if let Some(rejection) =
+            crate::secrets::scan_entry_point(&content, &scan_meta, "task_complete")
+        {
+            return Err(rejection.to_string());
+        }
+        if let Some(slug) = crate::domain::domain_key(&meta)
+            && let Some(meta_obj) = meta.as_object_mut()
+        {
+            meta_obj.insert("domain".to_string(), Value::String(slug));
+        }
+        if let Some(raw) = meta.get("domain").cloned() {
+            let register_domain = args
+                .get("register_domain")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match crate::registry::check_domain(&store, &namespace, &raw, register_domain).await {
+                Ok(check) => {
+                    pending_registry = check.cache;
+                    if let Some(warning) = check.warning {
+                        registry_warnings.push(warning);
                     }
-                    Err(rejection) => return Err(rejection),
                 }
+                Err(rejection) => return Err(rejection),
             }
-            let mut payload = MemoryPayload {
-                content: content.clone(),
-                user_id,
-                memory_type,
-                agent_name,
-                location,
-                location_lines,
-                metadata: meta,
-            };
+        }
+        let mut payload = MemoryPayload {
+            content: content.clone(),
+            user_id,
+            memory_type,
+            agent_name,
+            location,
+            location_lines,
+            metadata: meta,
+        };
 
-            // Embed (same as add_memory path).
-            let vector = emb
-                .embed(&payload.content)
-                .await
-                .map_err(|_| "Failed to generate embedding.".to_string())?;
+        // Embed (same as add_memory path).
+        let vector = emb
+            .embed(&payload.content)
+            .await
+            .map_err(|_| "Failed to generate embedding.".to_string())?;
 
-            // Exact-content dedup check (preserves the common case).
-            let incoming_ids: Vec<String> = payload
+        // Exact-content dedup check (preserves the common case).
+        let incoming_ids: Vec<String> = payload
+            .metadata
+            .get("extracted_from")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let incoming_has_extracted = !incoming_ids.is_empty();
+        // The canonical identity of the lesson being written. An exact
+        // content match with a *different* canonical key (type, governs,
+        // location, ...) is a different memory and must not be reused.
+        let incoming_key =
+            crate::judgment::canonical::canonical_duplicate_key(&namespace, &payload).ok();
+        let scope = if payload.memory_type == "procedure" {
+            let trigger = payload
                 .metadata
-                .get("extracted_from")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let incoming_has_extracted = !incoming_ids.is_empty();
-            // The canonical identity of the lesson being written. An exact
-            // content match with a *different* canonical key (type, governs,
-            // location, ...) is a different memory and must not be reused.
-            let incoming_key =
-                crate::judgment::canonical::canonical_duplicate_key(&namespace, &payload).ok();
-            let scope = if payload.memory_type == "procedure" {
-                let trigger = payload
-                    .metadata
-                    .get("trigger")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                crate::traits::DedupCandidateScope::Procedure { trigger }
-            } else {
-                crate::traits::DedupCandidateScope::Domain
-            };
-            let mut blocked_candidate: Option<String> = None;
-            let mut linked_existing: Option<String> = None;
-            // A failed pre-read is not "no duplicates": swallowing it would
-            // write a second copy of a lesson that already exists. Fail the
-            // completion so the caller retries instead of duplicating work.
-            let exact_candidates = store
-                .find_active_exact_content(&namespace, &payload.content, scope.clone())
-                .await
-                .map_err(|e| format!("ERROR: could not check for duplicate content: {}", e))?;
-            if !exact_candidates.is_empty() {
-                for ec in exact_candidates {
-                    let now_ts = chrono::Utc::now().timestamp();
-                    // J-12: content-dedupe intentionally SKIPS retired rows and mints a
-                    // fresh active memory (caller provided new content to complete the
-                    // task now). This differs from explicit link_memory_id (J-8), which
-                    // hard-blocks and names the superseded_by successor so the caller
-                    // can deliberately relink to the active row they asked for.
-                    if gate::is_retired(&ec.payload.metadata, now_ts) {
-                        continue;
-                    }
-                    // A row the caller cannot read must neither be linked nor
-                    // named by the BlockedExact error: skip it exactly as if it
-                    // did not exist, so the caller writes a fresh lesson.
-                    if !crate::rebac::can_read_memory(
+                .get("trigger")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            crate::traits::DedupCandidateScope::Procedure { trigger }
+        } else {
+            crate::traits::DedupCandidateScope::Domain
+        };
+        let mut blocked_candidate: Option<String> = None;
+        let mut linked_existing: Option<String> = None;
+        // A failed pre-read is not "no duplicates": swallowing it would
+        // write a second copy of a lesson that already exists. Fail the
+        // completion so the caller retries instead of duplicating work.
+        let exact_candidates = store
+            .find_active_exact_content(&namespace, &payload.content, scope.clone())
+            .await
+            .map_err(|e| format!("ERROR: could not check for duplicate content: {}", e))?;
+        if !exact_candidates.is_empty() {
+            for ec in exact_candidates {
+                let now_ts = chrono::Utc::now().timestamp();
+                // J-12: content-dedupe intentionally SKIPS retired rows and mints a
+                // fresh active memory (caller provided new content to complete the
+                // task now). This differs from explicit link_memory_id (J-8), which
+                // hard-blocks and names the superseded_by successor so the caller
+                // can deliberately relink to the active row they asked for.
+                if gate::is_retired(&ec.payload.metadata, now_ts) {
+                    continue;
+                }
+                // A row the caller cannot read must neither be linked nor
+                // named by the BlockedExact error: skip it exactly as if it
+                // did not exist, so the caller writes a fresh lesson.
+                if !crate::rebac::can_read_memory(
+                    &principal,
+                    &ec.payload.user_id,
+                    &ec.payload.metadata,
+                ) {
+                    continue;
+                }
+                // Reusing an exact-content row rewrites its lineage. A
+                // caller who may read but not write an access-listed row
+                // must not mutate it: skip it so a fresh lesson is written.
+                if crate::rebac::has_access_list(&ec.payload.metadata)
+                    && !crate::rebac::can_write_memory(
                         &principal,
                         &ec.payload.user_id,
                         &ec.payload.metadata,
-                    ) {
-                        continue;
-                    }
-                    // Reusing an exact-content row rewrites its lineage. A
-                    // caller who may read but not write an access-listed row
-                    // must not mutate it: skip it so a fresh lesson is written.
-                    if crate::rebac::has_access_list(&ec.payload.metadata)
-                        && !crate::rebac::can_write_memory(
-                            &principal,
-                            &ec.payload.user_id,
-                            &ec.payload.metadata,
-                        )
-                    {
-                        continue;
-                    }
-                    // Reuse only a candidate whose canonical identity matches;
-                    // a same-text row of a different type/location is not the
-                    // requested lesson, so it is skipped (the lesson is written
-                    // fresh instead).
-                    let key_matches = incoming_key.as_ref().is_some_and(|incoming| {
-                        crate::judgment::canonical::canonical_duplicate_key(&namespace, &ec.payload)
-                            .ok()
-                            .as_ref()
-                            == Some(incoming)
-                    });
-                    if !key_matches {
-                        continue;
-                    }
-                    let has_extracted = ec
-                        .payload
-                        .metadata
-                        .get("extracted_from")
-                        .and_then(|v| v.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    if has_extracted || incoming_has_extracted {
-                        linked_existing = Some(ec.id.clone());
-                    } else {
-                        blocked_candidate = Some(ec.id.clone());
-                    }
-                    break;
+                    )
+                {
+                    continue;
+                }
+                // Reuse only a candidate whose canonical identity matches;
+                // a same-text row of a different type/location is not the
+                // requested lesson, so it is skipped (the lesson is written
+                // fresh instead).
+                let key_matches = incoming_key.as_ref().is_some_and(|incoming| {
+                    crate::judgment::canonical::canonical_duplicate_key(&namespace, &ec.payload)
+                        .ok()
+                        .as_ref()
+                        == Some(incoming)
+                });
+                if !key_matches {
+                    continue;
+                }
+                let has_extracted = ec
+                    .payload
+                    .metadata
+                    .get("extracted_from")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                if has_extracted || incoming_has_extracted {
+                    linked_existing = Some(ec.id.clone());
+                } else {
+                    blocked_candidate = Some(ec.id.clone());
+                }
+                break;
+            }
+        }
+        if let Some(candidate) = blocked_candidate {
+            return Err(format!(
+                "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
+                crate::judgment::policy::DedupDecision::BlockedExact,
+                candidate,
+                candidate
+            ));
+        }
+        if let Some(existing_id) = linked_existing {
+            let (existing_vector, mut existing_payload) = store
+                .get(&namespace, &existing_id)
+                .await
+                .map_err(|e| format!("ERROR: could not read memory '{}': {}", existing_id, e))?
+                .ok_or_else(|| {
+                    format!(
+                        "ERROR: no memory with id '{}' in namespace '{}'",
+                        existing_id, namespace
+                    )
+                })?;
+            // Normalize metadata to an object and extracted_from to an array so
+            // extraction lineage is ALWAYS recorded on the reused row (thread 10).
+            if !existing_payload.metadata.is_object() {
+                existing_payload.metadata = json!({});
+            }
+            let meta_obj = existing_payload
+                .metadata
+                .as_object_mut()
+                .expect("metadata normalized to object");
+            let current = meta_obj.remove("extracted_from");
+            let mut arr: Vec<Value> = match current {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => a,
+                Some(Value::String(s)) => vec![Value::String(s)],
+                Some(other) => vec![other],
+            };
+            for tid in &incoming_ids {
+                if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
+                    arr.push(json!(tid));
                 }
             }
-            if let Some(candidate) = blocked_candidate {
-                return Err(format!(
-                    "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
-                    crate::judgment::policy::DedupDecision::BlockedExact,
-                    candidate,
-                    candidate
-                ));
+            // Also ensure the completing task id is present even if incoming_ids
+            // was empty/missing for any reason.
+            if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
+                arr.push(json!(id.as_str()));
             }
-            if let Some(existing_id) = linked_existing {
+            meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
+            // The store CAS reproduces this same extraction rule (task
+            // clock first, then the root stamp, integer or RFC3339),
+            // shared through `extract_row_updated_at_epoch`: a non-task
+            // row has no `metadata.task.updated_at`, so its root RFC3339
+            // `updated_at` is parsed to epoch seconds rather than
+            // dropped, keeping the concurrency check armed. A malformed
+            // stamp stays None and falls back to the fingerprint.
+            let expected_updated =
+                crate::store::ladybug::extract_row_updated_at_epoch(&existing_payload.metadata);
+            expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                row_id: existing_id.clone(),
+                twin_id: None,
+                expected_twin_version: None,
+                expected_task_status: None,
+                expected_updated_at: expected_updated,
+            });
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: existing_id.clone(),
+                vector: existing_vector,
+                payload: existing_payload,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: existing_id.clone(),
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            inline_lesson = Some(existing_id);
+            edge = true;
+        } else {
+            // Semantic dedup (thread 12): run configured checker before
+            // creating a new row. Preserve completion-specific policy by
+            // linking to the existing match (allowing extracted lessons)
+            // rather than blocking.
+            let mut semantic_existing: Option<String> = None;
+            if let Some(checker) = dedup.as_ref() {
+                let limit = checker.config.max_candidates.max(1);
+                let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
+                // Same rule as the exact pre-read: a failed search must
+                // not be read as "nothing similar exists".
+                let raw_candidates = store
+                    .nearest_by_raw_distance(
+                        &namespace,
+                        vector.clone(),
+                        crate::traits::RawDistanceQuery {
+                            limit,
+                            scope: scope.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("ERROR: could not search for duplicate lessons: {}", e))?;
+                if !raw_candidates.is_empty() {
+                    let filtered: Vec<_> = raw_candidates
+                        .into_iter()
+                        .filter(|c| {
+                            crate::attempt::is_failed_attempt(&c.payload.metadata)
+                                == incoming_is_attempt
+                        })
+                        .collect();
+                    if !filtered.is_empty() {
+                        let search_results: Vec<crate::traits::SearchResult> = filtered
+                            .iter()
+                            .map(|c| crate::traits::SearchResult {
+                                id: c.id.clone(),
+                                score: c.raw_distance,
+                                payload: c.payload.clone(),
+                                evidence: None,
+                            })
+                            .filter(|c| {
+                                crate::rebac::can_read_memory(
+                                    &principal,
+                                    &c.payload.user_id,
+                                    &c.payload.metadata,
+                                ) && (!crate::rebac::has_access_list(&c.payload.metadata)
+                                    || crate::rebac::can_write_memory(
+                                        &principal,
+                                        &c.payload.user_id,
+                                        &c.payload.metadata,
+                                    ))
+                            })
+                            .collect();
+                        if !search_results.is_empty()
+                            && let Some(duplicates) =
+                                checker.check_duplicates(&payload, &search_results).await
+                            && let Some(dup) = duplicates.first()
+                            && search_results
+                                .iter()
+                                .any(|c| c.id == dup.existing_memory_id)
+                        {
+                            semantic_existing = Some(dup.existing_memory_id.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(existing_id) = semantic_existing {
                 let (existing_vector, mut existing_payload) = store
                     .get(&namespace, &existing_id)
                     .await
@@ -13950,8 +14125,7 @@ pub async fn handle_task_complete(
                             existing_id, namespace
                         )
                     })?;
-                // Normalize metadata to an object and extracted_from to an array so
-                // extraction lineage is ALWAYS recorded on the reused row (thread 10).
+                let original_existing_payload = existing_payload.clone();
                 if !existing_payload.metadata.is_object() {
                     existing_payload.metadata = json!({});
                 }
@@ -13971,28 +14145,32 @@ pub async fn handle_task_complete(
                         arr.push(json!(tid));
                     }
                 }
-                // Also ensure the completing task id is present even if incoming_ids
-                // was empty/missing for any reason.
                 if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
                     arr.push(json!(id.as_str()));
                 }
                 meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
-                // The store CAS reproduces this same extraction rule (task
-                // clock first, then the root stamp, integer or RFC3339),
-                // shared through `extract_row_updated_at_epoch`: a non-task
-                // row has no `metadata.task.updated_at`, so its root RFC3339
-                // `updated_at` is parsed to epoch seconds rather than
-                // dropped, keeping the concurrency check armed. A malformed
-                // stamp stays None and falls back to the fingerprint.
+                // One extraction rule with the store comparator (shared
+                // through `extract_row_updated_at_epoch`): task clock
+                // first, then the root stamp, integer or RFC3339.
                 let expected_updated =
                     crate::store::ladybug::extract_row_updated_at_epoch(&existing_payload.metadata);
-                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                    row_id: existing_id.clone(),
-                    twin_id: None,
-                    expected_twin_version: None,
-                    expected_task_status: None,
-                    expected_updated_at: expected_updated,
-                });
+                if let Some(expected_updated) = expected_updated {
+                    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                        row_id: existing_id.clone(),
+                        twin_id: None,
+                        expected_twin_version: None,
+                        expected_task_status: None,
+                        expected_updated_at: Some(expected_updated),
+                    });
+                } else {
+                    expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                        row_id: existing_id.clone(),
+                        expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                            Some(&original_existing_payload),
+                            0,
+                        ),
+                    });
+                }
                 batch_writes.push(crate::rdf::action::StagedMemoryWrite {
                     id: existing_id.clone(),
                     vector: existing_vector,
@@ -14008,205 +14186,52 @@ pub async fn handle_task_complete(
                 inline_lesson = Some(existing_id);
                 edge = true;
             } else {
-                // Semantic dedup (thread 12): run configured checker before
-                // creating a new row. Preserve completion-specific policy by
-                // linking to the existing match (allowing extracted lessons)
-                // rather than blocking.
-                let mut semantic_existing: Option<String> = None;
-                if let Some(checker) = dedup.as_ref() {
-                    let limit = checker.config.max_candidates.max(1);
-                    let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
-                    // Same rule as the exact pre-read: a failed search must
-                    // not be read as "nothing similar exists".
-                    let raw_candidates = store
-                        .nearest_by_raw_distance(
-                            &namespace,
-                            vector.clone(),
-                            crate::traits::RawDistanceQuery {
-                                limit,
-                                scope: scope.clone(),
-                            },
-                        )
+                let new_id = uuid::Uuid::new_v4().to_string();
+                // Upsert-parity enrichment (issue #532): concept_iri/facets,
+                // then edge-target rewriting with stub file nodes, then
+                // mentions — the same order an upsert enriches a payload.
+                if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::ladybug::LadybugStore>()
+                {
+                    lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
+                        .await;
+                    let (stub_writes, stub_edges) = lbs
+                        .rewrite_targets_and_stub_nodes_for_batch(&namespace, &new_id, &mut payload)
                         .await
                         .map_err(|e| {
-                            format!("ERROR: could not search for duplicate lessons: {}", e)
-                        })?;
-                    if !raw_candidates.is_empty() {
-                        let filtered: Vec<_> = raw_candidates
-                            .into_iter()
-                            .filter(|c| {
-                                crate::attempt::is_failed_attempt(&c.payload.metadata)
-                                    == incoming_is_attempt
-                            })
-                            .collect();
-                        if !filtered.is_empty() {
-                            let search_results: Vec<crate::traits::SearchResult> = filtered
-                                .iter()
-                                .map(|c| crate::traits::SearchResult {
-                                    id: c.id.clone(),
-                                    score: c.raw_distance,
-                                    payload: c.payload.clone(),
-                                    evidence: None,
-                                })
-                                .filter(|c| {
-                                    crate::rebac::can_read_memory(
-                                        &principal,
-                                        &c.payload.user_id,
-                                        &c.payload.metadata,
-                                    ) && (!crate::rebac::has_access_list(&c.payload.metadata)
-                                        || crate::rebac::can_write_memory(
-                                            &principal,
-                                            &c.payload.user_id,
-                                            &c.payload.metadata,
-                                        ))
-                                })
-                                .collect();
-                            if !search_results.is_empty() {
-                                if let Some(duplicates) =
-                                    checker.check_duplicates(&payload, &search_results).await
-                                {
-                                    if let Some(dup) = duplicates.first() {
-                                        if search_results
-                                            .iter()
-                                            .any(|c| c.id == dup.existing_memory_id)
-                                        {
-                                            semantic_existing =
-                                                Some(dup.existing_memory_id.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(existing_id) = semantic_existing {
-                    let (existing_vector, mut existing_payload) = store
-                        .get(&namespace, &existing_id)
-                        .await
-                        .map_err(|e| {
-                            format!("ERROR: could not read memory '{}': {}", existing_id, e)
-                        })?
-                        .ok_or_else(|| {
                             format!(
-                                "ERROR: no memory with id '{}' in namespace '{}'",
-                                existing_id, namespace
+                                "ERROR: could not rewrite edge targets and stub nodes: {}",
+                                e
                             )
                         })?;
-                    let original_existing_payload = existing_payload.clone();
-                    if !existing_payload.metadata.is_object() {
-                        existing_payload.metadata = json!({});
+                    for w in stub_writes {
+                        batch_writes.push(w);
                     }
-                    let meta_obj = existing_payload
-                        .metadata
-                        .as_object_mut()
-                        .expect("metadata normalized to object");
-                    let current = meta_obj.remove("extracted_from");
-                    let mut arr: Vec<Value> = match current {
-                        None | Some(Value::Null) => Vec::new(),
-                        Some(Value::Array(a)) => a,
-                        Some(Value::String(s)) => vec![Value::String(s)],
-                        Some(other) => vec![other],
-                    };
-                    for tid in &incoming_ids {
-                        if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
-                            arr.push(json!(tid));
-                        }
+                    for e in stub_edges {
+                        batch_edges.push(e);
                     }
-                    if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
-                        arr.push(json!(id.as_str()));
+                    let mention_edges = lbs
+                        .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
+                        .await
+                        .map_err(|e| format!("ERROR: could not compute mention edges: {}", e))?;
+                    for e in mention_edges {
+                        batch_edges.push(e);
                     }
-                    meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
-                    // One extraction rule with the store comparator (shared
-                    // through `extract_row_updated_at_epoch`): task clock
-                    // first, then the root stamp, integer or RFC3339.
-                    let expected_updated = crate::store::ladybug::extract_row_updated_at_epoch(
-                        &existing_payload.metadata,
-                    );
-                    if let Some(expected_updated) = expected_updated {
-                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                            row_id: existing_id.clone(),
-                            twin_id: None,
-                            expected_twin_version: None,
-                            expected_task_status: None,
-                            expected_updated_at: Some(expected_updated),
-                        });
-                    } else {
-                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
-                            row_id: existing_id.clone(),
-                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                                Some(&original_existing_payload),
-                                0,
-                            ),
-                        });
-                    }
-                    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                        id: existing_id.clone(),
-                        vector: existing_vector,
-                        payload: existing_payload,
-                    });
-                    batch_edges.push(crate::rdf::action::EdgeDelta {
-                        source: existing_id.clone(),
-                        relation: "EXTRACTED_FROM".to_string(),
-                        target: id.clone(),
-                        existed_before: false,
-                        op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                    });
-                    inline_lesson = Some(existing_id);
-                    edge = true;
-                } else {
-                    let new_id = uuid::Uuid::new_v4().to_string();
-                    // Upsert-parity enrichment (issue #532): concept_iri/facets,
-                    // then edge-target rewriting with stub file nodes, then
-                    // mentions — the same order an upsert enriches a payload.
-                    if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
-                        .downcast_ref::<crate::store::ladybug::LadybugStore>()
-                    {
-                        lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
-                            .await;
-                        let (stub_writes, stub_edges) = lbs
-                            .rewrite_targets_and_stub_nodes_for_batch(
-                                &namespace,
-                                &new_id,
-                                &mut payload,
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "ERROR: could not rewrite edge targets and stub nodes: {}",
-                                    e
-                                )
-                            })?;
-                        for w in stub_writes {
-                            batch_writes.push(w);
-                        }
-                        for e in stub_edges {
-                            batch_edges.push(e);
-                        }
-                        let mention_edges = lbs
-                            .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
-                            .await
-                            .map_err(|e| {
-                                format!("ERROR: could not compute mention edges: {}", e)
-                            })?;
-                        for e in mention_edges {
-                            batch_edges.push(e);
-                        }
-                    }
-                    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                        id: new_id.clone(),
-                        vector,
-                        payload,
-                    });
-                    batch_edges.push(crate::rdf::action::EdgeDelta {
-                        source: new_id.clone(),
-                        relation: "EXTRACTED_FROM".to_string(),
-                        target: id.clone(),
-                        existed_before: false,
-                        op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                    });
-                    inline_lesson = Some(new_id.clone());
-                    edge = true;
                 }
+                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                    id: new_id.clone(),
+                    vector,
+                    payload,
+                });
+                batch_edges.push(crate::rdf::action::EdgeDelta {
+                    source: new_id.clone(),
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: id.clone(),
+                    existed_before: false,
+                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                });
+                inline_lesson = Some(new_id.clone());
+                edge = true;
             }
         }
     }
@@ -14288,12 +14313,12 @@ pub async fn handle_task_complete(
         claim::EndReason::Completed,
         &machine::timestamp(),
     );
-    if let Some(meta) = completed.payload.metadata.as_object_mut() {
-        if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
-            t.insert("resolution".to_string(), json!(resolution));
-            if !reason.trim().is_empty() {
-                t.insert("close_reason".to_string(), json!(reason.trim()));
-            }
+    if let Some(meta) = completed.payload.metadata.as_object_mut()
+        && let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut())
+    {
+        t.insert("resolution".to_string(), json!(resolution));
+        if !reason.trim().is_empty() {
+            t.insert("close_reason".to_string(), json!(reason.trim()));
         }
     }
 
@@ -14365,22 +14390,21 @@ pub async fn handle_task_complete(
         // follow-up linkage is carried by metadata.related_to (same as write_task_row path)
     }
 
-    if !follow_up_created_ids.is_empty() {
-        if let Some(obj) = completed.payload.metadata.as_object_mut() {
-            if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
-                let mut committed: Vec<Value> = t
-                    .get("committed_follow_ups")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for fid in &follow_up_created_ids {
-                    if !committed.iter().any(|v| v.as_str() == Some(fid.as_str())) {
-                        committed.push(json!(fid));
-                    }
-                }
-                t.insert("committed_follow_ups".to_string(), Value::Array(committed));
+    if !follow_up_created_ids.is_empty()
+        && let Some(obj) = completed.payload.metadata.as_object_mut()
+        && let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut)
+    {
+        let mut committed: Vec<Value> = t
+            .get("committed_follow_ups")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for fid in &follow_up_created_ids {
+            if !committed.iter().any(|v| v.as_str() == Some(fid.as_str())) {
+                committed.push(json!(fid));
             }
         }
+        t.insert("committed_follow_ups".to_string(), Value::Array(committed));
     }
 
     // Registry row (staged in the same atomic batch). Propagate read/build
@@ -14402,19 +14426,18 @@ pub async fn handle_task_complete(
     };
     let mut registry_leg: Option<(String, Vec<String>)> = None;
     let mut registry_leg_index: Option<(usize, usize)> = None;
-    if let Some(domains) = &registry_domains {
-        if let Some((reg_id, reg_vector, reg_payload, reg_expected_head)) =
+    if let Some(domains) = &registry_domains
+        && let Some((reg_id, reg_vector, reg_payload, reg_expected_head)) =
             build_registry_write(&store, &emb, &namespace, domains).await?
-        {
-            registry_leg_index = Some((expected_heads.len(), batch_writes.len()));
-            registry_leg = Some((reg_id.clone(), domains.clone()));
-            expected_heads.push(reg_expected_head);
-            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                id: reg_id,
-                vector: reg_vector,
-                payload: reg_payload,
-            });
-        }
+    {
+        registry_leg_index = Some((expected_heads.len(), batch_writes.len()));
+        registry_leg = Some((reg_id.clone(), domains.clone()));
+        expected_heads.push(reg_expected_head);
+        batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+            id: reg_id,
+            vector: reg_vector,
+            payload: reg_payload,
+        });
     }
 
     // Completion event outbox row (durable until confirmed delivery).
@@ -14731,33 +14754,34 @@ pub async fn handle_task_complete(
                         .split_once(crate::domain::NAMESPACE_SEPARATOR)
                         .is_none_or(|(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
                 });
-                if !is_staged && !effective_is_own {
-                    if let Some(owner) = foreign_owner {
-                        match store.get(&owner, &target).await {
-                            Ok(Some((_, p))) => {
-                                if gate::is_retired(&p.metadata, now_ts) {
-                                    return Err(format!(
-                                        "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
-                                        target
-                                    ));
-                                }
-                                continue;
-                            }
-                            Ok(None) => {
-                                if any_declared_or_materialized {
-                                    return Err(format!(
-                                        "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
-                                        target
-                                    ));
-                                }
-                                continue;
-                            }
-                            Err(e) => {
+                if !is_staged
+                    && !effective_is_own
+                    && let Some(owner) = foreign_owner
+                {
+                    match store.get(&owner, &target).await {
+                        Ok(Some((_, p))) => {
+                            if gate::is_retired(&p.metadata, now_ts) {
                                 return Err(format!(
-                                    "ERROR: could not verify AC4 target '{}' at commit time: {}",
-                                    target, e
+                                    "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                                    target
                                 ));
                             }
+                            continue;
+                        }
+                        Ok(None) => {
+                            if any_declared_or_materialized {
+                                return Err(format!(
+                                    "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                                    target
+                                ));
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                                target, e
+                            ));
                         }
                     }
                 }
@@ -14939,8 +14963,8 @@ pub async fn handle_task_complete(
     // recursion refusal, queue eviction/drop, durable append failure, or
     // subscriber delivery failure preserves the durable row for replay.
     // When no pulse was emitted, preserve any existing pending outbox row.
-    if let Some(lesson_id) = inline_lesson.clone() {
-        if bus
+    if let Some(lesson_id) = inline_lesson.clone()
+        && bus
             .emit_confirmed(
                 crate::events::ThalamicPulse::Superseded {
                     old_id: id.clone(),
@@ -14951,43 +14975,42 @@ pub async fn handle_task_complete(
             )
             .await
             .is_ok()
-        {
-            clear_completion_event(&store, &namespace, &id).await;
-            // Best-effort like the refresh above: the outbox row was cleared
-            // after a confirmed emit, so a listing failure here loses nothing
-            // but freshness -- keep the rows already in hand.
-            match list_now().await {
-                Ok(fresh) => {
-                    let mut merged = fresh;
-                    for w in &batch.writes {
-                        if w.id != id && !merged.iter().any(|m| m.id == w.id) {
-                            merged.push(committed_completion_row(&w.id, &w.payload));
-                        }
+    {
+        clear_completion_event(&store, &namespace, &id).await;
+        // Best-effort like the refresh above: the outbox row was cleared
+        // after a confirmed emit, so a listing failure here loses nothing
+        // but freshness -- keep the rows already in hand.
+        match list_now().await {
+            Ok(fresh) => {
+                let mut merged = fresh;
+                for w in &batch.writes {
+                    if w.id != id && !merged.iter().any(|m| m.id == w.id) {
+                        merged.push(committed_completion_row(&w.id, &w.payload));
                     }
-                    // This list is the final, fresh one: an earlier warning
-                    // about a lagging refresh is stale now (F0454).
-                    refresh_warnings.clear();
-                    if !merged.iter().any(|m| m.id == id) {
-                        merged.push(committed_completion_row(&id, &completed.payload));
-                        // The row is backfilled, not listed: say so instead
-                        // of presenting a lagging success as fresh (F0444).
-                        refresh_warnings.push(format!(
+                }
+                // This list is the final, fresh one: an earlier warning
+                // about a lagging refresh is stale now (F0454).
+                refresh_warnings.clear();
+                if !merged.iter().any(|m| m.id == id) {
+                    merged.push(committed_completion_row(&id, &completed.payload));
+                    // The row is backfilled, not listed: say so instead
+                    // of presenting a lagging success as fresh (F0444).
+                    refresh_warnings.push(format!(
                             "post-emit listing did not include the completed task {id}; kept the committed row"
                         ));
-                    }
-                    memories = merged;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "completion of {} delivered but the post-emit listing failed: {}",
-                        id,
-                        e
-                    );
-                    refresh_warnings.push(format!(
-                        "post-emit listing failed: {}",
-                        flatten_one_line(&e.to_string(), REFRESH_WARNING_MAX_CHARS)
-                    ));
-                }
+                memories = merged;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "completion of {} delivered but the post-emit listing failed: {}",
+                    id,
+                    e
+                );
+                refresh_warnings.push(format!(
+                    "post-emit listing failed: {}",
+                    flatten_one_line(&e.to_string(), REFRESH_WARNING_MAX_CHARS)
+                ));
             }
         }
     }
@@ -15001,30 +15024,41 @@ pub async fn handle_task_complete(
             .unwrap_or("")
             .to_string()
     });
-    {
+    let receipt_retention_verified = {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
-        let binding =
-            crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
-        r.record(crate::receipts::store::Receipt {
-            session_id: session_for_receipt.clone(),
-            task_id: binding.task_id.clone(),
-            event_id: event_id.clone(),
-            outcome: "completed".to_string(),
-            exposed_ids: vec![format!("{}:{}", namespace, id)],
-            worktree: binding.worktree,
-            head_sha: binding.head_sha,
-            dirty_tree_hash: binding.dirty_tree_hash,
-        });
-        let retention_ok = crate::retention::gate::verify_task_receipt_retention(
-            &r,
-            &session_for_receipt,
-            &id,
-            &event_id,
-        );
+        let prior_receipt = r.get(&session_for_receipt, &id, &event_id).cloned();
+        let retention_ok = if let Some(_prior) = prior_receipt {
+            crate::retention::gate::verify_task_receipt_retention(
+                &r,
+                &session_for_receipt,
+                &id,
+                &event_id,
+            )
+        } else {
+            let binding =
+                crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
+            r.record(crate::receipts::store::Receipt {
+                session_id: session_for_receipt.clone(),
+                task_id: binding.task_id.clone(),
+                event_id: event_id.clone(),
+                outcome: "completed".to_string(),
+                exposed_ids: vec![format!("{}:{}", namespace, id)],
+                worktree: binding.worktree,
+                head_sha: binding.head_sha,
+                dirty_tree_hash: binding.dirty_tree_hash,
+            });
+            crate::retention::gate::verify_task_receipt_retention(
+                &r,
+                &session_for_receipt,
+                &id,
+                &event_id,
+            )
+        };
         if !retention_ok {
             tracing::warn!("AC5 receipt retention check failed for task {}", id);
         }
-    }
+        retention_ok
+    };
 
     let extracted: Vec<String> = memories
         .iter()
@@ -15041,11 +15075,11 @@ pub async fn handle_task_complete(
         .collect();
 
     let mut scan_text = reason.clone();
-    if let Some(mem) = &memory {
-        if let Some(c) = mem.get("content").and_then(|v| v.as_str()) {
-            scan_text.push(' ');
-            scan_text.push_str(c);
-        }
+    if let Some(mem) = &memory
+        && let Some(c) = mem.get("content").and_then(|v| v.as_str())
+    {
+        scan_text.push(' ');
+        scan_text.push_str(c);
     }
     let signals: Vec<Value> = crate::task::intent::detect_task_intents(&scan_text)
         .into_iter()
@@ -15076,6 +15110,7 @@ pub async fn handle_task_complete(
         "follow_up_tasks_created": follow_up_created_ids,
         "task_intent_signals": signals,
         "transition": { "from": from_status.as_str(), "to": "done" },
+        "receipt_retention_verified": receipt_retention_verified,
         "redactions": redactions_json(&redactions),
     });
     if !waiting.is_empty() {
@@ -15413,7 +15448,7 @@ records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
 - **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
-- **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
+- **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`) and installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`. `neurostrata_get_snapshot` self-heals `.git/hooks/pre-push` and `pre-commit`; `neurostrata_bootstrap` and `neurostrata_task_setup` return the `neurostrata-mcp hooks install` command that must be run.
 
 ## 5. Task vs procedure (do not confuse)
 A `task` is a unit of work that finishes (it must reach `done` via
@@ -16454,12 +16489,11 @@ pub(crate) fn git_hooks_dir(root: &std::path::Path) -> std::path::PathBuf {
         .args(["rev-parse", "--git-path", "hooks"])
         .current_dir(root)
         .output()
+        && out.status.success()
     {
-        if out.status.success() {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !v.is_empty() {
-                return from_relative(v);
-            }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !v.is_empty() {
+            return from_relative(v);
         }
     }
     root.join(".git").join("hooks")
@@ -16772,10 +16806,10 @@ fn replace_stale_hook(
 /// The git hook and tracked hook-script part of [`hook_hygiene`].
 fn hook_hygiene_files(root: &std::path::Path) -> String {
     let hooks_dir = git_hooks_dir(root);
-    if !hooks_dir.is_dir() {
-        if let Err(e) = std::fs::create_dir_all(&hooks_dir) {
-            tracing::warn!("failed to create hooks dir {}: {e}", hooks_dir.display());
-        }
+    if !hooks_dir.is_dir()
+        && let Err(e) = std::fs::create_dir_all(&hooks_dir)
+    {
+        tracing::warn!("failed to create hooks dir {}: {e}", hooks_dir.display());
     }
     let version = env!("CARGO_PKG_VERSION");
     let mut statuses: Vec<String> = Vec::new();
@@ -16852,15 +16886,16 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
         ("task-coverage-gate.sh", SCAFFOLDED_TASK_COVERAGE_GATE),
     ] {
         let path = scripts_dir.join(rel);
-        if !path.exists() && std::fs::write(&path, content).is_ok() {
-            if let Err(e) = set_executable(&path) {
-                // The artifact is seeded but not runnable: say so instead of
-                // reporting the tree as complete (#714 P2-4).
-                statuses.push(format!(
-                    "HOOKS WARNING: {} is not executable: {e}",
-                    path.display()
-                ));
-            }
+        if !path.exists()
+            && std::fs::write(&path, content).is_ok()
+            && let Err(e) = set_executable(&path)
+        {
+            // The artifact is seeded but not runnable: say so instead of
+            // reporting the tree as complete (#714 P2-4).
+            statuses.push(format!(
+                "HOOKS WARNING: {} is not executable: {e}",
+                path.display()
+            ));
         }
     }
 
@@ -17273,10 +17308,10 @@ fn detect_project(root: &std::path::Path) -> ProjectScan {
                     .strip_prefix("[remote \"")
                     .and_then(|r| r.strip_suffix("\"]"))
                     .map(String::from);
-            } else if let Some(url) = line.strip_prefix("url = ") {
-                if let Some(name) = &current_remote {
-                    remotes.push((name.clone(), url.trim().to_string()));
-                }
+            } else if let Some(url) = line.strip_prefix("url = ")
+                && let Some(name) = &current_remote
+            {
+                remotes.push((name.clone(), url.trim().to_string()));
             }
         }
         scan.git_remote = remotes
@@ -17647,44 +17682,52 @@ pub async fn handle_task_setup(
     }
 
     if let Some(beads_rel) = &scan.beads_path {
-        let count = std::fs::read_to_string(root.join(beads_rel))
-            .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count())
-            .unwrap_or_else(|e| {
+        match std::fs::read_to_string(root.join(beads_rel)) {
+            Ok(text) => {
+                let count = text.lines().filter(|l| !l.trim().is_empty()).count();
+                let title = format!("Migrate {} beads issues into NeuroStrata tasks", count);
+                let import_cmd = format!(
+                    "neurostrata-mcp task import {} --from-beads {}",
+                    namespace, beads_rel
+                );
+                match new_setup_task(
+                    &store,
+                    &emb,
+                    &namespace,
+                    &title,
+                    Some("One-shot import, idempotent on bead_id: re-running it skips what is already imported."),
+                    1,
+                )
+                .await
+                {
+                    Ok((id, _)) => {
+                        tasks_created.push(json!({
+                            "id": id,
+                            "title": title,
+                            "metadata_hint": format!("run: {}", import_cmd),
+                        }));
+                    }
+                    Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
+                }
+                // The import does not depend on the tracking task, so a failed task
+                // write still leaves the command in the instructions.
+                instructions.push(
+                    json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }),
+                );
+                step += 1;
+            }
+            Err(e) => {
                 tracing::warn!(
                     "failed to read beads file {}: {e}",
                     root.join(beads_rel).display()
                 );
-                0
-            });
-        let title = format!("Migrate {} beads issues into NeuroStrata tasks", count);
-        let import_cmd = format!(
-            "neurostrata-mcp task import {} --from-beads {}",
-            namespace, beads_rel
-        );
-        match new_setup_task(
-            &store,
-            &emb,
-            &namespace,
-            &title,
-            Some("One-shot import, idempotent on bead_id: re-running it skips what is already imported."),
-            1,
-        )
-        .await
-        {
-            Ok((id, _)) => {
-                tasks_created.push(json!({
-                    "id": id,
-                    "title": title,
-                    "metadata_hint": format!("run: {}", import_cmd),
+                setup_errors.push(json!({
+                    "step": "beads_read",
+                    "path": beads_rel,
+                    "error": e.to_string(),
                 }));
             }
-            Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
         }
-        // The import does not depend on the tracking task, so a failed task
-        // write still leaves the command in the instructions.
-        instructions
-            .push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
-        step += 1;
     }
 
     let rules = suggested_rules(&scan);
@@ -17905,11 +17948,22 @@ pub async fn handle_task_setup(
     // Completing the setup tasks forces the first extractions (section 8).
     for created in &tasks_created {
         if let Some(id) = created.get("id").and_then(|v| v.as_str()) {
+            let title = created
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("setup task");
             instructions.push(json!({
                 "step": step,
                 "action": "call_tool",
                 "tool": "neurostrata_task_complete",
-                "params": { "id": id, "namespace": namespace.as_str() },
+                "params": {
+                    "id": id,
+                    "namespace": namespace.as_str(),
+                    "memory": {
+                        "content": format!("Completed setup task: {}", title),
+                        "memory_type": "fact",
+                    },
+                },
             }));
             step += 1;
         }
@@ -18258,11 +18312,13 @@ pub async fn import_beads(
 mod tests {
     mod context_widening_tests;
     mod delivery_hook_tests;
+    mod notes_page_tests;
     mod replacement_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
     mod search_failed_tests;
     mod setup_reply_failure_tests;
+    mod similar_tasks_tests;
     mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;
@@ -18270,8 +18326,8 @@ mod tests {
     mod hybrid_meaning_tests;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::server::with_authenticated_principal_for_test;
-    use crate::store::ladybug::RowResult;
     use crate::store::LadybugStore;
+    use crate::store::ladybug::RowResult;
 
     /// The shared daemon is spawned detached by a session: every harness
     /// session variable is stripped from the child command so it cannot
@@ -18421,12 +18477,14 @@ mod tests {
         let current = task_payload_without_retired_entries(&store, "probe", &task).await;
         assert_eq!(
             current.metadata["task"]["subagent_prompt_injection"],
-            json!([
-                TASK_BLOCK_ENTRIES_HEADER,
-                "  - [GOLDEN rule] `rule-live`: Run the tests.",
-                "- Mandatory Graph-First Lookup Rule: ...",
-            ]
-            .join("\n"))
+            json!(
+                [
+                    TASK_BLOCK_ENTRIES_HEADER,
+                    "  - [GOLDEN rule] `rule-live`: Run the tests.",
+                    "- Mandatory Graph-First Lookup Rule: ...",
+                ]
+                .join("\n")
+            )
         );
 
         // When every memory entry is dropped, its header goes with them.
@@ -18447,16 +18505,18 @@ mod tests {
         let current = task_payload_without_retired_entries(&store, "probe", &task).await;
         assert_eq!(
             current.metadata["task"]["subagent_prompt_injection"],
-            json!([
-                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-                TASK_BLOCK_BRIDGES_HEADER,
-                "  - fact-live -> src/a.rs -> rule-live",
-                "- Mandatory Graph-First Lookup Rule: ...",
-            ]
-            .join(
-                "
+            json!(
+                [
+                    "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                    TASK_BLOCK_BRIDGES_HEADER,
+                    "  - fact-live -> src/a.rs -> rule-live",
+                    "- Mandatory Graph-First Lookup Rule: ...",
+                ]
+                .join(
+                    "
 "
-            ))
+                )
+            )
         );
 
         task.metadata["task"]["subagent_prompt_injection"] = json!(block);
@@ -19334,14 +19394,14 @@ mod tests {
         cmd.arg(hook).current_dir(dir);
         // Git for Windows puts its usr/bin (grep, sed, tr, ...) on PATH when it
         // runs a hook; a bare bash.exe launch does not, so add it the same way.
-        if cfg!(windows) {
-            if let Some(bin) = bash.parent() {
-                let mut paths = vec![bin.to_path_buf()];
-                paths.extend(std::env::split_paths(
-                    &std::env::var_os("PATH").unwrap_or_default(),
-                ));
-                cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
-            }
+        if cfg!(windows)
+            && let Some(bin) = bash.parent()
+        {
+            let mut paths = vec![bin.to_path_buf()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
         }
         let out = cmd.output().expect("the hook runs");
         String::from_utf8_lossy(&out.stderr).to_string()
@@ -21243,11 +21303,13 @@ mod tests {
             "an unwired pre-push gate is uncovered"
         );
         // the gate is still advertised at all (git exists)
-        assert!(wiring_block["automatic"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["id"] == "task-gate" && w["runs_in"] == "git-pre-push"));
+        assert!(
+            wiring_block["automatic"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["id"] == "task-gate" && w["runs_in"] == "git-pre-push")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21373,12 +21435,14 @@ mod tests {
         assert_eq!(verified["hook_installed"], json!(false));
         assert_eq!(verified["hook_project_guards"], json!([]));
         // no hook, so nothing runs on a bare `git push` yet
-        assert!(wiring_block["automatic"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|w| w["runs_in"] == "project-pipeline")
-            .all(|w| w.get("client_side").is_none() && w.get("hook_runs_this").is_none()));
+        assert!(
+            wiring_block["automatic"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["runs_in"] == "project-pipeline")
+                .all(|w| w.get("client_side").is_none() && w.get("hook_runs_this").is_none())
+        );
         let text = wire_instruction["text"].as_str().unwrap();
         assert!(
             text.contains("hooks install"),
@@ -21448,10 +21512,12 @@ mod tests {
             "a gate that never runs is uncovered"
         );
         // so the project is told to install at the path git actually runs
-        assert!(wire_instruction["text"]
-            .as_str()
-            .unwrap()
-            .contains("hooks install"));
+        assert!(
+            wire_instruction["text"]
+                .as_str()
+                .unwrap()
+                .contains("hooks install")
+        );
         assert!(!wire_instruction["files"].as_array().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -21536,12 +21602,14 @@ mod tests {
         let base = tempfile::tempdir().expect("tempdir");
         let root = dunce::canonicalize(base.path()).unwrap().join("--help");
         std::fs::create_dir_all(&root).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
         let hook = root.join("pre-push");
         std::fs::write(&hook, SCAFFOLDED_PRE_PUSH_HOOK).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -21605,11 +21673,13 @@ mod tests {
                 .any(|w| w["runs_in"] == "git-pre-push"),
             "no git, no git-pre-push category"
         );
-        assert!(wiring_block["coverage"]["uncovered"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u == "memory-to-repo-drift"));
+        assert!(
+            wiring_block["coverage"]["uncovered"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u == "memory-to-repo-drift")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21628,12 +21698,14 @@ mod tests {
         std::fs::create_dir_all(root.join("scripts").join("hooks")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
         // a git project, so `git rev-parse --show-toplevel` resolves
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let hook = root.join("scripts").join("hooks").join("pre-push");
         std::fs::write(&hook, SCAFFOLDED_PRE_PUSH_HOOK).unwrap();
@@ -21777,9 +21849,11 @@ mod tests {
             !contents.iter().any(|c| c.contains("JavaScript")),
             "1 tooling js file out of 9 must not earn a rule"
         );
-        assert!(rules
-            .iter()
-            .all(|r| r["heuristic"] == true && r["verified"] == false));
+        assert!(
+            rules
+                .iter()
+                .all(|r| r["heuristic"] == true && r["verified"] == false)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21875,14 +21949,18 @@ mod tests {
         assert_eq!(payload.metadata["task"]["status"], json!("open"));
         assert_eq!(payload.metadata["task"]["priority"], json!(1));
         assert_eq!(payload.metadata["task"]["task_type"], json!("task"));
-        assert!(payload.metadata["task"]["created_at"]
-            .as_str()
-            .unwrap()
-            .ends_with('Z'));
-        assert!(payload.metadata["task"]["history"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            payload.metadata["task"]["created_at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
+        assert!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -22119,15 +22197,18 @@ mod tests {
 
         let update_id = create_task(&store, "MyProj", "update save path", 2).await;
         let (vector, mut row) = store.get("MyProj", &update_id).await.unwrap().unwrap();
-        row.metadata["task"]["subagent_prompt_injection"] = json!([
-            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)".to_string(),
-            format!("- Namespace: `MyProj` | Task ID: `{update_id}` | Goal: update save path"),
-            TASK_BLOCK_ENTRIES_HEADER.to_string(),
-            "  - [GOLDEN rule] `pub-save`: ALWAYS: public save rule".to_string(),
-            "  - [GOLDEN rule] `sec-save`: ALWAYS: secret save rule".to_string(),
-            "- Mandatory Graph-First Lookup Rule: ...".to_string(),
-        ]
-        .join("\n"));
+        row.metadata["task"]["subagent_prompt_injection"] = json!(
+            [
+                "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)"
+                    .to_string(),
+                format!("- Namespace: `MyProj` | Task ID: `{update_id}` | Goal: update save path"),
+                TASK_BLOCK_ENTRIES_HEADER.to_string(),
+                "  - [GOLDEN rule] `pub-save`: ALWAYS: public save rule".to_string(),
+                "  - [GOLDEN rule] `sec-save`: ALWAYS: secret save rule".to_string(),
+                "- Mandatory Graph-First Lookup Rule: ...".to_string(),
+            ]
+            .join("\n")
+        );
         store
             .upsert("MyProj", &update_id, vector, row)
             .await
@@ -22900,12 +22981,16 @@ mod tests {
             row.metadata
         );
         let edges = store.list_edges("MyProj").await.unwrap();
-        assert!(!edges
-            .iter()
-            .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child));
-        assert!(!edges
-            .iter()
-            .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child));
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child)
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child)
+        );
     }
 
     #[tokio::test]
@@ -23772,10 +23857,12 @@ mod tests {
             payload.content, "the work",
             "a refused rename writes nothing"
         );
-        assert!(payload.metadata["task"]["history"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -23891,10 +23978,12 @@ mod tests {
         .await;
         assert!(reply.contains("\"renamed\": null"), "{}", reply);
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        assert!(payload.metadata["task"]["history"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -25207,7 +25296,7 @@ mod tests {
 
         // Point daemon project root at a non-git directory (simulating daemon startup in $HOME),
         // while registering the namespace's project_root at the actual git worktree.
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", non_git.path());
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", non_git.path()) };
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
         let reg_vec = StubEmbedder.embed("registry").await.unwrap();
@@ -25243,7 +25332,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
 
         let expected = gate::GateScope::capture(git_wt.path());
@@ -25427,7 +25516,7 @@ mod tests {
             ],
         );
 
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &main);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &main) };
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "linked work", 2).await;
         let reply = handle_task_claim(
@@ -25441,7 +25530,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
 
         let expected = gate::GateScope::capture(&linked);
@@ -25490,9 +25579,11 @@ mod tests {
         };
         assert_eq!(task_summary("t", &payload, true)["history"], json!([]));
         // The history takes the count's place, as the docs say.
-        assert!(task_summary("t", &payload, true)
-            .get("history_count")
-            .is_none());
+        assert!(
+            task_summary("t", &payload, true)
+                .get("history_count")
+                .is_none()
+        );
         assert_eq!(
             task_summary("t", &payload, false)["history_count"],
             json!(0)
@@ -25546,10 +25637,12 @@ mod tests {
             None,
             &[home.path().to_path_buf()],
         );
-        assert!(!home
-            .path()
-            .join(".NeuroStrata/active_session.json")
-            .exists());
+        assert!(
+            !home
+                .path()
+                .join(".NeuroStrata/active_session.json")
+                .exists()
+        );
         let work = home.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         persist_active_session_file_with_home(
@@ -25630,7 +25723,7 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let repo = top.join("scratch");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let file = repo.join("src").join("a.rs");
@@ -25647,7 +25740,7 @@ mod tests {
         // The nearest marker wins: a `.git` below it takes the entry.
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         record_graph_query_with_root(&store, "example-project", "t", &hint, None).await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(ledger_at(&repo).exists());
         assert!(!ledger_at(&home).exists());
     }
@@ -25665,7 +25758,7 @@ mod tests {
         // (which read the same variable) cannot write into `project`.
         let project = top.join("example-project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let store = store_with_namespace("example-project").await;
         crate::registry::cache_project_root(
             &store,
@@ -25681,7 +25774,7 @@ mod tests {
             let hint = file.to_string_lossy().to_string();
             record_graph_query_with_root(&store, "example-project", "t", &hint, None).await;
         }
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(!ledger_at(&home).exists());
         assert!(!ledger_at(&docs).exists());
         assert!(
@@ -25706,7 +25799,7 @@ mod tests {
         let _home = override_home_dir_for_test(&home);
         let store = store_with_namespace("example-project").await;
         for daemon_root in [&home, &nowhere] {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon_root);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon_root) };
             record_graph_query_with_root(&store, "example-project", "t", "related", None).await;
         }
         assert!(!ledger_at(&home).exists());
@@ -25714,9 +25807,9 @@ mod tests {
 
         let sub = top.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &sub);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &sub) };
         record_graph_query_with_root(&store, "example-project", "t", "related", None).await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(ledger_at(&top).exists());
         assert!(!sub.join(".NeuroStrata").exists());
     }
@@ -25744,14 +25837,14 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
 
         // (a) home without .git: as hint and as daemon root.
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &home);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &home) };
         let got = receipt_ledger_root(Some(home.to_str().unwrap()), &store, ns).await;
         assert_eq!(got, None);
         // (b) an ancestor `.NeuroStrata` that is not home is a root.
         let got = receipt_ledger_root(Some(sub.to_str().unwrap()), &store, ns).await;
         assert_eq!(got, Some(top.clone()));
         // (c) no qualifying marker: no root, and the recorder writes nothing.
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         assert_eq!(receipt_ledger_root(None, &store, ns).await, None);
         let fields = tool_receipts::ReceiptFields::new(
             "evt-none".to_string(),
@@ -25780,7 +25873,7 @@ mod tests {
             Some(nowhere.to_str().unwrap()),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(!nowhere.join(".NeuroStrata").exists());
         assert!(!ledger_at(&home).exists());
         assert!(!ledger_at(&top).exists());
@@ -25804,7 +25897,7 @@ mod tests {
         let _home = override_home_dir_for_test(&home);
         let project = top.join("example-project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let store = store_with_namespace("example-project").await;
         crate::registry::cache_project_root(
             &store,
@@ -25818,7 +25911,7 @@ mod tests {
 
         let got =
             receipt_ledger_root(Some(docs.to_str().unwrap()), &store, "example-project").await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert_eq!(got, None, "a home hint must not resolve to another project");
     }
 
@@ -25830,7 +25923,7 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, _top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let store = store_with_namespace("example-project").await;
         let id = create_task(&store, "example-project", "work started from home", 2).await;
         let reply = handle_task_claim(
@@ -25844,7 +25937,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
         let (_, payload) = store.get("example-project", &id).await.unwrap().unwrap();
         let worktree = payload.metadata["task"]["worktree"]
@@ -25855,10 +25948,12 @@ mod tests {
             Some(home.clone()),
             "a claim from home must not be stored unattributed"
         );
-        assert!(!home
-            .join(".NeuroStrata")
-            .join("active_session.json")
-            .exists());
+        assert!(
+            !home
+                .join(".NeuroStrata")
+                .join("active_session.json")
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -26008,9 +26103,11 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
         assert_eq!(parsed["redactions"][0]["category"], "github_pat", "{reply}");
         assert!(!reply.contains(key), "{reply}");
-        assert!(history()
-            .await
-            .contains("Handoff: push with [REDACTED:github_pat]"));
+        assert!(
+            history()
+                .await
+                .contains("Handoff: push with [REDACTED:github_pat]")
+        );
         assert!(!history().await.contains(key), "no raw secret in history");
 
         let reply = handle_task_update(
@@ -26061,9 +26158,11 @@ mod tests {
             "a redacted create writes the row"
         );
         assert!(!reply.contains(key), "{reply}");
-        assert!(stored(secret_create["id"].as_str().unwrap().to_string())
-            .await
-            .contains("rotate [REDACTED:github_pat]"));
+        assert!(
+            stored(secret_create["id"].as_str().unwrap().to_string())
+                .await
+                .contains("rotate [REDACTED:github_pat]")
+        );
 
         // Clean text is stored verbatim; no redactions are reported.
         let reply = handle_task_create(
@@ -26453,10 +26552,12 @@ mod tests {
             let same_scope = gate::run_scoped(&store, "MyProj", Some(&expected))
                 .await
                 .unwrap();
-            assert!(same_scope
-                .violations
-                .iter()
-                .any(|v| v.kind == "in_progress"));
+            assert!(
+                same_scope
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == "in_progress")
+            );
             let independent = gate::GateScope {
                 branch: Some("feature/independent".to_string()),
                 worktree: Some("/repo/independent".to_string()),
@@ -26464,10 +26565,12 @@ mod tests {
             let other_scope = gate::run_scoped(&store, "MyProj", Some(&independent))
                 .await
                 .unwrap();
-            assert!(!other_scope
-                .violations
-                .iter()
-                .any(|v| v.kind == "in_progress"));
+            assert!(
+                !other_scope
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == "in_progress")
+            );
         });
     }
 
@@ -26678,8 +26781,8 @@ mod tests {
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
                 match &self.0 {
-                    Some(v) => std::env::set_var("NEUROSTRATA_SESSION_ID", v),
-                    None => std::env::remove_var("NEUROSTRATA_SESSION_ID"),
+                    Some(v) => unsafe { std::env::set_var("NEUROSTRATA_SESSION_ID", v) },
+                    None => unsafe { std::env::remove_var("NEUROSTRATA_SESSION_ID") },
                 }
             }
         }
@@ -26695,7 +26798,7 @@ mod tests {
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let _restore = RestoreEnv(std::env::var("NEUROSTRATA_SESSION_ID").ok());
-        std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a");
+        unsafe { std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a") };
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
             store.clone(),
@@ -26867,7 +26970,7 @@ mod tests {
         // The claim plus seven notes; the latest five come back, newest last.
         assert_eq!(task["history_count"], json!(8), "{reply}");
         let notes = task["history"].as_array().expect("history");
-        assert_eq!(notes.len(), TASK_GET_RECENT_NOTES, "{reply}");
+        assert_eq!(notes.len(), notes_page::TASK_RECENT_NOTES, "{reply}");
         assert_eq!(notes.last().unwrap()["note"], json!("note 6"), "{reply}");
 
         let all: Value = serde_json::from_str(
@@ -26898,7 +27001,7 @@ mod tests {
         };
         let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
         note(old.to_string()).await;
-        for n in 1..TASK_GET_RECENT_NOTES {
+        for n in 1..notes_page::TASK_RECENT_NOTES {
             note(format!("note {n}")).await;
         }
         let read = read_task(&store, &id).await;
@@ -26910,7 +27013,7 @@ mod tests {
         assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
         assert_eq!(
             read["task"]["history"].as_array().unwrap().len(),
-            TASK_GET_RECENT_NOTES,
+            notes_page::TASK_RECENT_NOTES,
             "{read}"
         );
 
@@ -26919,7 +27022,7 @@ mod tests {
         let read = read_task(&store, &id).await;
         assert!(read["task"].get("last_handoff").is_none(), "{read}");
         assert_eq!(
-            read["task"]["history"][TASK_GET_RECENT_NOTES - 1]["note"],
+            read["task"]["history"][notes_page::TASK_RECENT_NOTES - 1]["note"],
             fresh,
             "{read}"
         );
@@ -27122,14 +27225,16 @@ mod tests {
             let reply = read(whole).await;
             assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
             assert!(reply.get("related_rulings_already_delivered").is_none());
-            assert!(reply
-                .get("related_rulings_already_delivered_note")
-                .is_none());
+            assert!(
+                reply
+                    .get("related_rulings_already_delivered_note")
+                    .is_none()
+            );
         }
         let again = read(main.clone()).await;
         assert!(ruling_notes(&again).is_empty(), "{again}");
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
         let held = &again["related_rulings_already_delivered"];
         assert_eq!(held[0]["task_id"], json!(a), "{again}");
         assert_eq!(held[0]["task_status"], json!("open"), "{again}");
@@ -27223,7 +27328,7 @@ mod tests {
         assert_eq!(held[0]["task_status"], json!("open"), "{again}");
         assert!(held[0]["at"].is_string(), "{again}");
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
     }
 
     /// A non-repeated ruling (new context) is delivered in full, including title.
@@ -27440,7 +27545,7 @@ mod tests {
             "note must not be resent: {again}"
         );
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
 
         // A ruling tied to the task after the first claim is new to the
         // context, so it is still sent while the old one stays omitted.
@@ -30948,6 +31053,33 @@ mod tests {
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
+    /// Resuming a blocked row whose older claim went stale releases it; a
+    /// blank `assignee` on that call keeps the caller's token as the label.
+    #[tokio::test]
+    async fn a_blank_assignee_on_a_releasing_resume_stores_the_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("blocked");
+            t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60);
+        })
+        .await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "assignee": "", "note": "go on" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(
+            task["assignee"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{task}"
+        );
+    }
     /// Defines three actions on the store: `pause` blocks a task, `start`
     /// moves it to in progress and `release` moves it back to open.
     async fn define_task_actions(store: &Arc<dyn VectorStore>) {
@@ -32192,6 +32324,58 @@ mod tests {
         assert_eq!(ended["by"]["session_id"], "unknown", "{task}");
     }
 
+    /// A stored assignee that is the incoming caller's own raw session id is
+    /// not printed in the takeover note: the old holder is named by its token,
+    /// or `unknown` when it recorded no session.
+    #[tokio::test]
+    async fn a_takeover_note_never_prints_the_callers_own_raw_id() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "ses_b", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(stored_task(&store, &id).await["assignee"], "ses_b");
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        let token = claim::opaque_session_token("ses_a");
+        assert!(note.contains(&token), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
+
+        // An old holder that recorded no session has no token: `unknown`.
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": other, "assignee": "ses_b", "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        age_claim(&store, &other).await;
+        claim_as(&store, &other, "ses_b").await;
+        let task = stored_task(&store, &other).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        assert!(note.ends_with("by unknown)"), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
+    }
+
     #[tokio::test]
     async fn task_update_to_in_progress_writes_a_claim() {
         let store = store_with_namespace("MyProj").await;
@@ -32698,10 +32882,11 @@ mod tests {
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
-    /// its note history and already has it. Only a fresh claim (the
-    /// crash-recovery read) and task_list include_history return it whole;
-    /// every other reply carries history_count. Sizes are measured on 45
-    /// notes of about 1 KB, which real tasks reach.
+    /// its note history and already has it. Only `include_history: true`
+    /// (task_list, task_get) returns it whole; a fresh claim (the
+    /// crash-recovery read) returns the latest notes, history_count and a
+    /// pointer to older pages; every other reply carries history_count. Sizes
+    /// are measured on 45 notes of about 1 KB, which real tasks reach.
     #[tokio::test]
     async fn task_replies_carry_the_history_only_where_the_caller_lacks_it() {
         // The size a reply had when task_summary carried the whole history.
@@ -32781,7 +32966,8 @@ mod tests {
         assert!(full["tasks"][0].get("history_count").is_none());
         let list_sizes = (text.len(), full_text.len());
 
-        // A fresh claim by a new session after the holder went stale: whole.
+        // A fresh claim by a new session after the holder went stale: the
+        // latest notes, the count, and where older ones are.
         age_claim(&store, &id).await;
         let text = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
@@ -32791,9 +32977,19 @@ mod tests {
         let fresh: Value = serde_json::from_str(&text).unwrap();
         let history = stored_history(store.clone(), id.clone()).await;
         assert_eq!(history.as_array().unwrap().len(), 48, "+ release + claim");
-        assert_eq!(fresh["task"]["history"], history, "{text}");
-        assert!(fresh["task"].get("history_count").is_none());
-        let fresh_claim_size = text.len();
+        let recent: Vec<Value> = history.as_array().unwrap()[43..]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| notes_page::with_index(n, 43 + i))
+            .collect();
+        assert_eq!(fresh["task"]["history"], json!(recent), "{text}");
+        assert_eq!(fresh["task"]["history_count"], json!(48));
+        assert!(
+            fresh["task"]["older_notes"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("43 older notes:"))
+        );
+        let fresh_claim_sizes = (text.len(), size_with_history(&fresh, &history));
 
         // task_complete: the count.
         let vector = StubEmbedder.embed("the lesson").await.unwrap();
@@ -32833,13 +33029,14 @@ mod tests {
             "reply bytes, now vs with the whole history (46-49 notes of ~1 KB): \
              update {update_sizes:?}, repeat claim {repeat_claim_sizes:?}, \
              task_list {list_sizes:?}, complete {complete_sizes:?}; \
-             fresh claim {fresh_claim_size} (unchanged)"
+             fresh claim {fresh_claim_sizes:?}"
         );
         for (name, (now, before)) in [
             ("update", update_sizes),
             ("repeat claim", repeat_claim_sizes),
             ("task_list", list_sizes),
             ("complete", complete_sizes),
+            ("fresh claim", fresh_claim_sizes),
         ] {
             assert!(now * 5 < before, "{name}: {now} bytes vs {before}");
         }
@@ -34877,6 +35074,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree() {
+        run_under_env_lock(
+            task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree_body(),
+        );
+    }
+
+    async fn task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, _wt) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "legacy open holder", 2).await;
+        let (vec, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["session_id"] = json!("legacy-ses");
+        payload.metadata["task"]["assignee"] = json!("legacy-agent");
+        if let Some(obj) = payload.metadata["task"].as_object_mut() {
+            obj.remove("claim");
+        }
+        store.upsert("MyProj", &id, vec, payload).await.unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "in_progress",
+                "session_id": "new-ses",
+                "worktree": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let expected = gate::GateScope::capture(repo.path());
+        let (_, updated) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(updated.metadata["task"]["status"], json!("in_progress"));
+        assert!(
+            updated.metadata["task"].get("claim").is_some(),
+            "open legacy row must acquire a claim: {}",
+            updated.metadata["task"]
+        );
+        assert_eq!(
+            updated.metadata["task"]["branch"],
+            json!(expected.branch),
+            "{}",
+            updated.metadata["task"]
+        );
+        assert_eq!(
+            updated.metadata["task"]["worktree"],
+            json!(expected.worktree),
+            "{}",
+            updated.metadata["task"]
+        );
+    }
+
     /// A note-only update leaves the claim's recorded scope as it is,
     /// whatever `worktree` and `branch` it names.
     #[test]
@@ -35032,7 +35283,7 @@ mod tests {
     async fn task_update_without_a_root_never_writes_the_daemon_checkout() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let daemon = git_checkout();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon.path());
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon.path()) };
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "no root", 2).await;
         let reply = handle_task_update(
@@ -35044,7 +35295,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(!reply.starts_with("ERROR"), "{reply}");
         assert!(
             !test_session_path(daemon.path()).exists(),
@@ -38485,13 +38736,12 @@ mod tests {
         let mut legacy = file.clone();
         if let Some(obj) = legacy.as_object_mut() {
             obj.remove("session_attestation");
-            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut) {
-                if let Some(entry) = sessions
+            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut)
+                && let Some(entry) = sessions
                     .get_mut("ses-attested")
                     .and_then(Value::as_object_mut)
-                {
-                    entry.remove("attestation");
-                }
+            {
+                entry.remove("attestation");
             }
         }
         std::fs::write(&session_path, legacy.to_string()).unwrap();
@@ -39474,8 +39724,8 @@ mod tests {
     /// J-6/J-12: content dedupe skips a retired duplicate and mints a fresh
     /// active memory instead of reusing (or blocking on) the retired row.
     #[tokio::test]
-    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory(
-    ) {
+    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory()
+     {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
@@ -40662,10 +40912,10 @@ mod tests {
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
             let found = self.inner.get(namespace, id).await?;
-            if let Some((_, payload)) = &found {
-                if payload.metadata.get("task").is_some() {
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                }
+            if let Some((_, payload)) = &found
+                && payload.metadata.get("task").is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
             Ok(found)
         }
@@ -42074,9 +42324,11 @@ mod tests {
         assert!(reply["subagent_prompt_injection"].is_string(), "{reply}");
         let id = reply["id"].as_str().unwrap();
         let (_, stored) = inner.get("proj", id).await.unwrap().expect("the task");
-        assert!(stored.metadata["task"]
-            .get("subagent_prompt_injection")
-            .is_none());
+        assert!(
+            stored.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_none()
+        );
         let logged = logs.text();
         assert!(
             logged.contains("could not store the subagent prompt block"),
@@ -43010,9 +43262,9 @@ mod tests {
             r#"{"version":1,"namespace":"MyProj"}"#,
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -43060,19 +43312,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -43243,9 +43495,9 @@ mod tests {
             r#"{"version":1,"namespace":"MyProj"}"#,
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -43289,19 +43541,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -43325,9 +43577,9 @@ mod tests {
             r#"{"version":1,"namespace":"MyProj"}"#,
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -43369,19 +43621,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -43411,9 +43663,9 @@ mod tests {
         std::fs::write(&stale, "stale plugin bundle").unwrap();
         let neutral = dir.path().join("neutral");
         std::fs::create_dir_all(&neutral).unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&neutral);
 
         runtime.block_on(async {
@@ -43458,19 +43710,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -43508,9 +43760,9 @@ mod tests {
             serde_json::to_string(&cfg).unwrap(),
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", &xdg);
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -43532,19 +43784,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -43563,9 +43815,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -43617,19 +43869,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -43660,8 +43912,8 @@ mod tests {
             dperms.set_mode(0o555);
             std::fs::set_permissions(&dist, dperms).unwrap();
         }
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
 
         let report = crate::task::harness_plugins::auto_install_detected_plugins(
             &root,
@@ -43693,14 +43945,14 @@ mod tests {
         }
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
     }
 
@@ -44442,10 +44694,12 @@ mod tests {
         // prescribed trigger onto its own trigger_id. The prescription lives
         // only in prescribed_action_ids and is resolved by the executing tool.
         assert_eq!(fields.trigger_id, "T_PATH");
-        assert!(fields
-            .prescribed_action_ids
-            .iter()
-            .any(|a| a == "T_HIGH_BLAST:abc123"));
+        assert!(
+            fields
+                .prescribed_action_ids
+                .iter()
+                .any(|a| a == "T_HIGH_BLAST:abc123")
+        );
 
         // Isolated worktree ledger seeded with that attributed receipt.
         let tmp = std::env::temp_dir().join(format!("ns-advisory-e2e-{}", uuid::Uuid::new_v4()));
@@ -44905,11 +45159,13 @@ mod tests {
         assert_eq!(verified["hook_installed"], json!(false));
         assert_eq!(verified["gate_point_resolved"], json!(false));
         let wiring = &parsed["wiring"];
-        assert!(wiring["coverage"]["uncovered"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u == "memory-to-repo-drift"));
+        assert!(
+            wiring["coverage"]["uncovered"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u == "memory-to-repo-drift")
+        );
         assert!(
             wiring["automatic"]
                 .as_array()
@@ -45113,8 +45369,87 @@ mod tests {
     // ── task_setup (sections 3.2 and 8) ─────────────────────────────────
 
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_instructions_carry_memory_param_for_lock_2() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = std::env::temp_dir().join(format!("ns-setup-lock2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join(".beads")).unwrap();
+        std::fs::write(
+            root.join(".beads/issues.jsonl"),
+            "{\"_type\":\"issue\",\"id\":\"s-1\",\"title\":\"One\"}\n",
+        )
+        .unwrap();
+        let store = store_with_namespace("proj").await;
+        let reply = handle_task_setup(
+            json!({ "namespace": "proj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert!(
+            parsed["instructions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["tool"] == "neurostrata_task_complete")
+                .all(|i| i["params"].get("memory").is_some()),
+            "setup task_complete instructions must carry memory param for Lock 2: {}",
+            parsed["instructions"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_reports_non_utf8_beads_without_zero_issue_task() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root =
+            std::env::temp_dir().join(format!("ns-setup-bad-beads-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".beads")).unwrap();
+        std::fs::write(root.join(".beads/issues.jsonl"), [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let store = store_with_namespace("proj").await;
+        let reply = handle_task_setup(
+            json!({ "namespace": "proj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert!(
+            parsed["setup_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["step"] == "beads_read"),
+            "expected beads_read error: {parsed}"
+        );
+        assert!(
+            !parsed["tasks_created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["title"].as_str().is_some_and(|s| s.contains("beads"))),
+            "must not create 0-issue beads task: {parsed}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn onboarding_agents_text_does_not_claim_setup_self_heals_hooks() {
+        let text = agents_template("proj");
+        assert!(
+            text.contains("`neurostrata_bootstrap` and `neurostrata_task_setup` return the `neurostrata-mcp hooks install` command")
+                && text.contains("`neurostrata_get_snapshot` self-heals `.git/hooks/pre-push` and `pre-commit`")
+                && !text.contains("and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`"),
+            "check onboarding hook wording: {text}"
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
@@ -45176,14 +45511,18 @@ mod tests {
             "hook replacement + beads migration: {:?}",
             created
         );
-        assert!(created[1]["title"]
-            .as_str()
-            .unwrap()
-            .contains("Migrate 2 beads issues"));
-        assert!(created[1]["metadata_hint"]
-            .as_str()
-            .unwrap()
-            .contains("neurostrata-mcp task import proj --from-beads .beads/issues.jsonl"));
+        assert!(
+            created[1]["title"]
+                .as_str()
+                .unwrap()
+                .contains("Migrate 2 beads issues")
+        );
+        assert!(
+            created[1]["metadata_hint"]
+                .as_str()
+                .unwrap()
+                .contains("neurostrata-mcp task import proj --from-beads .beads/issues.jsonl")
+        );
 
         let instructions = parsed["instructions"].as_array().unwrap();
         assert_eq!(
@@ -45200,9 +45539,11 @@ mod tests {
             "the import step is instructed: {:?}",
             instructions
         );
-        assert!(instructions
-            .iter()
-            .any(|i| i["tool"] == json!("neurostrata_add_memory")));
+        assert!(
+            instructions
+                .iter()
+                .any(|i| i["tool"] == json!("neurostrata_add_memory"))
+        );
         assert!(
             instructions
                 .iter()
@@ -46227,9 +46568,9 @@ mod tests {
         assert!(block.contains(golden), "{block}");
     }
 
-    /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// every in-progress task it returns, so an archived governing rule no
-    /// longer appears in the prompt.
+    /// R6: when a listing includes prompt blocks, `handle_task_list` must
+    /// recompute `subagent_prompt_injection` for every in-progress task it
+    /// returns, so an archived governing rule no longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;
@@ -46760,11 +47101,13 @@ mod tests {
         .await;
         let created = once_call(&store, &started_ledger(), None, json!({"session_id": "s1"})).await;
         let id = created["id"].as_str().expect("created task id");
-        assert!(created["auto_retrieved_context"]["golden_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|rule| rule["id"] != "rule-later"));
+        assert!(
+            created["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule["id"] != "rule-later")
+        );
 
         let claimed = once_call(
             &store,
@@ -46784,11 +47127,13 @@ mod tests {
             prompt.contains("later rule survives the oversized predecessor"),
             "a deferred later rule cannot be starved by an oversized rule: {prompt}"
         );
-        assert!(claimed["auto_retrieved_context"]["golden_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|rule| rule["id"] != "rule-later"));
+        assert!(
+            claimed["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule["id"] != "rule-later")
+        );
     }
 
     #[tokio::test]
@@ -47514,10 +47859,12 @@ mod tests {
         let count = |e: &Value| e["snippet"].as_str().unwrap().matches(banner).count();
         assert_eq!(count(&once), 1, "{once}");
         assert_eq!(count(&twice), 2, "{twice}");
-        assert!(once["snippet"]
-            .as_str()
-            .unwrap()
-            .ends_with("Keep the rule."));
+        assert!(
+            once["snippet"]
+                .as_str()
+                .unwrap()
+                .ends_with("Keep the rule.")
+        );
         assert_eq!(once["id"], "g-banner");
         assert!(once.get("deprecation_banner").is_some());
         // Decoration never reaches the key: both shapes key alike.
@@ -47706,7 +48053,7 @@ mod tests {
     /// file-touch consumer reads.
     #[tokio::test]
     async fn full_mode_delivery_records_snippet_key_for_file_touch() {
-        use crate::context::delivered::{delivery_key, SessionScope};
+        use crate::context::delivered::{SessionScope, delivery_key};
         let store = once_store().await;
         let ledger = started_ledger();
         let scope = SessionScope::new("OnceNs", "s1", None);
@@ -47732,7 +48079,7 @@ mod tests {
     /// snippet-less row for one id collide.
     #[test]
     fn an_empty_snippet_records_no_constant_file_touch_key() {
-        use crate::context::delivered::{delivery_key, SessionScope};
+        use crate::context::delivered::{SessionScope, delivery_key};
         let ledger = started_ledger();
         let scope = SessionScope::new("OnceNs", "s1", None);
         let mut ctx = json!({
@@ -47757,7 +48104,7 @@ mod tests {
     /// bounded: exactly one duplicate resend, then the new key holds.
     #[tokio::test]
     async fn a_legacy_ledger_key_costs_one_resend_then_holds() {
-        use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+        use crate::context::delivered::{EpochStart, SessionScope, delivery_key};
         let store = once_store().await;
         // Learn the old-form (snippet) key the previous code recorded.
         let probe = started_ledger();
@@ -47990,7 +48337,7 @@ mod tests {
     /// the session. Counting their bytes against the cap starves it forever.
     #[tokio::test]
     async fn deferred_golden_rule_arrives_whole_once_earlier_rules_are_delivered() {
-        use crate::context::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope, delivery_key};
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         let big = "D".repeat(3000);
@@ -48098,10 +48445,12 @@ mod tests {
         assert_eq!(some[0]["trigger_id"], "T_SEED_EXPAND");
         assert_eq!(some[0]["tool"], "neurostrata_related");
         assert_eq!(some[0]["args"]["id"], "s1");
-        assert!(some[0]["action_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("T_SEED_EXPAND:"));
+        assert!(
+            some[0]["action_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("T_SEED_EXPAND:")
+        );
     }
 
     #[test]
@@ -49661,10 +50010,12 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
         assert_eq!(parsed["root_marker"]["kind"], json!("other_namespace"));
         assert_eq!(parsed["harness_plugins"]["skipped"], json!(true));
-        assert!(parsed["root_hint"]
-            .as_str()
-            .unwrap()
-            .contains("other-project"));
+        assert!(
+            parsed["root_hint"]
+                .as_str()
+                .unwrap()
+                .contains("other-project")
+        );
         assert!(!other.join(".NeuroStrata").join("plugins").exists());
 
         // Bootstrap carries the same two fields.
@@ -49923,11 +50274,13 @@ mod tests {
             )),
             "the lost Superseded pulse is replayed: {pulses:?}"
         );
-        assert!(store
-            .get("MyProj", &completion_event_outbox_id(&parent))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&parent))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // The mirror case: a stopped attempt that never committed must not
         // publish a replacement lesson.
@@ -49947,11 +50300,13 @@ mod tests {
         // The row is fresh: an in-flight completion in another process may
         // still commit it, so replay retains it for a later pass instead of
         // deleting a live pulse.
-        assert!(store
-            .get("MyProj", &completion_event_outbox_id(&uncommitted))
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&uncommitted))
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Once the row is older than the in-flight window it cannot belong to
         // a running completion: replay discards it.
         let (vector, mut payload) = store
@@ -49971,11 +50326,13 @@ mod tests {
             .unwrap();
         replay_pending_completion_events(&store, &bus2).await;
         assert!(seen2.lock().unwrap().is_empty());
-        assert!(store
-            .get("MyProj", &completion_event_outbox_id(&uncommitted))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&uncommitted))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A store wrapper with switchable faults for the recovery/rollback
@@ -49985,6 +50342,8 @@ mod tests {
     /// `fail_namespaces` is set. Everything else delegates.
     struct FaultStore {
         inner: Arc<dyn VectorStore>,
+        /// Fail the raw-distance lookup with this text.
+        fail_raw_distance: Option<String>,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -50035,6 +50394,13 @@ mod tests {
         fail_doctor_state_upsert: bool,
         /// Fail an upsert whose content starts with this text.
         fail_upsert_content_prefix: Option<String>,
+        /// Fail registry reads (the canonical row and the listing) once the
+        /// row with this id is upserted.
+        fail_registry_after_upsert: Option<String>,
+        registry_armed: std::sync::atomic::AtomicBool,
+        /// Fail the Nth registry listing (1-based).
+        fail_registry_on_call: Option<usize>,
+        registry_calls: std::sync::atomic::AtomicUsize,
         /// Clears this session's context once, during the Nth namespace
         /// listing (`clear_on_namespaces_call`, 1 = the first).
         clear_on_namespaces: Option<(
@@ -50049,6 +50415,7 @@ mod tests {
         fn new(inner: Arc<dyn VectorStore>) -> Self {
             FaultStore {
                 inner,
+                fail_raw_distance: None,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -50074,6 +50441,10 @@ mod tests {
                 report_window_filled: false,
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
+                fail_registry_after_upsert: None,
+                registry_armed: std::sync::atomic::AtomicBool::new(false),
+                fail_registry_on_call: None,
+                registry_calls: std::sync::atomic::AtomicUsize::new(0),
                 clear_on_namespaces: None,
                 clear_on_namespaces_call: 1,
                 namespace_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -50085,6 +50456,19 @@ mod tests {
     impl VectorStore for FaultStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn nearest_by_raw_distance(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            query: crate::traits::RawDistanceQuery,
+        ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
+            if let Some(message) = &self.fail_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            self.inner
+                .nearest_by_raw_distance(namespace, vector, query)
+                .await
         }
         async fn active_generation_snapshot(
             &self,
@@ -50118,6 +50502,10 @@ mod tests {
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.fail_registry_after_upsert.as_deref() == Some(id) {
+                self.registry_armed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(report)
@@ -50207,10 +50595,10 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     + 1
             });
-            if let (Some(nth), Some(call)) = (self.fail_list_on_call_after_commit, call) {
-                if nth == call {
-                    anyhow::bail!("{}", self.list_failure_message);
-                }
+            if let (Some(nth), Some(call)) = (self.fail_list_on_call_after_commit, call)
+                && nth == call
+            {
+                anyhow::bail!("{}", self.list_failure_message);
             }
             let mut rows = self.inner.list(namespace, user_id, memory_type).await?;
             if after_commit {
@@ -50265,6 +50653,13 @@ mod tests {
             if self.fail_get_id.as_deref() == Some(id) {
                 anyhow::bail!("injected get failure");
             }
+            if id == crate::registry::registry_row_id(namespace)
+                && self
+                    .registry_armed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected registry read failure");
+            }
             self.inner.get(namespace, id).await
         }
         /// The trait's default row-by-row read, so `fail_get_id` still
@@ -50279,10 +50674,11 @@ mod tests {
                 if self.fail_get_many_namespace.as_deref() == Some(*namespace) {
                     anyhow::bail!("injected get_many failure");
                 }
-                if let Some((ns, id, payload)) = &self.get_many_twin {
-                    if ns == namespace && ids.contains(id) {
-                        out.push((id.clone(), payload.clone()));
-                    }
+                if let Some((ns, id, payload)) = &self.get_many_twin
+                    && ns == namespace
+                    && ids.contains(id)
+                {
+                    out.push((id.clone(), payload.clone()));
                 }
                 for id in ids {
                     if let Some((_, payload)) = self.get(namespace, id).await? {
@@ -50308,10 +50704,10 @@ mod tests {
                 .namespace_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1;
-            if let Some((ledger, scope)) = &self.clear_on_namespaces {
-                if call == self.clear_on_namespaces_call {
-                    ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
-                }
+            if let Some((ledger, scope)) = &self.clear_on_namespaces
+                && call == self.clear_on_namespaces_call
+            {
+                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
             }
             self.inner.list_namespaces().await
         }
@@ -50345,6 +50741,17 @@ mod tests {
             namespace: &str,
             limit: usize,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            let call = self
+                .registry_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self
+                .registry_armed
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_registry_on_call == Some(call)
+            {
+                anyhow::bail!("injected registry read failure");
+            }
             self.inner.list_marked_registry_rows(namespace, limit).await
         }
 
@@ -50356,6 +50763,265 @@ mod tests {
     impl crate::traits::AsAny for FaultStore {
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+    }
+
+    /// #1082 follow-up: a registry read that fails after a task_update claim
+    /// was saved must not refuse a claim the caller now holds. The handler
+    /// reads the session root before the save.
+    #[tokio::test]
+    async fn task_update_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let (_, row) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        let status = row.metadata["task"]["status"].clone();
+        assert!(!reply.starts_with("BLOCKED"), "status {status}: {reply}");
+        assert!(!reply.starts_with("ERROR"), "status {status}: {reply}");
+        assert_eq!(status, json!("in_progress"), "{reply}");
+    }
+
+    fn claim_args(id: &str) -> Value {
+        json!({ "namespace": "MyProj", "id": id, "assignee": "agent", "session_id": "ses_a" })
+    }
+
+    /// task_claim reads the registry root before it saves a claim, new or
+    /// repeated: a registry read that fails after the save must not refuse a
+    /// claim the caller now holds.
+    #[tokio::test]
+    async fn task_claim_new_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_claim(claim_args(&id), store).await;
+        let task = stored_task(&inner, &id).await;
+        assert!(
+            !reply.starts_with("BLOCKED"),
+            "new claim, status {}: {reply}",
+            task["status"]
+        );
+        assert!(!reply.starts_with("ERROR"), "new claim: {reply}");
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+    }
+
+    /// A repeat claim by the same session and agent in a later second saves
+    /// the row again (claimed again).
+    #[tokio::test]
+    async fn task_claim_repeat_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let first = handle_task_claim(claim_args(&id), inner.clone()).await;
+        let held = stored_task(&inner, &id).await;
+        assert_eq!(
+            held["claim"]["holder"]["session_id"],
+            json!("ses_a"),
+            "{first}"
+        );
+        let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_claim(claim_args(&id), store).await;
+        let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        assert_ne!(
+            after.metadata, before.metadata,
+            "the repeat must be saved: {reply}"
+        );
+        assert!(!reply.starts_with("BLOCKED"), "repeat claim: {reply}");
+        assert!(!reply.starts_with("ERROR"), "repeat claim: {reply}");
+    }
+
+    /// task_claim reads the registry root before it saves: when that read
+    /// fails, a new or repeat claim is refused and nothing is stored. The
+    /// first registry read is the claim's scope, the second the root.
+    #[tokio::test]
+    async fn task_claim_refused_before_save_commits_nothing() {
+        for repeat in [false, true] {
+            let inner = store_with_namespace("MyProj").await;
+            let id = create_task(&inner, "MyProj", "claim me", 2).await;
+            if repeat {
+                handle_task_claim(claim_args(&id), inner.clone()).await;
+                let held = stored_task(&inner, &id).await;
+                assert_eq!(held["claim"]["holder"]["session_id"], json!("ses_a"));
+                // A later second, so the repeat has a write to save.
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+            let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_registry_on_call = Some(2);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+            let reply = handle_task_claim(claim_args(&id), store).await;
+            assert!(
+                reply.starts_with("BLOCKED (Registry Ambiguity): task_claim refuses"),
+                "repeat {repeat}: {reply}"
+            );
+            let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
+        }
+    }
+
+    /// The session root is read before the claim is saved: when that read
+    /// fails, the update is refused and nothing is committed.
+    #[tokio::test]
+    async fn task_update_claim_refused_before_save_commits_nothing() {
+        // Registry reads, in order: the claim's scope, the registry root,
+        // then, when the caller names a folder, its task scope.
+        let root = git_checkout();
+        let cases = [
+            (2, None, "the namespace registry root"),
+            (
+                3,
+                Some(root.path().to_string_lossy().into_owned()),
+                "the task scope",
+            ),
+        ];
+        for (call, cwd, refused) in cases {
+            let inner = store_with_namespace("MyProj").await;
+            let id = create_task(&inner, "MyProj", "claim me", 2).await;
+            let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_registry_on_call = Some(call);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a"
+            });
+            if let Some(cwd) = cwd {
+                args["cwd"] = json!(cwd);
+            }
+
+            let reply = handle_task_update(args, emb(), store.clone()).await;
+            assert!(
+                reply.starts_with("BLOCKED (Registry Ambiguity): task_update refuses"),
+                "call {call}: {reply}"
+            );
+            assert!(reply.contains(refused), "call {call}: {reply}");
+            let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "call {call}: {reply}");
+        }
+    }
+
+    /// A claiming update that also moves the parent, whose edge cleanup then
+    /// fails, still refreshes the session file before it reports the error,
+    /// and the error says the rest of the update was saved.
+    #[tokio::test]
+    async fn task_update_claim_with_failed_parent_cleanup_still_refreshes_the_session_file() {
+        let inner = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+        let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+        let child = create_child(&inner, "child work", &p1).await;
+        let fault = FaultStore {
+            fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+            ..FaultStore::new(inner.clone())
+        };
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": child, "status": "in_progress",
+                "session_id": "ses_a", "parent_id": p2,
+                "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            reply.contains("The rest of the update was saved."),
+            "{reply}"
+        );
+        let task = stored_task(&inner, &child).await;
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+        assert_eq!(
+            task["claim"]["holder"]["session_id"],
+            json!("ses_a"),
+            "{task}"
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(child), "{file}");
+    }
+
+    /// A failed parent cleanup on a release or a note-only update is also
+    /// reported after the session-file work: a release clears the task from
+    /// the session file, and a note refreshes its handoff note.
+    #[tokio::test]
+    async fn a_failed_parent_cleanup_on_a_release_or_note_still_updates_the_session_file() {
+        for release in [true, false] {
+            let inner = store_with_namespace("MyProj").await;
+            let root = git_checkout();
+            let cwd = root.path().to_string_lossy().into_owned();
+            let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+            let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+            let child = create_child(&inner, "child work", &p1).await;
+            let claimed = handle_task_update(
+                json!({
+                    "namespace": "MyProj", "id": child, "status": "in_progress",
+                    "session_id": "ses_a", "cwd": cwd
+                }),
+                emb(),
+                inner.clone(),
+            )
+            .await;
+            assert_eq!(
+                stored_session(root.path())["task_id"],
+                json!(child),
+                "{claimed}"
+            );
+            let fault = FaultStore {
+                fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+                ..FaultStore::new(inner.clone())
+            };
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let mut args = json!({
+                "namespace": "MyProj", "id": child, "session_id": "ses_a",
+                "parent_id": p2, "cwd": cwd
+            });
+            if release {
+                args["status"] = json!("open");
+            } else {
+                args["note"] = json!("the handoff after the move");
+            }
+
+            let reply = handle_task_update(args, emb(), store).await;
+            assert!(reply.starts_with("ERROR"), "release {release}: {reply}");
+            assert!(
+                reply.contains("The rest of the update was saved."),
+                "release {release}: {reply}"
+            );
+            let file = stored_session(root.path());
+            // `stored_session` reads an unreadable file as `{}`: the file
+            // must still parse before its lack of the task means anything.
+            assert_eq!(
+                file["namespace"],
+                json!("MyProj"),
+                "release {release}: {file}"
+            );
+            if release {
+                assert_eq!(stored_task(&inner, &child).await["status"], json!("open"));
+                assert_ne!(file.get("task_id"), Some(&json!(child)), "{file}");
+                let entry_tasks = session_entry_task_ids(&file["sessions"]["ses_a"]);
+                assert!(!entry_tasks.contains(&child), "{file}");
+            } else {
+                assert_eq!(
+                    file["handoff_note"],
+                    json!("the handoff after the move"),
+                    "{file}"
+                );
+            }
         }
     }
 
@@ -52645,11 +53311,13 @@ mod tests {
             1,
             "the post-emit listing must not drop the committed lesson: {parsed}"
         );
-        assert!(inner
-            .get("MyProj", extracted[0].as_str().unwrap())
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            inner
+                .get("MyProj", extracted[0].as_str().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// F0500 / PR #733 F7: a future `staged_at` is a forged or skewed clock,
@@ -53134,10 +53802,10 @@ mod tests {
                             domains.sort();
                         }
                         let meta = crate::registry::registry_metadata(&domains);
-                        if let Some(obj) = payload.metadata.as_object_mut() {
-                            if let Some(dr) = meta.get("domain_registry").cloned() {
-                                obj.insert("domain_registry".to_string(), dr);
-                            }
+                        if let Some(obj) = payload.metadata.as_object_mut()
+                            && let Some(dr) = meta.get("domain_registry").cloned()
+                        {
+                            obj.insert("domain_registry".to_string(), dr);
                         }
                         let _ = self.inner.upsert(namespace, &reg_id, vec, payload).await;
                     }
@@ -53265,10 +53933,10 @@ mod tests {
                         "alpha".to_string(),
                         "gamma".to_string(),
                     ]);
-                    if let Some(obj) = p.metadata.as_object_mut() {
-                        if let Some(dr) = meta.get("domain_registry").cloned() {
-                            obj.insert("domain_registry".to_string(), dr);
-                        }
+                    if let Some(obj) = p.metadata.as_object_mut()
+                        && let Some(dr) = meta.get("domain_registry").cloned()
+                    {
+                        obj.insert("domain_registry".to_string(), dr);
                     }
                     let _ = self.inner.upsert(namespace, &reg_id, vector, p).await;
                 }
@@ -53734,6 +54402,40 @@ mod tests {
         assert_eq!(
             task["claim"]["history"][0]["ended"]["reason"], "released",
             "{task}"
+        );
+    }
+
+    #[test]
+    fn completion_receipt_retention_prefers_prior_receipt_over_same_call_insert() {
+        use crate::receipts::store::{Receipt, ReceiptStore};
+        let mut store = ReceiptStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        // Prior receipt exists for same key, but its bound worktree state no longer matches.
+        store.record(Receipt {
+            session_id: "ses".into(),
+            task_id: "task-1".into(),
+            event_id: "complete-task-1".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec!["MyProj:task-1".into()],
+            worktree: dir.path().display().to_string(),
+            head_sha: "old-head".into(),
+            dirty_tree_hash: "old-dirty".into(),
+        });
+
+        let prior = store.get("ses", "task-1", "complete-task-1").cloned();
+        let verified = if prior.is_some() {
+            crate::retention::gate::verify_task_receipt_retention(
+                &store,
+                "ses",
+                "task-1",
+                "complete-task-1",
+            )
+        } else {
+            panic!("expected prior receipt");
+        };
+        assert!(
+            !verified,
+            "retention must check the earlier receipt's worktree state, not a fresh same-call insertion"
         );
     }
 }

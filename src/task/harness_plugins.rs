@@ -2,7 +2,7 @@
 //! installation during init (`neurostrata_bootstrap`, `neurostrata_task_setup`,
 //! and `neurostrata_get_snapshot`).
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -308,7 +308,32 @@ async function main() {
         await turnEnd({ role: "assistant", content: event.transcript });
       }
     }
-    await writeStdout(JSON.stringify({ continue: true }));
+    const missingHandlerMsg =
+      "NeuroStrata plugin bundle has no hook handler; reinstall with neurostrata-mcp hooks install";
+    if (name === "PreToolUse") {
+      await writeStdout(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: missingHandlerMsg,
+          },
+        })
+      );
+      return;
+    }
+    if (name === "SubagentStart") {
+      await writeStdout(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "SubagentStart",
+            additionalContext: missingHandlerMsg,
+          },
+        })
+      );
+      return;
+    }
+    await writeStdout(JSON.stringify({ continue: true, systemMessage: missingHandlerMsg }));
     return;
   }
   // Session start, end and compaction are reported to the daemon (claims
@@ -619,10 +644,10 @@ fn write_claude_config(project_root: &Path, namespace: &str) -> bool {
     let Ok(text) = serde_json::to_string_pretty(&doc) else {
         return false;
     };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return false;
-        }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
     }
     let unchanged = std::fs::read_to_string(&path).is_ok_and(|existing| existing == text);
     if !unchanged && write_atomically(&path, &text).is_err() {
@@ -711,10 +736,10 @@ fn repair_installer_hook_command(
     project_root: &Path,
 ) -> Option<String> {
     let (namespace, repaired) = installer_hook_parts(command, abs_runner, project_root)?;
-    if let Some(ns) = namespace {
-        if !write_claude_config(project_root, &ns) {
-            return None;
-        }
+    if let Some(ns) = namespace
+        && !write_claude_config(project_root, &ns)
+    {
+        return None;
     }
     Some(repaired)
 }
@@ -942,10 +967,10 @@ fn repair_claude_hooks(
                 someone_elses_runner = true;
             }
         }
-        if let Some(ns) = parsed.and_then(|(ns, _)| ns) {
-            if !all_baked.iter().any(|b| b.eq_ignore_ascii_case(&ns)) {
-                all_baked.push(ns);
-            }
+        if let Some(ns) = parsed.and_then(|(ns, _)| ns)
+            && !all_baked.iter().any(|b| b.eq_ignore_ascii_case(&ns))
+        {
+            all_baked.push(ns);
         }
     });
     let baked = all_baked.first().cloned();
@@ -975,10 +1000,10 @@ fn repair_claude_hooks(
         ));
     }
     for_each_claude_hook(hooks, |hook| {
-        if let Some((ns, repaired)) = parts(hook) {
-            if ns.is_none() || config_ok {
-                hook["command"] = Value::String(repaired);
-            }
+        if let Some((ns, repaired)) = parts(hook)
+            && (ns.is_none() || config_ok)
+        {
+            hook["command"] = Value::String(repaired);
         }
     });
     (config_ok || baked.is_none()) && !someone_elses_runner
@@ -1156,10 +1181,11 @@ fn hook_command_runners(command: &str) -> Vec<String> {
     let parsers: [LiteralParser; 2] = [posix_literal_value, powershell_literal_value];
     let mut paths: Vec<String> = Vec::new();
     for parse in parsers {
-        if let Some((path, rest)) = parse(quoted) {
-            if rest.trim().is_empty() && !paths.contains(&path) {
-                paths.push(path);
-            }
+        if let Some((path, rest)) = parse(quoted)
+            && rest.trim().is_empty()
+            && !paths.contains(&path)
+        {
+            paths.push(path);
         }
     }
     paths
@@ -1489,15 +1515,130 @@ fn warn_unwritten_config(written: Option<String>, cfg_path: &Path, warnings: &mu
 /// every worktree shares ([`crate::paths::common_git_dir`]), so the entry
 /// goes there and covers each worktree's own copy of the file. A folder
 /// that is not a git checkout gets no exclude file.
+fn ensure_regular_or_absent(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::other("is a symlink")),
+        Ok(_) => Err(std::io::Error::other("not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn exclude_local_file(project_root: &Path, rel: &str) {
     let dot_git = project_root.join(".git");
-    let (exclude, symlink_root) = if dot_git.is_file() {
+    let (exclude, symlink_root) = if matches!(ensure_regular_or_absent(&dot_git), Ok(true)) {
+        let Ok(raw_git) = std::fs::read_to_string(&dot_git) else {
+            return;
+        };
+        let Some(gitdir_raw) = raw_git
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let gitdir = {
+            let p = PathBuf::from(gitdir_raw);
+            if p.is_absolute() {
+                p
+            } else {
+                project_root.join(p)
+            }
+        };
+        let Ok(gitdir_meta) = std::fs::symlink_metadata(&gitdir) else {
+            return;
+        };
+        if gitdir_meta.file_type().is_symlink() || !gitdir_meta.is_dir() {
+            return;
+        }
+        // Only trust a linked worktree gitdir that explicitly links back to
+        // this checkout's `.git` file (reject unrelated `.git` targets).
+        let backlink = gitdir.join("gitdir");
+        if !matches!(ensure_regular_or_absent(&backlink), Ok(true)) {
+            return;
+        }
+        let Ok(back_raw) = std::fs::read_to_string(&backlink) else {
+            return;
+        };
+        let back_path = {
+            let p = PathBuf::from(back_raw.trim());
+            if p.is_absolute() { p } else { gitdir.join(p) }
+        };
+        let (Ok(canon_back), Ok(canon_dot_git)) = (
+            dunce::canonicalize(&back_path),
+            dunce::canonicalize(&dot_git),
+        ) else {
+            return;
+        };
+        if canon_back != canon_dot_git {
+            return;
+        }
+        // Check the raw commondir target before common_git_dir resolves it,
+        // without assuming Unix `/` (Windows drive roots) or rejecting macOS
+        // `/var` -> `/private/var` above the checkout's shared prefix.
+        let commondir_file = gitdir.join("commondir");
+        match ensure_regular_or_absent(&commondir_file) {
+            Ok(true) => {
+                let Ok(raw_cd) = std::fs::read_to_string(&commondir_file) else {
+                    return;
+                };
+                let raw_cd = PathBuf::from(raw_cd.trim());
+                let mut cur = if raw_cd.is_absolute() {
+                    let mut lca = PathBuf::new();
+                    for (a, b) in gitdir.components().zip(raw_cd.components()) {
+                        if a == b {
+                            lca.push(a);
+                        } else {
+                            break;
+                        }
+                    }
+                    if lca.as_os_str().is_empty() {
+                        return;
+                    }
+                    lca
+                } else {
+                    gitdir.clone()
+                };
+                let tail = if raw_cd.is_absolute() {
+                    match raw_cd.strip_prefix(&cur) {
+                        Ok(t) => t,
+                        Err(_) => return,
+                    }
+                } else {
+                    raw_cd.as_path()
+                };
+                for component in tail.components() {
+                    cur.push(component);
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                        && meta.file_type().is_symlink()
+                    {
+                        return;
+                    }
+                }
+                if !std::fs::symlink_metadata(&cur)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                {
+                    return;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return,
+        }
         let Some(common) = crate::paths::common_git_dir(&project_root.to_string_lossy()) else {
             return;
         };
         let common = PathBuf::from(common);
+        if !std::fs::symlink_metadata(&common)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            return;
+        }
         (common.join("info").join("exclude"), common)
-    } else if dot_git.is_dir() {
+    } else if std::fs::symlink_metadata(&dot_git)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
         (
             dot_git.join("info").join("exclude"),
             project_root.to_path_buf(),
@@ -1510,32 +1651,55 @@ fn exclude_local_file(project_root: &Path, rel: &str) {
     if refuse_symlink_components(&symlink_root, &exclude).is_err() {
         return;
     }
-    if let Some(parent) = exclude.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let anchored = format!("/{rel}");
-    // An exclude file that is there but cannot be read is left alone:
-    // writing over it would erase the user's own lines.
-    let existing = match std::fs::read_to_string(&exclude) {
-        Ok(existing) => existing,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return,
+    let Some(parent) = exclude.parent() else {
+        return;
     };
-    if existing
-        .lines()
-        .any(|line| line.trim() == anchored || line.trim() == rel)
-    {
+    if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
+    let lock_path = parent.join("exclude.lock");
+    if !matches!(ensure_regular_or_absent(&lock_path), Ok(true) | Ok(false)) {
+        return;
     }
-    updated.push_str(&anchored);
-    updated.push('\n');
-    let _ = write_atomically(&exclude, &updated);
+    let Ok(lock_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return;
+    };
+    if fs2::FileExt::lock_exclusive(&lock_file).is_err() {
+        return;
+    }
+    (|| {
+        if !matches!(ensure_regular_or_absent(&exclude), Ok(true) | Ok(false)) {
+            return;
+        }
+        let anchored = format!("/{rel}");
+        // An exclude file that is there but cannot be read is left alone:
+        // writing over it would erase the user's own lines.
+        let existing = match std::fs::read_to_string(&exclude) {
+            Ok(existing) => existing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return,
+        };
+        if existing
+            .lines()
+            .any(|line| line.trim() == anchored || line.trim() == rel)
+        {
+            return;
+        }
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&anchored);
+        updated.push('\n');
+        let _ = write_atomically(&exclude, &updated);
+    })();
+    let _ = fs2::FileExt::unlock(&lock_file);
 }
 
 /// The Copilot CLI hooks file the installer owns. Copilot CLI loads every
@@ -2859,14 +3023,14 @@ pub fn auto_install_detected_plugins(
             return false;
         }
         // A FIFO or other special file would block the read: refuse it.
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if !meta.is_file() {
-                warnings.push(format!(
-                    "skip plugin path {}: not a regular file",
-                    path.display()
-                ));
-                return false;
-            }
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.is_file()
+        {
+            warnings.push(format!(
+                "skip plugin path {}: not a regular file",
+                path.display()
+            ));
+            return false;
         }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
@@ -2874,11 +3038,9 @@ pub fn auto_install_detected_plugins(
         // Temp file plus rename: a symlink planted at the file itself after
         // the check is replaced, not written through. A parent folder
         // swapped after the check is not caught.
-        if needs_write {
-            if let Err(e) = write_plugin_code(path, content) {
-                warnings.push(format!("{label} {}: {e}", path.display()));
-                return false;
-            }
+        if needs_write && let Err(e) = write_plugin_code(path, content) {
+            warnings.push(format!("{label} {}: {e}", path.display()));
+            return false;
         }
         true
     };
@@ -2930,12 +3092,49 @@ pub fn auto_install_detected_plugins(
 
         let bundle_ok = note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
         let package_ok = note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
-        let runner_ok = note_write(
-            &runner_path,
-            cli_hook_runner_for(harness),
-            "write harness runner",
-            &mut warnings,
-        );
+        let runner_ok = {
+            if let Err(e) = refuse_symlink_components(project_root, &runner_path) {
+                warnings.push(format!(
+                    "skip symlinked plugin path {}: {e}",
+                    runner_path.display()
+                ));
+                false
+            } else {
+                match ensure_regular_or_absent(&runner_path) {
+                    Ok(exists) => {
+                        let needs_write = if exists {
+                            std::fs::read_to_string(&runner_path)
+                                .map(|existing| existing != cli_hook_runner_for(harness))
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        if needs_write {
+                            // Apply 0755 on the newly staged handle only, never
+                            // by chmodding an unchanged runner path that may be
+                            // hard-linked to another file (#1066).
+                            if let Err(e) =
+                                write_runner_code(&runner_path, cli_hook_runner_for(harness))
+                            {
+                                warnings.push(format!(
+                                    "write harness runner {}: {e}",
+                                    runner_path.display()
+                                ));
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    Err(e) => {
+                        warnings.push(format!("skip plugin path {}: {e}", runner_path.display()));
+                        false
+                    }
+                }
+            }
+        };
         let extra_ok = if harness == "pi" {
             let ext_path = plugin_dir.join("pi-extension.mjs");
             note_write(
@@ -2947,31 +3146,6 @@ pub fn auto_install_detected_plugins(
         } else {
             true
         };
-        // A runner written above, or already holding the current content,
-        // gets its mode; a refused or failed one is not ours to change.
-        #[cfg(unix)]
-        if runner_ok {
-            use std::os::unix::fs::PermissionsExt;
-            // `symlink_metadata`: a runner that is a symlink when checked is
-            // not chmodded. The check and the chmod are separate path calls,
-            // so a swap between them is not caught.
-            match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
-                if meta.file_type().is_symlink() {
-                    Err(std::io::Error::other("is a symlink"))
-                } else {
-                    Ok(meta)
-                }
-            }) {
-                Ok(meta) => {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    if let Err(e) = std::fs::set_permissions(&runner_path, perms) {
-                        warnings.push(format!("set permissions {}: {e}", runner_path.display()));
-                    }
-                }
-                Err(e) => warnings.push(format!("stat runner {}: {e}", runner_path.display())),
-            }
-        }
 
         // A plugin file refused as a symlink is not ours, and one that could
         // not be written may be stale: wiring it into the harness config would
@@ -2980,6 +3154,7 @@ pub fn auto_install_detected_plugins(
             warnings.push(format!(
                 "skip wiring {harness}: a plugin file in the project is a symlink or could not be written"
             ));
+            warn_existing_wiring(project_root, harness, &runner_path, &mut warnings);
             continue;
         }
 
@@ -3075,20 +3250,29 @@ fn sync_skills_and_agent_rules(
             warnings.push(format!("skip symlinked path {}: {e}", path.display()));
             return false;
         }
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                warnings.push(format!("create skill/agent dir {}: {e}", parent.display()));
-                return false;
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            warnings.push(format!("create skill/agent dir {}: {e}", parent.display()));
+            return false;
         }
-        let needs_write = std::fs::read_to_string(path)
-            .map(|existing| existing != content)
-            .unwrap_or(true);
-        if needs_write {
-            if let Err(e) = write_plugin_code(path, content) {
-                warnings.push(format!("write skill/agent file {}: {e}", path.display()));
+        let exists = match ensure_regular_or_absent(path) {
+            Ok(exists) => exists,
+            Err(e) => {
+                warnings.push(format!("skip non-regular path {}: {e}", path.display()));
                 return false;
             }
+        };
+        let needs_write = if exists {
+            std::fs::read_to_string(path)
+                .map(|existing| existing != content)
+                .unwrap_or(true)
+        } else {
+            true
+        };
+        if needs_write && let Err(e) = write_plugin_code(path, content) {
+            warnings.push(format!("write skill/agent file {}: {e}", path.display()));
+            return false;
         }
         true
     };
@@ -3291,6 +3475,49 @@ pub(crate) fn write_atomically(path: &Path, contents: &str) -> std::io::Result<(
 /// umask). An existing file keeps its mode, as with [`write_atomically`].
 fn write_plugin_code(path: &Path, contents: &str) -> std::io::Result<()> {
     write_atomically_new_mode(path, contents, 0o644)
+}
+
+fn write_runner_code(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_atomically_new_mode(path, contents, 0o755)
+}
+
+fn warn_existing_wiring(
+    project_root: &Path,
+    harness: &str,
+    runner_path: &Path,
+    warnings: &mut Vec<String>,
+) {
+    let candidates: &[&str] = match harness {
+        "claude" => &[".claude/settings.local.json"],
+        "codex" => &[".codex/hooks.json", ".codex/config.toml"],
+        "github-cli" => &[COPILOT_HOOKS_REL],
+        "antigravity" => &[ANTIGRAVITY_HOOKS_REL],
+        "cursor" => &[".cursor/hooks.json"],
+        "kiro" => &[".kiro/hooks/neurostrata.json"],
+        "muse" => &[".muse/hooks.json"],
+        "opencode" => &[
+            ".opencode/plugins/neurostrata.js",
+            ".opencode/neurostrata-plugin.json",
+        ],
+        "openclaw" => &[".openclaw/plugins/neurostrata.json"],
+        _ => &[],
+    };
+    let needle = runner_path.to_string_lossy();
+    for rel in candidates {
+        let p = project_root.join(rel);
+        if !matches!(ensure_regular_or_absent(&p), Ok(true)) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&p)
+            && (text.contains(needle.as_ref()) || text.contains(".NeuroStrata/plugins/"))
+        {
+            warnings.push(format!(
+                "earlier {harness} wiring remains in {} pointing at {}",
+                p.display(),
+                runner_path.display()
+            ));
+        }
+    }
 }
 
 fn write_atomically_new_mode(path: &Path, contents: &str, new_mode: u32) -> std::io::Result<()> {
@@ -3653,11 +3880,7 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
     let rendered = candidate
         .and_then(|cand| {
             let parsed: serde_yaml::Value = serde_yaml::from_str(&cand).ok()?;
-            if parsed == doc {
-                Some(cand)
-            } else {
-                None
-            }
+            if parsed == doc { Some(cand) } else { None }
         })
         .unwrap_or(rendered_fallback);
 
@@ -3682,14 +3905,14 @@ fn install_nous_hermes_plugin_files(
     warnings: &mut Vec<String>,
 ) -> bool {
     // Refuse if the root itself is a symlink (refuse_symlink_components checks components below root).
-    if let Ok(meta) = std::fs::symlink_metadata(root_for_symlink) {
-        if meta.file_type().is_symlink() {
-            warnings.push(format!(
-                "skip symlinked hermes root {}",
-                root_for_symlink.display()
-            ));
-            return false;
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(root_for_symlink)
+        && meta.file_type().is_symlink()
+    {
+        warnings.push(format!(
+            "skip symlinked hermes root {}",
+            root_for_symlink.display()
+        ));
+        return false;
     }
     let dist_dir = plugin_dir.join("dist");
     if let Err(e) = refuse_symlink_components(root_for_symlink, &dist_dir)
@@ -3781,80 +4004,78 @@ fn install_nous_hermes_plugin(
         );
         if install_nous_hermes_plugin_files(&plugin_dir, project_root, warnings) {
             let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
-            if legacy.exists() {
-                if let Err(e) = std::fs::remove_file(&legacy) {
-                    warnings.push(format!(
-                        "remove legacy hermes config {}: {e}",
-                        legacy.display()
-                    ));
-                }
+            if legacy.exists()
+                && let Err(e) = std::fs::remove_file(&legacy)
+            {
+                warnings.push(format!(
+                    "remove legacy hermes config {}: {e}",
+                    legacy.display()
+                ));
             }
             installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
         } else {
             warnings.push("skip wiring hermes: plugin file could not be written".to_string());
         }
-    } else if install_home {
-        if let Some(home_dir) = home.as_ref() {
-            if let Ok(meta) = std::fs::symlink_metadata(home_dir) {
-                if meta.file_type().is_symlink() {
+    } else if install_home && let Some(home_dir) = home.as_ref() {
+        if let Ok(meta) = std::fs::symlink_metadata(home_dir)
+            && meta.file_type().is_symlink()
+        {
+            warnings.push(format!(
+                "skip symlinked hermes profile dir {}",
+                home_dir.display()
+            ));
+            return None;
+        }
+        let plugin_dir = home_dir.join("plugins").join("neurostrata");
+        if install_nous_hermes_plugin_files(&plugin_dir, home_dir, warnings) {
+            // Enable in Hermes config (opt-in plugins require plugins.enabled).
+            let config_path = if home_dir.join("config.yaml").exists() {
+                home_dir.join("config.yaml")
+            } else if home_dir.join("config.yml").exists() {
+                home_dir.join("config.yml")
+            } else {
+                home_dir.join("config.yaml")
+            };
+            if refuse_symlink_components(home_dir, &config_path).is_err() {
+                warnings.push(format!(
+                    "skip symlinked hermes config {}",
+                    config_path.display()
+                ));
+            } else if config_path.exists() {
+                enable_hermes_plugin_in_config(&config_path, "neurostrata", warnings);
+            } else {
+                let minimal = "plugins:\n  enabled:\n    - neurostrata\n";
+                if let Err(e) = write_atomically(&config_path, minimal) {
                     warnings.push(format!(
-                        "skip symlinked hermes profile dir {}",
-                        home_dir.display()
-                    ));
-                    return None;
-                }
-            }
-            let plugin_dir = home_dir.join("plugins").join("neurostrata");
-            if install_nous_hermes_plugin_files(&plugin_dir, home_dir, warnings) {
-                // Enable in Hermes config (opt-in plugins require plugins.enabled).
-                let config_path = if home_dir.join("config.yaml").exists() {
-                    home_dir.join("config.yaml")
-                } else if home_dir.join("config.yml").exists() {
-                    home_dir.join("config.yml")
-                } else {
-                    home_dir.join("config.yaml")
-                };
-                if refuse_symlink_components(home_dir, &config_path).is_err() {
-                    warnings.push(format!(
-                        "skip symlinked hermes config {}",
+                        "write hermes config {}: {e}",
                         config_path.display()
                     ));
-                } else if config_path.exists() {
-                    enable_hermes_plugin_in_config(&config_path, "neurostrata", warnings);
-                } else {
-                    let minimal = "plugins:\n  enabled:\n    - neurostrata\n";
-                    if let Err(e) = write_atomically(&config_path, minimal) {
-                        warnings.push(format!(
-                            "write hermes config {}: {e}",
-                            config_path.display()
-                        ));
-                    }
                 }
-                let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
-                if legacy.exists() {
-                    let _ = std::fs::remove_file(&legacy);
-                }
-                if project_hermes_dir
-                    .join("plugins")
-                    .join("neurostrata")
-                    .join("plugin.yaml")
-                    .exists()
-                {
-                    warnings.push(
+            }
+            let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
+            if legacy.exists() {
+                let _ = std::fs::remove_file(&legacy);
+            }
+            if project_hermes_dir
+                .join("plugins")
+                .join("neurostrata")
+                .join("plugin.yaml")
+                .exists()
+            {
+                warnings.push(
                         "duplicate Nous Hermes plugin detected in both user profile and project .hermes/plugins/neurostrata/; unset HERMES_ENABLE_PROJECT_PLUGINS or remove the project copy to prevent double hook firing".to_string(),
                     );
-                }
-                installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
             }
+            installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
         }
     }
 
     // Remove stale legacy JS bundle from pre-Nous installs if it is a regular file.
     let legacy_js = project_root.join(".NeuroStrata/plugins/hermes/dist/index.js");
-    if let Ok(meta) = std::fs::symlink_metadata(&legacy_js) {
-        if meta.is_file() {
-            let _ = std::fs::remove_file(&legacy_js);
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&legacy_js)
+        && meta.is_file()
+    {
+        let _ = std::fs::remove_file(&legacy_js);
     }
 
     installed_path
@@ -3997,16 +4218,15 @@ fn wire_cursor_hooks(
         };
         let mut present = false;
         for entry in arr.iter_mut() {
-            if let Some(existing) = entry.get("command").and_then(Value::as_str) {
-                if hook_command_runners(existing)
+            if let Some(existing) = entry.get("command").and_then(Value::as_str)
+                && hook_command_runners(existing)
                     .iter()
                     .any(|p| is_installer_runner(p, project_root, abs_runner))
-                {
-                    if existing != cmd {
-                        entry["command"] = json!(cmd);
-                    }
-                    present = true;
+            {
+                if existing != cmd {
+                    entry["command"] = json!(cmd);
                 }
+                present = true;
             }
         }
         if !present {
@@ -4173,16 +4393,15 @@ fn wire_muse_hooks(
                 continue;
             };
             for hook in list {
-                if let Some(existing) = hook.get("command").and_then(Value::as_str) {
-                    if hook_command_runners(existing)
+                if let Some(existing) = hook.get("command").and_then(Value::as_str)
+                    && hook_command_runners(existing)
                         .iter()
                         .any(|p| is_installer_runner(p, project_root, abs_runner))
-                    {
-                        if existing != cmd {
-                            hook["command"] = json!(cmd);
-                        }
-                        present = true;
+                {
+                    if existing != cmd {
+                        hook["command"] = json!(cmd);
                     }
+                    present = true;
                 }
             }
         }
@@ -4225,13 +4444,18 @@ fn wire_harness_config(
         if refuse_symlink_components(project_root, path).is_err() {
             return None;
         }
+        let exists = ensure_regular_or_absent(path).ok()?;
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).ok()?;
         }
         let serialized = serde_json::to_string_pretty(val).ok()?;
-        let needs_write = std::fs::read_to_string(path)
-            .map(|existing| existing != serialized)
-            .unwrap_or(true);
+        let needs_write = if exists {
+            std::fs::read_to_string(path)
+                .map(|existing| existing != serialized)
+                .unwrap_or(true)
+        } else {
+            true
+        };
         if needs_write {
             write_atomically(path, &serialized).ok()?;
         }
@@ -4276,8 +4500,23 @@ fn wire_harness_config(
                     ));
                     return None;
                 }
-                if let Err(e) = std::fs::create_dir_all(&plugins_dir)
-                    .and_then(|()| write_plugin_code(&loader_path, loader))
+                let loader_exists = match ensure_regular_or_absent(&loader_path) {
+                    Ok(exists) => exists,
+                    Err(e) => {
+                        warnings.push(format!(
+                            "write OpenCode loader {}: {e}",
+                            loader_path.display()
+                        ));
+                        return None;
+                    }
+                };
+                let loader_changed = !loader_exists
+                    || std::fs::read_to_string(&loader_path)
+                        .map(|existing| existing != loader)
+                        .unwrap_or(true);
+                if loader_changed
+                    && let Err(e) = std::fs::create_dir_all(&plugins_dir)
+                        .and_then(|()| write_plugin_code(&loader_path, loader))
                 {
                     warnings.push(format!(
                         "write OpenCode loader {}: {e}",
@@ -4292,40 +4531,36 @@ fn wire_harness_config(
                 //    empty, remove the key entirely. Clean configs are left
                 //    untouched (never created, never populated with the plugin path).
                 let oc_cfg = project_root.join(".opencode/opencode.json");
-                if oc_cfg.exists() {
-                    if let Ok(raw) = std::fs::read_to_string(&oc_cfg) {
-                        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(obj) = doc.as_object_mut() {
-                                let mut changed = false;
-                                let mut remove_plugins = false;
-                                if let Some(plugins) =
-                                    obj.get_mut("plugins").and_then(|v| v.as_array_mut())
-                                {
-                                    let before = plugins.len();
-                                    plugins.retain(|v| {
-                                        v.as_str()
-                                            .map(|s| {
-                                                s != "./.NeuroStrata/plugins/opencode/dist/index.js"
-                                                    && s != ".NeuroStrata/plugins/opencode/dist/index.js"
-                                            })
-                                            .unwrap_or(true)
-                                    });
-                                    if plugins.len() != before {
-                                        changed = true;
-                                    }
-                                    if plugins.is_empty() {
-                                        remove_plugins = true;
-                                    }
-                                }
-                                if remove_plugins {
-                                    obj.remove("plugins");
-                                    changed = true;
-                                }
-                                if changed {
-                                    let _ = write_json_if_changed(&oc_cfg, &doc);
-                                }
-                            }
+                if oc_cfg.exists()
+                    && let Ok(raw) = std::fs::read_to_string(&oc_cfg)
+                    && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+                    && let Some(obj) = doc.as_object_mut()
+                {
+                    let mut changed = false;
+                    let mut remove_plugins = false;
+                    if let Some(plugins) = obj.get_mut("plugins").and_then(|v| v.as_array_mut()) {
+                        let before = plugins.len();
+                        plugins.retain(|v| {
+                            v.as_str()
+                                .map(|s| {
+                                    s != "./.NeuroStrata/plugins/opencode/dist/index.js"
+                                        && s != ".NeuroStrata/plugins/opencode/dist/index.js"
+                                })
+                                .unwrap_or(true)
+                        });
+                        if plugins.len() != before {
+                            changed = true;
                         }
+                        if plugins.is_empty() {
+                            remove_plugins = true;
+                        }
+                    }
+                    if remove_plugins {
+                        obj.remove("plugins");
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = write_json_if_changed(&oc_cfg, &doc);
                     }
                 }
 
@@ -4336,7 +4571,7 @@ fn wire_harness_config(
                 //    plugin registration) unchanged.
                 //    Only with a namespace to write: never an empty or made-up one.
                 let cfg_path = project_root.join(".opencode/neurostrata-plugin.json");
-                if let Some(namespace) = namespace.as_deref() {
+                let cfg_written = if let Some(namespace) = namespace.as_deref() {
                     let doc = json!({
                         "plugin": [abs_dist],
                         "neurostrata": {
@@ -4344,7 +4579,9 @@ fn wire_harness_config(
                             "pluginPath": abs_dist
                         }
                     });
-                    let _ = write_json_if_changed(&cfg_path, &doc);
+                    let written = write_json_if_changed(&cfg_path, &doc);
+                    warn_unwritten_config(written.clone(), &cfg_path, warnings);
+                    written
                 } else if wire_without_namespace {
                     // A refresh with no namespace still registers the runner;
                     // it discovers the namespace when the hook runs.
@@ -4352,10 +4589,14 @@ fn wire_harness_config(
                         "plugin": [abs_dist],
                         "neurostrata": { "pluginPath": abs_dist }
                     });
-                    let _ = write_json_if_changed(&cfg_path, &doc);
-                }
+                    let written = write_json_if_changed(&cfg_path, &doc);
+                    warn_unwritten_config(written.clone(), &cfg_path, warnings);
+                    written
+                } else {
+                    Some(loader_path.to_string_lossy().to_string())
+                };
 
-                return Some(loader_path.to_string_lossy().to_string());
+                return cfg_written.map(|_| loader_path.to_string_lossy().to_string());
             }
             None
         }
@@ -4380,14 +4621,20 @@ fn wire_harness_config(
                 let mut doc: Value = json!({});
                 let mut write_doc = false;
                 if cfg_path.exists() {
-                    if let Some(d) = std::fs::read_to_string(&cfg_path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    {
-                        if d.is_object() {
+                    if matches!(ensure_regular_or_absent(&cfg_path), Ok(true)) {
+                        if let Some(d) = std::fs::read_to_string(&cfg_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            && d.is_object()
+                        {
                             doc = d;
                             write_doc = true;
                         }
+                    } else {
+                        warnings.push(format!(
+                            "{} could not be written; path is not a regular file",
+                            cfg_path.display()
+                        ));
                     }
                 } else {
                     write_doc = true;
@@ -4530,20 +4777,21 @@ fn wire_harness_config(
                     // settings' env block; hook commands stay plain. Reading back the
                     // plugin config keeps this consistent with an older install's
                     // baked namespace and adds nothing when that write failed.
-                    if may_add {
-                        if let (Some(persisted), Some(obj)) =
+                    if may_add
+                        && let (Some(persisted), Some(obj)) =
                             (claude_config_namespace(project_root), doc.as_object_mut())
-                        {
-                            let env = obj.entry("env".to_string()).or_insert_with(|| json!({}));
-                            if let Some(env_obj) = env.as_object_mut() {
-                                env_obj.insert(
-                                    "NEUROSTRATA_NAMESPACE".to_string(),
-                                    Value::String(persisted),
-                                );
-                            }
+                    {
+                        let env = obj.entry("env".to_string()).or_insert_with(|| json!({}));
+                        if let Some(env_obj) = env.as_object_mut() {
+                            env_obj.insert(
+                                "NEUROSTRATA_NAMESPACE".to_string(),
+                                Value::String(persisted),
+                            );
                         }
                     }
-                    return write_json_if_changed(&cfg_path, &doc);
+                    let written = write_json_if_changed(&cfg_path, &doc);
+                    warn_unwritten_config(written.clone(), &cfg_path, warnings);
+                    return written;
                 }
             }
             None
@@ -4564,7 +4812,9 @@ fn wire_harness_config(
                     json!({ "id": "neurostrata-hermes-nous" }),
                     namespace.as_deref(),
                 );
-                return write_json_if_changed(&cfg_path, &doc);
+                let written = write_json_if_changed(&cfg_path, &doc);
+                warn_unwritten_config(written.clone(), &cfg_path, warnings);
+                return written;
             }
             None
         }
@@ -4616,7 +4866,9 @@ fn wire_harness_config(
                     }),
                     namespace.as_deref(),
                 );
-                return write_json_if_changed(&cfg_path, &doc);
+                let written = write_json_if_changed(&cfg_path, &doc);
+                warn_unwritten_config(written.clone(), &cfg_path, warnings);
+                return written;
             }
             None
         }
@@ -4839,7 +5091,7 @@ mod tests {
     /// another test's value.
     fn no_namespace_env() -> std::sync::MutexGuard<'static, ()> {
         let guard = crate::daemon::project_root_env_test_lock_blocking();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         guard
     }
 
@@ -4863,7 +5115,7 @@ mod tests {
             &dir.join(".claude").join("settings.local.json"),
             r#"{"env": {"NEUROSTRATA_NAMESPACE": "alpha"}}"#,
         );
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta") };
         assert_eq!(
             src_of(dir),
             ("alpha".into(), NamespaceSource::HarnessConfig)
@@ -4874,17 +5126,17 @@ mod tests {
             r#"{"namespace": "from-ledger", "queries": []}"#,
         );
         assert_eq!(src_of(dir), ("beta".into(), NamespaceSource::Env));
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         assert_eq!(src_of(dir), ("from-ledger".into(), NamespaceSource::Ledger));
         // The daemon's hook refresh never reads its own environment, and a
         // ledger answer is never written into harness configs.
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta") };
         assert_eq!(namespace_for_refresh(dir, false), Ok(None));
         assert_eq!(
             namespace_for_refresh(dir, true),
             Ok(Some("beta".to_string()))
         );
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         std::fs::remove_file(dir.join(".NeuroStrata").join("session_queries.json")).unwrap();
         assert_eq!(
             src_of(dir),
@@ -4918,7 +5170,7 @@ mod tests {
             r#"{"env": {"NEUROSTRATA_NAMESPACE": "alpha"}}"#,
         );
         marker_at(&dir, "from-marker");
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta") };
         assert_eq!(
             src_of(&dir),
             ("from-marker".into(), NamespaceSource::Marker)
@@ -4928,7 +5180,7 @@ mod tests {
             namespace_for_refresh(&dir, false),
             Ok(Some("from-marker".to_string()))
         );
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
     }
 
     #[test]
@@ -4958,11 +5210,18 @@ mod tests {
             format!("gitdir: {}\n", gitdir.to_string_lossy().replace('\\', "/")),
         )
         .unwrap();
+        std::fs::write(
+            gitdir.join("gitdir"),
+            format!("{}\n", wt.join(".git").to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
         std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
         assert_eq!(src_of(&wt), ("from-main".into(), NamespaceSource::Marker));
-        assert!(boot_namespaces_for(&wt)
-            .iter()
-            .all(|(_, ns)| ns == "from-main"));
+        assert!(
+            boot_namespaces_for(&wt)
+                .iter()
+                .all(|(_, ns)| ns == "from-main")
+        );
         assert!(!boot_namespaces_for(&wt).is_empty());
     }
 
@@ -4975,9 +5234,9 @@ mod tests {
             Err(vec!["example-project".to_string()])
         );
         // A single source is explicit.
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta") };
         assert_eq!(explicit_namespace(&dir), Ok("beta".to_string()));
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
         marker_at(&dir, "from-marker");
         assert_eq!(explicit_namespace(&dir), Ok("from-marker".to_string()));
     }
@@ -5045,7 +5304,7 @@ mod tests {
     fn boot_install_keeps_existing_plugin_namespace() {
         let _env = no_namespace_env();
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile"));
+        unsafe { std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile")) };
         let dir = dunce::canonicalize(tmp.path())
             .unwrap()
             .join("example-project");
@@ -5056,7 +5315,7 @@ mod tests {
             r#"{"id": "neurostrata-hermes-nous", "namespace": "example-project"}"#,
         );
         boot_install_plugins(&dir);
-        std::env::remove_var("HERMES_HOME");
+        unsafe { std::env::remove_var("HERMES_HOME") };
         assert_eq!(namespace_in(&cfg), "example-project");
     }
 
@@ -5064,7 +5323,7 @@ mod tests {
     fn boot_install_without_any_config_writes_a_namespace_neutral_config() {
         let _env = no_namespace_env();
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile"));
+        unsafe { std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile")) };
         let dir = dunce::canonicalize(tmp.path())
             .unwrap()
             .join("example-project");
@@ -5072,15 +5331,16 @@ mod tests {
         std::fs::create_dir_all(dir.join(".hermes")).unwrap();
         assert!(boot_namespaces_for(&dir).is_empty());
         boot_install_plugins(&dir);
-        std::env::remove_var("HERMES_HOME");
+        unsafe { std::env::remove_var("HERMES_HOME") };
         // PR #388: a detected harness with no listed namespace is still
         // registered — the runner discovers the namespace when it runs.
         let cfg = dir.join(".hermes/plugins/neurostrata/neurostrata.json");
         assert!(cfg.exists(), "detected Hermes harness left unwired");
         assert_eq!(namespace_in(&cfg), Value::Null);
-        assert!(dir
-            .join(".hermes/plugins/neurostrata/dist/bridge.mjs")
-            .exists());
+        assert!(
+            dir.join(".hermes/plugins/neurostrata/dist/bridge.mjs")
+                .exists()
+        );
     }
 
     fn namespace_in(cfg: &Path) -> Value {
@@ -5122,9 +5382,10 @@ mod tests {
         let openclaw = dir.join(".openclaw/plugins/neurostrata.json");
         assert!(openclaw.exists(), "detected OpenClaw harness left unwired");
         assert_eq!(namespace_in(&openclaw), Value::Null);
-        assert!(dir
-            .join(".NeuroStrata/plugins/openclaw/dist/index.js")
-            .exists());
+        assert!(
+            dir.join(".NeuroStrata/plugins/openclaw/dist/index.js")
+                .exists()
+        );
     }
 
     /// A folder below the checkout top with its own harness config keeps
@@ -5172,9 +5433,10 @@ mod tests {
             r#"{"id": "neurostrata-hermes-nous", "namespace": "example-project"}"#,
         );
         boot_install_project_context(&dir.join(".NeuroStrata"));
-        assert!(dir
-            .join(".hermes/plugins/neurostrata/dist/bridge.mjs")
-            .exists());
+        assert!(
+            dir.join(".hermes/plugins/neurostrata/dist/bridge.mjs")
+                .exists()
+        );
         assert!(!dir.join(".NeuroStrata/.NeuroStrata").exists());
         assert_eq!(namespace_in(&hermes), "example-project");
     }
@@ -5746,9 +6008,9 @@ mod tests {
             other => panic!("expected no usable namespace, got {other:?}"),
         }
         assert_eq!(namespace_for_refresh(&dir, false), Ok(None));
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "alpha");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "alpha") };
         assert_eq!(ns_of(&dir), "alpha");
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
     }
 
     /// Quotes around an environment value are dropped; a config value with
@@ -5773,9 +6035,9 @@ mod tests {
             &dir.join(".codex").join("plugins").join("neurostrata.json"),
             r#"{"namespace": "\"alpha\""}"#,
         );
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "\"beta\"");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "\"beta\"") };
         assert_eq!(src_of(&dir), ("beta".to_string(), NamespaceSource::Env));
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") };
     }
 
     /// Detected harness folders for the refresh tests: Claude and codex.
@@ -5822,12 +6084,12 @@ mod tests {
     fn a_boot_refresh_wires_a_detected_harness_without_a_listed_namespace() {
         let _env = no_namespace_env();
         let tmp = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile"));
+        unsafe { std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile")) };
         let root = dunce::canonicalize(tmp.path()).unwrap();
         let listed: Vec<(String, String)> = Vec::new();
         let report =
             auto_install_detected_plugins(&root, ConfigNamespace::Each(&listed), Some("hermes"));
-        std::env::remove_var("HERMES_HOME");
+        unsafe { std::env::remove_var("HERMES_HOME") };
         let installed = report["installed_plugins"].as_array().unwrap();
         assert!(
             installed
@@ -5836,12 +6098,14 @@ mod tests {
             "detected Hermes harness left unwired: {installed:?}"
         );
         // Real Nous plugin layout (no JS cliHookRunner/entry).
-        assert!(root
-            .join(".hermes/plugins/neurostrata/plugin.yaml")
-            .exists());
-        assert!(root
-            .join(".hermes/plugins/neurostrata/dist/bridge.mjs")
-            .exists());
+        assert!(
+            root.join(".hermes/plugins/neurostrata/plugin.yaml")
+                .exists()
+        );
+        assert!(
+            root.join(".hermes/plugins/neurostrata/dist/bridge.mjs")
+                .exists()
+        );
         let cfg = root.join(".hermes/plugins/neurostrata/neurostrata.json");
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(doc.get("namespace").is_none(), "baked namespace: {doc}");
@@ -5982,27 +6246,32 @@ mod tests {
             .as_array()
             .expect("installed array");
         assert!(!installed.is_empty());
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/claude/dist/index.js")
-            .exists());
+        assert!(
+            tmp.path()
+                .join(".NeuroStrata/plugins/claude/dist/index.js")
+                .exists()
+        );
         assert!(tmp.path().join(".claude/settings.local.json").exists());
-        assert!(tmp
-            .path()
-            .join(".agents/skills/neurostrata/SKILL.md")
-            .exists());
-        assert!(tmp
-            .path()
-            .join(".agents/agents/NeuroStrata-Task.md")
-            .exists());
-        assert!(tmp
-            .path()
-            .join(".claude/skills/neurostrata/SKILL.md")
-            .exists());
-        assert!(tmp
-            .path()
-            .join(".claude/agents/NeuroStrata-Task.md")
-            .exists());
+        assert!(
+            tmp.path()
+                .join(".agents/skills/neurostrata/SKILL.md")
+                .exists()
+        );
+        assert!(
+            tmp.path()
+                .join(".agents/agents/NeuroStrata-Task.md")
+                .exists()
+        );
+        assert!(
+            tmp.path()
+                .join(".claude/skills/neurostrata/SKILL.md")
+                .exists()
+        );
+        assert!(
+            tmp.path()
+                .join(".claude/agents/NeuroStrata-Task.md")
+                .exists()
+        );
         let patched =
             std::fs::read_to_string(&custom_agent_md).expect("read patched custom-worker.md");
         assert!(patched.contains("subagent_prompt_injection"));
@@ -6145,13 +6414,13 @@ mod tests {
         ];
         for (harness, cfg_rel) in cases {
             let tmp = tempfile::tempdir().expect("tempdir");
-            std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile"));
+            unsafe { std::env::set_var("HERMES_HOME", tmp.path().join("no-hermes-profile")) };
             let report = auto_install_detected_plugins(
                 tmp.path(),
                 ConfigNamespace::Set("TestProj"),
                 Some(harness),
             );
-            std::env::remove_var("HERMES_HOME");
+            unsafe { std::env::remove_var("HERMES_HOME") };
             assert!(
                 report["ok"].as_bool().unwrap_or(true),
                 "{harness} install report"
@@ -6998,14 +7267,16 @@ mod tests {
             assert!(tmp.path().join(rel).exists(), "{rel}");
         }
         // Opencode bundle + hook runner.
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/opencode/dist/index.js")
-            .exists());
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/opencode/cli-hook.mjs")
-            .exists());
+        assert!(
+            tmp.path()
+                .join(".NeuroStrata/plugins/opencode/dist/index.js")
+                .exists()
+        );
+        assert!(
+            tmp.path()
+                .join(".NeuroStrata/plugins/opencode/cli-hook.mjs")
+                .exists()
+        );
 
         // Thin loader wired into OpenCode.
         let loader = tmp.path().join(".opencode/plugins/neurostrata.js");
@@ -7063,9 +7334,11 @@ mod tests {
             "root opencode.json plugins: {root_plugins:?}"
         );
         assert_eq!(root_plugins[0].as_str(), Some("./other.js"));
-        assert!(!root_plugins
-            .iter()
-            .any(|v| v.as_str() == Some("./.NeuroStrata/plugins/opencode/dist/index.js")));
+        assert!(
+            !root_plugins
+                .iter()
+                .any(|v| v.as_str() == Some("./.NeuroStrata/plugins/opencode/dist/index.js"))
+        );
         assert_eq!(
             root_doc.get("otherKey").and_then(|v| v.as_str()),
             Some("preserve")
@@ -7310,8 +7583,10 @@ mod tests {
                 "{harness} runner does not report session lifecycle events"
             );
         }
-        assert!(CLI_HOOK_RUNNER_MJS
-            .contains(r#"["SessionStart", "SessionEnd", "PreCompact"].includes(name)"#));
+        assert!(
+            CLI_HOOK_RUNNER_MJS
+                .contains(r#"["SessionStart", "SessionEnd", "PreCompact"].includes(name)"#)
+        );
         assert!(CORE_INDEX_JS.contains("export async function lifecycleHookStep("));
         // P2-14: the embedded runner pairs Codex `/clear` starts too.
         assert!(CLI_HOOK_RUNNER_MJS.contains("function codexProcessId()"));
@@ -8178,6 +8453,89 @@ export default {};
         );
     }
 
+    #[test]
+    fn installed_runner_denies_pre_tool_use_when_bundle_lacks_handler() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("runner");
+        let dist = dir.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        std::fs::write(
+            dist.join("index.js"),
+            r#"export const WORKING_SET_FRAME_OPEN = "[open]";
+export default {};
+"#,
+        )
+        .unwrap();
+        let run = |event: Value| -> Option<(Value, i32)> {
+            let mut cmd = std::process::Command::new("node");
+            cmd.arg(dir.join("cli-hook.mjs"))
+                .current_dir(tmp.path())
+                .env_remove("NEUROSTRATA_HOOK_EVENT")
+                .env_remove("NEUROSTRATA_NAMESPACE")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    eprintln!("skipped: node is not installed");
+                    return None;
+                }
+            };
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(event.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let reply = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+                panic!(
+                    "stdout {stdout:?} is not JSON ({e}); stderr {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            Some((reply, out.status.code().unwrap_or(-1)))
+        };
+        let Some((pre_reply, pre_status)) = run(json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": tmp.path().to_string_lossy(),
+            "tool_name": "Write",
+            "tool_input": {}
+        })) else {
+            return;
+        };
+        assert_eq!(pre_status, 0);
+        assert_eq!(
+            pre_reply["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{pre_reply}"
+        );
+        let reason = pre_reply["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            reason.to_lowercase().contains("no hook handler"),
+            "missing handler reason: {reason}"
+        );
+
+        let (stop_reply, stop_status) = run(json!({
+            "hook_event_name": "Stop",
+            "cwd": tmp.path().to_string_lossy()
+        }))
+        .unwrap();
+        assert_eq!(stop_status, 0);
+        assert_eq!(stop_reply["continue"], true);
+        let sys_msg = stop_reply["systemMessage"].as_str().unwrap_or("");
+        assert!(
+            sys_msg.to_lowercase().contains("no hook handler"),
+            "missing handler systemMessage: {sys_msg}"
+        );
+    }
+
     /// Merged before the plugin handles postToolUse, the runner answers `{}`
     /// to it instead of running the bundle's PreToolUse work a second time;
     /// a bundle that exports `handlePostToolUseEvent` gets it through
@@ -8368,7 +8726,7 @@ export default {};
     #[cfg(unix)]
     #[test]
     fn plugin_files_through_project_symlinks_are_not_written() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let _env = no_namespace_env();
         let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -8614,6 +8972,203 @@ export default {};
         assert!(plugin["config_wired"].is_null(), "{report}");
     }
 
+    #[test]
+    fn unwritable_configs_warn_and_leave_config_wired_null_for_all_harnesses() {
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        for (harness, cfg_rel) in [
+            ("opencode", ".opencode/neurostrata-plugin.json"),
+            ("claude", ".claude/settings.local.json"),
+            ("openclaw", ".openclaw/plugins/neurostrata.json"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let project = tmp.path();
+            std::fs::create_dir_all(project.join(cfg_rel)).unwrap();
+            let report = auto_install_detected_plugins(
+                project,
+                ConfigNamespace::Set("TestProj"),
+                Some(harness),
+            );
+            let warnings = report["warnings"].as_array().unwrap();
+            assert!(
+                !warnings.is_empty(),
+                "{harness}: expected warning for unwritable {cfg_rel}: {report}"
+            );
+            let plugin = report["installed_plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["harness"] == harness)
+                .expect("harness entry");
+            assert!(
+                plugin["config_wired"].is_null(),
+                "{harness}: config_wired must be null when {cfg_rel} fails: {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_local_file_ignores_unrelated_git_dir_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let other = tmp.path().join("other-git");
+        std::fs::create_dir_all(other.join("info")).unwrap();
+        std::fs::write(other.join("info/exclude"), "# untouched\n").unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+        exclude_local_file(&repo, ".codex/hooks.json");
+        assert_eq!(
+            std::fs::read_to_string(other.join("info/exclude")).unwrap(),
+            "# untouched\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_runner_leaves_other_file_mode_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let runner_dir = project.join(".NeuroStrata/plugins/claude");
+        std::fs::create_dir_all(&runner_dir).unwrap();
+        let runner_path = runner_dir.join("cli-hook.mjs");
+        let other = tmp.path().join("other-hardlink.mjs");
+        std::fs::write(&other, cli_hook_runner_for("claude")).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&other, &runner_path).unwrap();
+
+        let _ = auto_install_detected_plugins(
+            project,
+            ConfigNamespace::Set("TestProj"),
+            Some("claude"),
+        );
+        let mode = std::fs::metadata(&other).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "unchanged hard-linked runner must not be chmodded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_skill_file_is_refused_without_blocking() {
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join(".agents/skills/neurostrata");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let fifo = skill_dir.join("SKILL.md");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let report = auto_install_detected_plugins(
+            tmp.path(),
+            ConfigNamespace::Set("TestProj"),
+            Some("claude"),
+        );
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("SKILL.md"))),
+            "{report}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_refresh_warns_about_earlier_wiring() {
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let _first = auto_install_detected_plugins(
+            project,
+            ConfigNamespace::Set("TestProj"),
+            Some("claude"),
+        );
+        // Make runner path a directory so refresh fails while .claude/settings.local.json stays wired.
+        let runner_path = project.join(".NeuroStrata/plugins/claude/cli-hook.mjs");
+        std::fs::remove_file(&runner_path).unwrap();
+        std::fs::create_dir_all(&runner_path).unwrap();
+        let second = auto_install_detected_plugins(
+            project,
+            ConfigNamespace::Set("TestProj"),
+            Some("claude"),
+        );
+        assert!(
+            second["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("earlier claude wiring"))),
+            "{second}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclude_local_file_refuses_symlinked_common_dir_and_keeps_concurrent_worktree_lines() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        // Symlinked common git dir must get no exclude write.
+        let real_common = tmp.path().join("real-common");
+        std::fs::create_dir_all(real_common.join("info")).unwrap();
+        std::fs::write(real_common.join("info/exclude"), "# clean\n").unwrap();
+        let sym_repo = tmp.path().join("sym-repo");
+        let wt_dir = tmp.path().join("wt-gitdir");
+        std::fs::create_dir_all(&sym_repo).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(
+            sym_repo.join(".git"),
+            format!("gitdir: {}\n", wt_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_dir.join("gitdir"),
+            format!("{}\n", sym_repo.join(".git").display()),
+        )
+        .unwrap();
+        let sym_common = tmp.path().join("sym-common");
+        symlink(&real_common, &sym_common).unwrap();
+        std::fs::write(
+            wt_dir.join("commondir"),
+            format!("{}\n", sym_common.display()),
+        )
+        .unwrap();
+        exclude_local_file(&sym_repo, ".codex/hooks.json");
+        assert_eq!(
+            std::fs::read_to_string(real_common.join("info/exclude")).unwrap(),
+            "# clean\n"
+        );
+
+        // Concurrent linked worktrees must keep both exclude lines.
+        let main = tmp.path().join("main");
+        let main_git = main.join(".git");
+        let w1 = tmp.path().join("w1");
+        let w2 = tmp.path().join("w2");
+        let wg1 = main_git.join("worktrees/w1");
+        let wg2 = main_git.join("worktrees/w2");
+        for d in [&w1, &w2, &wg1, &wg2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(main_git.join("info")).unwrap();
+        for (w, wg) in [(&w1, &wg1), (&w2, &wg2)] {
+            std::fs::write(w.join(".git"), format!("gitdir: {}\n", wg.display())).unwrap();
+            std::fs::write(wg.join("gitdir"), format!("{}\n", w.join(".git").display())).unwrap();
+            std::fs::write(wg.join("commondir"), "../..\n").unwrap();
+        }
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| exclude_local_file(&w1, ".codex/hooks.json"));
+            let h2 = s.spawn(|| exclude_local_file(&w2, ".github/hooks/neurostrata.json"));
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        let text = std::fs::read_to_string(main_git.join("info/exclude")).unwrap();
+        assert!(text.contains("/.codex/hooks.json"), "{text}");
+        assert!(text.contains("/.github/hooks/neurostrata.json"), "{text}");
+    }
+
     /// #368 F4/F10: a tracked `.codex` symlink must not redirect the hook or
     /// metadata write into a user file; the absolute runner path in the
     /// untracked hooks.json is added once to the local git exclude.
@@ -8693,11 +9248,13 @@ export default {};
             report["installed_plugins"][0]["config_wired"].is_null(),
             "{report}"
         );
-        assert!(report["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("byte order mark"))));
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("byte order mark")))
+        );
 
         // A prefixed form of our own command is repaired, not duplicated.
         let prefixed = format!("env NEUROSTRATA_NAMESPACE=TestProj {ours}");
@@ -8848,10 +9405,11 @@ export default {};
             .to_string();
         let path = tmp.path().join(COPILOT_HOOKS_REL);
         assert_eq!(entry["config_wired"], json!(path.to_string_lossy()));
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/github-cli/copilot-extension.json")
-            .exists());
+        assert!(
+            tmp.path()
+                .join(".NeuroStrata/plugins/github-cli/copilot-extension.json")
+                .exists()
+        );
 
         let doc = read_copilot_hooks(tmp.path());
         assert_eq!(doc["version"], json!(1));
@@ -9514,6 +10072,11 @@ export default {};
             format!("gitdir: {}\n", gitdir.to_string_lossy().replace('\\', "/")),
         )
         .unwrap();
+        std::fs::write(
+            gitdir.join("gitdir"),
+            format!("{}\n", wt.join(".git").to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
         let _ = auto_install_detected_plugins(
             &wt,
             ConfigNamespace::Set("TestProj"),
@@ -9613,15 +10176,19 @@ export default {};
         let runner = plain_abs_path(&installed_runner(&root, "claude"));
         let parts = |cmd: &str| installer_hook_parts(cmd, &runner, &root);
         assert!(parts(&format!("NEUROSTRATA_NAMESPACE=x node \"{runner}\"")).is_some());
-        assert!(parts(&format!(
-            "NEUROSTRATA_NAMESPACE=x node \"{}\"",
-            root.join("tools/cli-hook.mjs").display()
-        ))
-        .is_none());
-        assert!(parts(
-            "NEUROSTRATA_NAMESPACE=x node \"C:/gone/.NeuroStrata/plugins/claude/cli-hook.mjs\""
-        )
-        .is_some());
+        assert!(
+            parts(&format!(
+                "NEUROSTRATA_NAMESPACE=x node \"{}\"",
+                root.join("tools/cli-hook.mjs").display()
+            ))
+            .is_none()
+        );
+        assert!(
+            parts(
+                "NEUROSTRATA_NAMESPACE=x node \"C:/gone/.NeuroStrata/plugins/claude/cli-hook.mjs\""
+            )
+            .is_some()
+        );
     }
 
     /// #381 F3: skill scaffolding never writes through a symlinked target.
@@ -9646,10 +10213,12 @@ export default {};
             "do not touch",
             "{report}"
         );
-        assert!(std::fs::symlink_metadata(&skill)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&skill)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     mod working_set_gc {
@@ -9959,13 +10528,15 @@ export default {};
                     0o640
                 );
             }
-            assert!(std::fs::read_dir(path.parent().unwrap())
-                .unwrap()
-                .all(|entry| !entry
+            assert!(
+                std::fs::read_dir(path.parent().unwrap())
                     .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".tmp-")));
+                    .all(|entry| !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tmp-"))
+            );
 
             let _ = auto_install_detected_plugins(
                 &root,
@@ -10053,15 +10624,17 @@ export default {};
                 );
                 assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not touch");
                 assert!(report["installed_plugins"][0]["config_wired"].is_null());
-                assert!(report["warnings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|warning| {
-                        warning
-                            .as_str()
-                            .is_some_and(|text| text.contains("symlink"))
-                    }));
+                assert!(
+                    report["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|warning| {
+                            warning
+                                .as_str()
+                                .is_some_and(|text| text.contains("symlink"))
+                        })
+                );
             }
         }
     }
@@ -10215,18 +10788,20 @@ export default {};
             &dir.join(".hermes/plugins/neurostrata/plugin.yaml"),
             "name: neurostrata\n",
         );
-        std::env::set_var("HERMES_HOME", &hermes_home);
+        unsafe { std::env::set_var("HERMES_HOME", &hermes_home) };
         let mut warnings = Vec::new();
         let installed = install_nous_hermes_plugin(&dir, true, &mut warnings);
-        std::env::remove_var("HERMES_HOME");
+        unsafe { std::env::remove_var("HERMES_HOME") };
 
         assert!(
             installed.is_some(),
             "expected profile install: {warnings:?}"
         );
-        assert!(hermes_home
-            .join("plugins/neurostrata/dist/bridge.mjs")
-            .exists());
+        assert!(
+            hermes_home
+                .join("plugins/neurostrata/dist/bridge.mjs")
+                .exists()
+        );
         let cfg: serde_yaml::Value = serde_yaml::from_str(
             &std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap(),
         )
@@ -10252,10 +10827,10 @@ export default {};
             std::fs::create_dir_all(&outside).unwrap();
             let linked_home = profile_tmp.path().join("linked-hermes");
             symlink(&outside, &linked_home).unwrap();
-            std::env::set_var("HERMES_HOME", &linked_home);
+            unsafe { std::env::set_var("HERMES_HOME", &linked_home) };
             let mut sym_warnings = Vec::new();
             let res = install_nous_hermes_plugin(&dir, true, &mut sym_warnings);
-            std::env::remove_var("HERMES_HOME");
+            unsafe { std::env::remove_var("HERMES_HOME") };
             assert!(res.is_none());
             assert!(
                 sym_warnings.iter().any(|w| w.contains("symlink")),
@@ -10290,12 +10865,14 @@ export default {};
             ConfigNamespace::Set("TestProj"),
             Some("antigravity"),
         );
-        assert!(root
-            .join(".NeuroStrata/plugins/antigravity/dist/index.js")
-            .exists());
-        assert!(root
-            .join(".NeuroStrata/plugins/antigravity/cli-hook.mjs")
-            .exists());
+        assert!(
+            root.join(".NeuroStrata/plugins/antigravity/dist/index.js")
+                .exists()
+        );
+        assert!(
+            root.join(".NeuroStrata/plugins/antigravity/cli-hook.mjs")
+                .exists()
+        );
         let cfg_path = root.join(".NeuroStrata/plugins/antigravity/neurostrata.json");
         assert_eq!(namespace_in(&cfg_path), "TestProj");
         assert_eq!(ns_of(&root), "TestProj");
@@ -10359,11 +10936,13 @@ export default {};
                 ConfigNamespace::Set("TestProj"),
                 Some("cursor"),
             );
-            assert!(report["installed_plugins"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["harness"] == "cursor" && p["config_wired"].is_string()));
+            assert!(
+                report["installed_plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["harness"] == "cursor" && p["config_wired"].is_string())
+            );
             let doc: Value =
                 serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
             assert_eq!(doc["hooks"]["preToolUse"][0]["command"], "./my-guard.sh");
@@ -10381,11 +10960,13 @@ export default {};
                 ConfigNamespace::Set("TestProj"),
                 Some("kiro"),
             );
-            assert!(report["installed_plugins"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["harness"] == "kiro" && p["config_wired"].is_string()));
+            assert!(
+                report["installed_plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["harness"] == "kiro" && p["config_wired"].is_string())
+            );
             let hooks_path = root.join(".kiro/hooks/neurostrata.json");
             let doc: Value =
                 serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
@@ -10425,14 +11006,17 @@ export default {};
             let (_tmp, root) = git_project();
             let report =
                 auto_install_detected_plugins(&root, ConfigNamespace::Set("TestProj"), Some("pi"));
-            assert!(report["installed_plugins"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["harness"] == "pi" && p["config_wired"].is_string()));
-            assert!(root
-                .join(".NeuroStrata/plugins/pi/pi-extension.mjs")
-                .exists());
+            assert!(
+                report["installed_plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["harness"] == "pi" && p["config_wired"].is_string())
+            );
+            assert!(
+                root.join(".NeuroStrata/plugins/pi/pi-extension.mjs")
+                    .exists()
+            );
             let loader =
                 std::fs::read_to_string(root.join(".pi/extensions/neurostrata.js")).unwrap();
             assert!(loader.contains("../../.NeuroStrata/plugins/pi/pi-extension.mjs"));
@@ -10453,11 +11037,13 @@ export default {};
                 ConfigNamespace::Set("TestProj"),
                 Some("muse"),
             );
-            assert!(report["installed_plugins"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["harness"] == "muse" && p["config_wired"].is_string()));
+            assert!(
+                report["installed_plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["harness"] == "muse" && p["config_wired"].is_string())
+            );
             let doc: Value =
                 serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
             assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 2);
@@ -10471,11 +11057,13 @@ export default {};
             let (_tmp, root) = git_project();
             let report =
                 auto_install_detected_plugins(&root, ConfigNamespace::Set("TestProj"), Some("fx"));
-            assert!(report["installed_plugins"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["harness"] == "fx" && p["mode"] == "skills-and-mcp"));
+            assert!(
+                report["installed_plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["harness"] == "fx" && p["mode"] == "skills-and-mcp")
+            );
             assert!(root.join(".agents/skills/neurostrata/SKILL.md").exists());
         }
     }

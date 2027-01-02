@@ -215,16 +215,16 @@ impl ManagedOntologyGraphId {
                 source_id: registry_row_id(&namespace),
             });
         }
-        if let Some(hash) = graph_key.strip_prefix("memory:") {
-            if is_sha256_hex(hash) {
-                return Some(Self {
-                    graph_iri: graph_iri.to_string(),
-                    source_kind: ManagedOntologySourceKind::OntologyMemory,
-                    namespace_key: namespace_key.to_string(),
-                    graph_key: graph_key.to_string(),
-                    source_id: hash.to_string(),
-                });
-            }
+        if let Some(hash) = graph_key.strip_prefix("memory:")
+            && is_sha256_hex(hash)
+        {
+            return Some(Self {
+                graph_iri: graph_iri.to_string(),
+                source_kind: ManagedOntologySourceKind::OntologyMemory,
+                namespace_key: namespace_key.to_string(),
+                graph_key: graph_key.to_string(),
+                source_id: hash.to_string(),
+            });
         }
         None
     }
@@ -582,27 +582,25 @@ fn order_batch_projection_writes(
                 identities.push(iri.clone());
             }
             for triple in &triples {
-                if triple.predicate.as_str() == ontobug::registry::RDF_TYPE {
-                    if let oxrdf::Term::NamedNode(object) = &triple.object {
-                        if object.as_str() == ontobug::registry::owl::ONTOLOGY {
-                            if let oxrdf::NamedOrBlankNode::NamedNode(subject) = &triple.subject {
-                                identities.push(subject.as_str().to_string());
-                            }
-                        }
-                    }
+                if triple.predicate.as_str() == ontobug::registry::RDF_TYPE
+                    && let oxrdf::Term::NamedNode(object) = &triple.object
+                    && object.as_str() == ontobug::registry::owl::ONTOLOGY
+                    && let oxrdf::NamedOrBlankNode::NamedNode(subject) = &triple.subject
+                {
+                    identities.push(subject.as_str().to_string());
                 }
             }
         }
         for identity in identities {
-            if let Some(previous) = identity_owner.insert(identity.clone(), graph.clone()) {
-                if previous != graph {
-                    return Err(OntologyCatalogError::new(
-                        "DUPLICATE_ONTOLOGY_IDENTITY",
-                        format!(
-                            "duplicate ontology identity '{identity}' in one batch: graphs <{previous}> and <{graph}> would project the same ontology"
-                        ),
-                    ));
-                }
+            if let Some(previous) = identity_owner.insert(identity.clone(), graph.clone())
+                && previous != graph
+            {
+                return Err(OntologyCatalogError::new(
+                    "DUPLICATE_ONTOLOGY_IDENTITY",
+                    format!(
+                        "duplicate ontology identity '{identity}' in one batch: graphs <{previous}> and <{graph}> would project the same ontology"
+                    ),
+                ));
             }
         }
         nodes.insert(graph, Node { write, imports });
@@ -868,10 +866,10 @@ pub fn check_ontology_source_bounds(
 pub fn effective_imports(metadata: &OntologyMetadata, triples: &[oxrdf::Triple]) -> Vec<String> {
     let mut imports: BTreeSet<String> = metadata.imports.iter().cloned().collect();
     for triple in triples {
-        if triple.predicate.as_str() == OWL_IMPORTS {
-            if let oxrdf::Term::NamedNode(node) = &triple.object {
-                imports.insert(node.as_str().to_string());
-            }
+        if triple.predicate.as_str() == OWL_IMPORTS
+            && let oxrdf::Term::NamedNode(node) = &triple.object
+        {
+            imports.insert(node.as_str().to_string());
         }
     }
     imports.into_iter().collect()
@@ -989,7 +987,7 @@ impl OntologyMetadata {
                         format!(
                             "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
                         ),
-                    ))
+                    ));
                 }
             };
         }
@@ -1534,8 +1532,8 @@ mod tests {
 
     #[test]
     fn managed_graph_identity_ignores_the_source_id() {
-        use std::collections::hash_map::DefaultHasher;
         use std::collections::HashSet;
+        use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
         fn identity_hash(id: &ManagedOntologyGraphId) -> u64 {
@@ -1797,12 +1795,16 @@ mod tests {
             "not-registry-content",
             json!({"shacl_shapes": shape}),
         );
-        assert!(managed_source_graphs(ns, &canonical, &arbitrary)
-            .unwrap()
-            .is_empty());
-        assert!(registry_projection_document(ns, &canonical, &arbitrary)
-            .unwrap()
-            .is_none());
+        assert!(
+            managed_source_graphs(ns, &canonical, &arbitrary)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            registry_projection_document(ns, &canonical, &arbitrary)
+                .unwrap()
+                .is_none()
+        );
         // validate_managed_payload should not treat it as registry (so no registry validation error either).
         validate_managed_payload(ns, &canonical, &arbitrary).unwrap();
         let transition = managed_projection_transition(ns, &canonical, None, &arbitrary).unwrap();
@@ -1858,9 +1860,11 @@ mod tests {
         // After relocation such a row is not discoverable/projected unless metadata carries domain_registry mark.
         let relocated_legacy =
             payload_with_content("fact", crate::registry::registry_content(ns), json!({}));
-        assert!(managed_source_graphs(ns, "other-id", &relocated_legacy)
-            .unwrap()
-            .is_empty());
+        assert!(
+            managed_source_graphs(ns, "other-id", &relocated_legacy)
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             registry_projection_document(ns, "other-id", &relocated_legacy)
                 .unwrap()

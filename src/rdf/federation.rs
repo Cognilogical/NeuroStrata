@@ -42,6 +42,53 @@ impl Default for FederationConfig {
     }
 }
 
+impl FederationConfig {
+    /// Build federation config from the same environment variables the
+    /// daemon reads: `NEUROSTRATA_SPARQL_SERVED_NAMESPACES`,
+    /// `NEUROSTRATA_SPARQL_SERVED_HOSTS`, and
+    /// `NEUROSTRATA_SPARQL_SERVICE_PEERS`
+    /// (`endpoint_url,remote_namespace,bearer_token_env;...`).
+    /// Budgets keep their defaults.
+    pub fn from_env() -> Self {
+        let csv = |name: &str| -> Vec<String> {
+            std::env::var(name)
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let peers = std::env::var("NEUROSTRATA_SPARQL_SERVICE_PEERS")
+            .map(|v| {
+                v.split(';')
+                    .filter(|p| !p.trim().is_empty())
+                    .filter_map(|p| {
+                        let mut segs = p.splitn(3, ',').map(str::trim);
+                        let endpoint_url = segs.next().unwrap_or("").to_string();
+                        if endpoint_url.is_empty() {
+                            return None;
+                        }
+                        Some(SparqlServicePeer {
+                            endpoint_url,
+                            remote_namespace: segs.next().unwrap_or("").to_string(),
+                            bearer_token_env: segs.next().unwrap_or("").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            served_namespaces: csv("NEUROSTRATA_SPARQL_SERVED_NAMESPACES"),
+            served_hosts: csv("NEUROSTRATA_SPARQL_SERVED_HOSTS"),
+            service_peers: peers,
+            ..Self::default()
+        }
+    }
+}
+
 /// Federation-level errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FederationError {
@@ -276,10 +323,11 @@ pub async fn project_federated_sparql_dataset_async(
         }
 
         // Retired: valid_to > 0 and <= now
-        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64()) {
-            if v > 0 && v <= now {
-                continue;
-            }
+        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64())
+            && v > 0
+            && v <= now
+        {
+            continue;
         }
 
         // Archived
@@ -376,11 +424,16 @@ pub async fn handle_remote_sparql_request(
 
     // Bearer auth (inbound peer credential): a peer row shipping a
     // bearer_token_env marks this endpoint as bearer-gated, and any supplied
-    // Authorization header must be a well-formed non-empty Bearer token.
+    // Authorization header must match the configured expected token. An unset
+    // or blank expected token never validates an arbitrary token (fail closed).
     let requires_bearer = config
         .service_peers
         .iter()
         .any(|p| !p.bearer_token_env.is_empty());
+    let expected = std::env::var("NEUROSTRATA_FEDERATION_BEARER_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     match auth_header {
         Some(hdr) => {
             let token = hdr
@@ -393,11 +446,13 @@ pub async fn handle_remote_sparql_request(
                     "malformed or empty Bearer Authorization header".into(),
                 ));
             }
-            if let Ok(expected) = std::env::var("NEUROSTRATA_FEDERATION_BEARER_TOKEN") {
-                let expected = expected.trim();
-                if !expected.is_empty() && token != expected {
-                    return Err(FederationError::Denied("invalid Bearer token".into()));
-                }
+            let Some(expected) = expected else {
+                return Err(FederationError::Denied(
+                    "federation bearer token is not configured".into(),
+                ));
+            };
+            if token != expected {
+                return Err(FederationError::Denied("invalid Bearer token".into()));
             }
         }
         None if requires_bearer => {
@@ -869,5 +924,74 @@ mod tests {
         assert!(cfg.served_namespaces.contains(&"served".to_string()));
         assert!(!cfg.served_namespaces.contains(&"other".to_string()));
         assert!(cfg.served_hosts.contains(&"peer".to_string()));
+    }
+
+    #[test]
+    fn federation_config_from_env_parses_peers_and_allowlists() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ns = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVED_NAMESPACES",
+            " ns-a, ns-b ,, ",
+        );
+        let _hosts = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVED_HOSTS",
+            "peer-1, peer-2,,",
+        );
+        let _peers = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVICE_PEERS",
+            "http://peer:34343/sparql, ns-remote ,MY_PEER_TOKEN ; http://peer2/sparql ,ns-two, ; ,skip-me,TOK",
+        );
+        let cfg = FederationConfig::from_env();
+        assert_eq!(cfg.served_namespaces, vec!["ns-a", "ns-b"]);
+        assert_eq!(cfg.served_hosts, vec!["peer-1", "peer-2"]);
+        assert_eq!(cfg.service_peers.len(), 2);
+        assert_eq!(
+            cfg.service_peers[0].endpoint_url,
+            "http://peer:34343/sparql"
+        );
+        assert_eq!(cfg.service_peers[0].remote_namespace, "ns-remote");
+        assert_eq!(cfg.service_peers[0].bearer_token_env, "MY_PEER_TOKEN");
+        assert_eq!(cfg.service_peers[1].endpoint_url, "http://peer2/sparql");
+        assert_eq!(cfg.service_peers[1].remote_namespace, "ns-two");
+        assert_eq!(cfg.service_peers[1].bearer_token_env, "");
+        // Budgets keep defaults.
+        assert_eq!(cfg.timeout_ms, 250);
+        assert_eq!(cfg.max_solutions, 1000);
+        assert_eq!(cfg.max_dataset_quads, 250_000);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // ENV_LOCK held across await in tests; matches daemon.rs env tests
+    async fn bearer_auth_fails_closed_when_expected_token_missing() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_FEDERATION_BEARER_TOKEN");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        crate::traits::VectorStore::init(&store, "fed-auth")
+            .await
+            .expect("schema");
+        let config = FederationConfig {
+            served_namespaces: vec!["fed-auth".into()],
+            ..FederationConfig::default()
+        };
+        let reply = handle_remote_sparql_request(
+            "ASK { ?s ?p ?o }",
+            "fed-auth",
+            None,
+            Some("Bearer arbitrary"),
+            &config,
+            &store,
+        )
+        .await;
+        assert!(
+            matches!(reply, Err(FederationError::Denied(_))),
+            "{:?}",
+            reply.map(|r| r.body)
+        );
     }
 }

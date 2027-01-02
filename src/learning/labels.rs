@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn single_signal_weak_proxy_cannot_enter_calibration() {
         // Step 2: SingleSignalWeakProxy cannot enter calibration or evaluation
-        let rules = vec![LabelRule {
+        let rules = [LabelRule {
             id: "weak-proxy".into(),
             version: 1,
             tier: LabelTier::SingleSignalWeakProxy,

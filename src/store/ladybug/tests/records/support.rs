@@ -10,15 +10,15 @@ pub(in crate::store::ladybug::tests) async fn seed_legacy_row_with_payload(
     payload: &MemoryPayload,
 ) {
     let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(&payload.location),
-            escape_ladybug_string(&payload.metadata.to_string()),
-        );
+        "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(&payload.content),
+        escape_ladybug_string(&payload.user_id),
+        escape_ladybug_string(&payload.memory_type),
+        escape_ladybug_string(&payload.location),
+        escape_ladybug_string(&payload.metadata.to_string()),
+    );
     store
         .with_conn(move |conn| {
             conn.query(&query)?;

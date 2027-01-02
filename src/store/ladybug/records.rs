@@ -1,3 +1,11 @@
+use super::LadybugStore;
+use super::MemoryPayload;
+use super::ONTOLOGY_MEMORY_TYPE;
+use super::QUARANTINE_NAMESPACE;
+use super::Result;
+use super::RowResult;
+use super::TRUSTED_VAULT_IMPORT_MARKER;
+use super::Value;
 use super::cypher_float_array;
 use super::escape_ladybug_string;
 use super::estimate_memory_write_bytes;
@@ -6,14 +14,6 @@ use super::metadata_claims_vault_provenance;
 use super::parse_metadata_or_warn;
 use super::reject_embedded_namespace;
 use super::strip_vault_provenance;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::Result;
-use super::RowResult;
-use super::Value;
-use super::ONTOLOGY_MEMORY_TYPE;
-use super::QUARANTINE_NAMESPACE;
-use super::TRUSTED_VAULT_IMPORT_MARKER;
 use lbug::Connection;
 
 impl LadybugStore {
@@ -529,10 +529,10 @@ impl LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let mut candidates = vec![id.clone()];
-        if let Some(aliased) = aliased {
-            if aliased != id {
-                candidates.push(aliased);
-            }
+        if let Some(aliased) = aliased
+            && aliased != id
+        {
+            candidates.push(aliased);
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
@@ -541,13 +541,13 @@ impl LadybugStore {
                 let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
                 let mut result = conn.query(&query)?;
                 let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                if index == 0 {
-                    if let Some(error) = &alias_error {
+                if index == 0
+    && let Some(error) = &alias_error {
+
                         tracing::warn!(
                             "legacy alias lookup failed during read; the direct row answered: {error:#}"
                         );
                     }
-                }
                 let vec = vector_from_value(&row[0])?;
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);

@@ -193,15 +193,15 @@ pub async fn project_sparql_dataset_for_principal_async(
         if !passes(m) {
             continue;
         }
-        if let Some((_, gen, bare)) = split_scoped_id(&m.id) {
+        if let Some((_, generation_no, bare)) = split_scoped_id(&m.id) {
             best_by_bare
                 .entry(bare.to_string())
                 .and_modify(|g| {
-                    if gen > *g {
-                        *g = gen;
+                    if generation_no > *g {
+                        *g = generation_no;
                     }
                 })
-                .or_insert(gen);
+                .or_insert(generation_no);
         }
     }
 
@@ -220,19 +220,17 @@ pub async fn project_sparql_dataset_for_principal_async(
                 .get("digital_twin")
                 .or_else(|| m.payload.metadata.get("twin"))
                 .and_then(|v| v.as_object())
-            {
-                if let Some(tid) = dt
+                && let Some(tid) = dt
                     .get("id")
                     .or_else(|| dt.get("twin_id"))
                     .and_then(|v| v.as_str())
-                {
-                    let ver = dt.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-                    let entry = best_twin_row_by_twin_id
-                        .entry(tid.to_string())
-                        .or_insert_with(|| (ver, m.id.clone()));
-                    if ver >= entry.0 {
-                        *entry = (ver, m.id.clone());
-                    }
+            {
+                let ver = dt.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                let entry = best_twin_row_by_twin_id
+                    .entry(tid.to_string())
+                    .or_insert_with(|| (ver, m.id.clone()));
+                if ver >= entry.0 {
+                    *entry = (ver, m.id.clone());
                 }
             }
         }
@@ -245,30 +243,26 @@ pub async fn project_sparql_dataset_for_principal_async(
         if !passes(m) {
             continue;
         }
-        if !include_retired && m.payload.memory_type == "digital_twin" {
-            if let Some(dt) = m
+        if !include_retired
+            && m.payload.memory_type == "digital_twin"
+            && let Some(dt) = m
                 .payload
                 .metadata
                 .get("digital_twin")
                 .or_else(|| m.payload.metadata.get("twin"))
                 .and_then(|v| v.as_object())
-            {
-                if let Some(tid) = dt
-                    .get("id")
-                    .or_else(|| dt.get("twin_id"))
-                    .and_then(|v| v.as_str())
-                {
-                    if let Some((_, best_id)) = best_twin_row_by_twin_id.get(tid) {
-                        if best_id != &m.id {
-                            continue;
-                        }
-                    }
-                }
-            }
+            && let Some(tid) = dt
+                .get("id")
+                .or_else(|| dt.get("twin_id"))
+                .and_then(|v| v.as_str())
+            && let Some((_, best_id)) = best_twin_row_by_twin_id.get(tid)
+            && best_id != &m.id
+        {
+            continue;
         }
         match split_scoped_id(&m.id) {
-            Some((_, gen, bare)) => {
-                if best_by_bare.get(&bare).is_some_and(|&g| gen == g) {
+            Some((_, generation_no, bare)) => {
+                if best_by_bare.get(&bare).is_some_and(|&g| generation_no == g) {
                     kept_memories.push(m);
                 }
             }
@@ -289,7 +283,10 @@ pub async fn project_sparql_dataset_for_principal_async(
     let twin_schemas = crate::digital_twin::collect_twin_schemas_from_rows(&kept_rows);
     let has_concepts = kept_rows.iter().any(|(_, p)| p.memory_type == "concept");
     let edges = if !twin_schemas.is_empty() || has_concepts {
-        store.list_edges(namespace).await.unwrap_or_default()
+        store
+            .list_edges(namespace)
+            .await
+            .map_err(|e| format!("failed to list edges in '{namespace}': {e}"))?
     } else {
         Vec::new()
     };
@@ -346,18 +343,18 @@ pub async fn project_sparql_dataset_for_principal_async(
                 }
             }
         }
-        if let Some(ref view) = tax_view {
-            if payload.memory_type == "concept" {
-                crate::rdf::projection::reconcile_concept_quads_with_view(
-                    &m.id,
-                    &payload,
-                    namespace,
-                    crate::rdf::types::Tier::Domain,
-                    0,
-                    view,
-                    &mut qs,
-                );
-            }
+        if let Some(ref view) = tax_view
+            && payload.memory_type == "concept"
+        {
+            crate::rdf::projection::reconcile_concept_quads_with_view(
+                &m.id,
+                &payload,
+                namespace,
+                crate::rdf::types::Tier::Domain,
+                0,
+                view,
+                &mut qs,
+            );
         }
         for q in qs {
             dataset.insert(&q);
@@ -448,18 +445,18 @@ pub async fn project_scenario_sparql_dataset_async(
                 }
             }
         }
-        if let Some(ref view) = tax_view {
-            if payload.memory_type == "concept" {
-                crate::rdf::projection::reconcile_concept_quads_with_view(
-                    id,
-                    payload,
-                    namespace,
-                    crate::rdf::types::Tier::Domain,
-                    0,
-                    view,
-                    &mut qs,
-                );
-            }
+        if let Some(ref view) = tax_view
+            && payload.memory_type == "concept"
+        {
+            crate::rdf::projection::reconcile_concept_quads_with_view(
+                id,
+                payload,
+                namespace,
+                crate::rdf::types::Tier::Domain,
+                0,
+                view,
+                &mut qs,
+            );
         }
         for q in qs {
             dataset.insert(&q);
@@ -748,7 +745,7 @@ pub async fn execute_sparql_query_as(
                         timeout_ms: config.timeout_ms,
                         max_solutions: config.max_solutions,
                         max_dataset_quads: config.max_dataset_quads,
-                        ..Default::default()
+                        ..crate::rdf::federation::FederationConfig::from_env()
                     },
                 };
                 evaluator_with_custom_functions_and_service(meta_arc.clone(), now, handler)
@@ -1015,7 +1012,7 @@ pub async fn execute_scenario_sparql_query_with_config(
                         timeout_ms: config.timeout_ms,
                         max_solutions: config.max_solutions,
                         max_dataset_quads: config.max_dataset_quads,
-                        ..Default::default()
+                        ..crate::rdf::federation::FederationConfig::from_env()
                     },
                 };
                 evaluator_with_custom_functions_and_service(meta_arc.clone(), now, handler)
@@ -1201,25 +1198,25 @@ pub async fn execute_scenario_action_ask(
 /// `NEUROSTRATA_SPARQL_MAX_DATASET_QUADS`, `NEUROSTRATA_SPARQL_MAX_ALGEBRA_NODES`).
 pub fn get_sparql_config() -> SparqlConfig {
     let mut config = SparqlConfig::default();
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_TIMEOUT_MS") {
-        if let Ok(ms) = v.trim().parse::<u64>() {
-            config.timeout_ms = ms;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_TIMEOUT_MS")
+        && let Ok(ms) = v.trim().parse::<u64>()
+    {
+        config.timeout_ms = ms;
     }
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_SOLUTIONS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            config.max_solutions = n;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_SOLUTIONS")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        config.max_solutions = n;
     }
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_DATASET_QUADS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            config.max_dataset_quads = n;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_DATASET_QUADS")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        config.max_dataset_quads = n;
     }
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_ALGEBRA_NODES") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            config.max_algebra_nodes = n;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_ALGEBRA_NODES")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        config.max_algebra_nodes = n;
     }
     config
 }
@@ -1780,5 +1777,149 @@ mod tests {
         assert!(serialized.contains("urn:neurostrata:memory:twin-pump-1"));
         assert!(serialized.contains("urn:neurostrata:memory:twin-chiller-1"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_sparql_fails_when_list_edges_fails_instead_of_returning_zero_reducer() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        let tmp = std::env::temp_dir().join(format!(
+            "ns-sparql-list-edges-fail-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        store.init("twin-edges").await.unwrap();
+        let zero = vec![0.0f32; 4];
+
+        let mk_row = |mtype: &str, meta: serde_json::Value| MemoryPayload {
+            content: "twin edge test".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: mtype.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: meta,
+        };
+        store
+            .upsert(
+                "twin-edges",
+                "schema-station",
+                zero.clone(),
+                mk_row(
+                    "digital_twin_schema",
+                    serde_json::json!({
+                        "twin_schema": {
+                            "kind": "object_schema",
+                            "schema_id": "station",
+                            "variables": {},
+                            "reducers": {
+                                "total_kw": {
+                                    "agg": "sum",
+                                    "relation": "RELATES_TO",
+                                    "direction": "out",
+                                    "source_variable": "power_kw"
+                                }
+                            }
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "twin-edges",
+                "twin-station-1",
+                zero.clone(),
+                mk_row(
+                    "digital_twin",
+                    serde_json::json!({
+                        "twin": {
+                            "id": "station-1",
+                            "version": 1,
+                            "schema_id": "station",
+                            "variables": {}
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Empty-edge namespace still succeeds.
+        let query = "SELECT ?val WHERE { <urn:neurostrata:memory:twin-station-1> <urn:neurostrata:ns#twinDerived_total_kw> ?val }";
+        let (_ok_ser, ok_count, _, _) = execute_sparql_query(
+            query,
+            "twin-edges",
+            QueryResultsFormat::Json,
+            false,
+            false,
+            &store,
+        )
+        .await
+        .expect("empty-edge namespace still succeeds");
+        assert!(ok_count >= 1);
+
+        // Dropping RELATES_TO forces list_edges to fail.
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO;")?;
+                Ok(())
+            })
+            .await
+            .expect("drop RELATES_TO");
+
+        let err = execute_sparql_query(
+            query,
+            "twin-edges",
+            QueryResultsFormat::Json,
+            false,
+            false,
+            &store,
+        )
+        .await
+        .expect_err("failing list_edges must fail SPARQL instead of returning 0 reducer");
+        assert!(
+            err.to_lowercase().contains("edge"),
+            "error must name the edge read failure, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The SERVICE handler config built inside execute_sparql_query_as is
+    /// populated from env: peers and allowlists come from from_env() while
+    /// query budgets are overridden by the caller's SparqlConfig.
+    #[test]
+    fn env_sourced_federation_peers_load_cleanly() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ns =
+            crate::rebac::tests::EnvGuard::set("NEUROSTRATA_SPARQL_SERVED_NAMESPACES", "ns-fed");
+        let _hosts =
+            crate::rebac::tests::EnvGuard::set("NEUROSTRATA_SPARQL_SERVED_HOSTS", "peer.local");
+        let _peers = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_SPARQL_SERVICE_PEERS",
+            "http://peer.local:34343/sparql,ns-fed,PEER_TOKEN",
+        );
+        let env_cfg = crate::rdf::federation::FederationConfig::from_env();
+        assert_eq!(env_cfg.served_namespaces, vec!["ns-fed"]);
+        assert_eq!(env_cfg.served_hosts, vec!["peer.local"]);
+        assert_eq!(env_cfg.service_peers.len(), 1);
+        assert_eq!(
+            env_cfg.service_peers[0].endpoint_url,
+            "http://peer.local:34343/sparql"
+        );
+        // Budgets are overridden by the caller's SparqlConfig at the call site.
+        let handler_cfg = crate::rdf::federation::FederationConfig {
+            timeout_ms: 250,
+            max_solutions: 1000,
+            max_dataset_quads: 250_000,
+            ..crate::rdf::federation::FederationConfig::from_env()
+        };
+        assert_eq!(handler_cfg.service_peers, env_cfg.service_peers);
+        assert_eq!(handler_cfg.timeout_ms, 250);
+        assert_eq!(handler_cfg.max_solutions, 1000);
+        assert_eq!(handler_cfg.max_dataset_quads, 250_000);
     }
 }

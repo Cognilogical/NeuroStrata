@@ -13,10 +13,10 @@ pub(in crate::store::ladybug::tests) async fn store_with_two_declarations() -> L
 
     let seed = |id: &str, metadata: &str| {
         format!(
-                "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
-                escape_ladybug_string(id),
-                escape_ladybug_string(metadata)
-            )
+            "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(metadata)
+        )
     };
     // Ingested nodes are generation-scoped now, and generation 1 is the
     // published tree the relink must attach to. The file row therefore

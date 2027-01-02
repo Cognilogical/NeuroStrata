@@ -229,6 +229,11 @@ fn a_wal_side_that_is_a_directory_is_refused() {
 /// #209: the WAL copy is bracketed by `(len, mtime)` exactly like the DB
 /// copy. A writer that appends throughout must make the export abort
 /// rather than pair a database image with a WAL from a different instant.
+///
+/// The mutation is injected through the deterministic between-copy hook
+/// instead of a background writer thread: on macOS APFS `std::fs::copy`
+/// clones via `fclonefileat`, so a racing writer loses every race and the
+/// export converges instead of aborting.
 #[test]
 fn a_wal_that_keeps_changing_aborts_the_export() {
     use std::io::Write as _;
@@ -246,46 +251,34 @@ fn a_wal_that_keeps_changing_aborts_the_export() {
     let db = root.join("live.lbug");
     std::fs::write(&db, vec![7u8; 4096]).unwrap();
     let wal = append_suffix(&db, ".wal");
-    std::fs::write(&wal, vec![1u8; 16 * 1024 * 1024]).unwrap();
-
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer_stop = Arc::clone(&stop);
-    let writer_writing = Arc::clone(&writing);
-    let writer_path = wal.clone();
-    let writer = std::thread::spawn(move || {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&writer_path)
-            .expect("open the WAL for the writer");
-        let buffer = [2u8; 256 * 1024];
-        let mut wrote = false;
-        while !writer_stop.load(std::sync::atomic::Ordering::Relaxed) {
-            file.write_all(&buffer).expect("append to the WAL");
-            if !wrote {
-                wrote = true;
-                writer_writing.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            // Paced: the WAL keeps changing through every copy attempt
-            // without growing faster than the copy can read it.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    });
-    while !writing.load(std::sync::atomic::Ordering::Relaxed) {
-        std::thread::yield_now();
-    }
+    std::fs::write(&wal, vec![1u8; 4096]).unwrap();
 
     let out = root.join("snap");
-    let result = LadybugStore::export_database_files(&db, &out);
-
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    writer.join().expect("the writer thread joins");
+    let mut wal_mutations = 0usize;
+    let result = LadybugStore::export_database_files_with_copy_hook(&db, &out, &mut |path| {
+        if path == wal {
+            wal_mutations += 1;
+            // Every mutation changes both length and contents: on a
+            // coarse mtime clock two back-to-back same-length writes can
+            // leave `(len, mtime)` identical.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .expect("open the WAL for the mutation hook")
+                .write_all(&[2u8; 64])
+                .expect("append to the WAL");
+        }
+    });
 
     let err = result
         .expect_err("a WAL that changes during every copy attempt must abort the export (#209)");
     assert!(
         err.to_string().to_lowercase().contains("write-ahead log"),
         "the abort names the WAL rather than the store: {err}"
+    );
+    assert_eq!(
+        wal_mutations, 2,
+        "export must retry the WAL copy once and abort on the second change (#209)"
     );
 
     let _ = std::fs::remove_dir_all(&root);

@@ -1,8 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::registry_payload;
 use crate::store::ladybug::tests::ontology::support::{
-    authoritative_rows, graph_state, ontology_metadata, ontology_payload, ordinary_payload,
-    seed_row, set_row_metadata, test_store, OWL,
+    OWL, authoritative_rows, graph_state, ontology_metadata, ontology_payload, ordinary_payload,
+    seed_row, set_row_metadata, test_store,
 };
 use crate::store::ontology_catalog::namespace_projection_scope;
 use serde_json::json;

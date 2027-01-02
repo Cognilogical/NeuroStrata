@@ -51,10 +51,10 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
     if object.get("session_id").is_some_and(|v| !v.is_string()) {
         return Err("session_id must be a string".to_string());
     }
-    if let Some(agent) = object.get("agent_id") {
-        if !agent.as_str().is_some_and(|s| !s.trim().is_empty()) {
-            return Err("agent_id must be a non-blank string".to_string());
-        }
+    if let Some(agent) = object.get("agent_id")
+        && !agent.as_str().is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err("agent_id must be a non-blank string".to_string());
     }
     let max_bytes = match object.get("max_bytes") {
         None => None,
@@ -64,7 +64,7 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
                 return Err(format!(
                     "max_bytes must be an integer from 1 to {}",
                     TASK_GOLDEN_RULE_MAX_BYTES
-                ))
+                ));
             }
         },
     };
@@ -196,10 +196,10 @@ pub async fn golden_rules_plan(
         Err(e) => return plan_error(&e, false),
     };
     #[cfg(test)]
-    if reply.is_some() {
-        if let Some(hook) = take_hook(HookPoint::Open) {
-            hook();
-        }
+    if reply.is_some()
+        && let Some(hook) = take_hook(HookPoint::Open)
+    {
+        hook();
     }
     let applied = reply.is_some();
     if golden.give_back_only {
@@ -672,7 +672,7 @@ mod plan_tests {
     //! The handler, called directly with one shared ledger across calls.
 
     use super::*;
-    use crate::context::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+    use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope, delivery_key};
     use crate::task::{golden_rule_entry, golden_rule_meta_key};
     use crate::traits::{MemoryPayload, SearchResult, VectorStore};
     use serde_json::json;

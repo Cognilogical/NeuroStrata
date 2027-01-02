@@ -12,7 +12,7 @@ mod generation;
 #[path = "../../src/parser/schema.rs"]
 mod schema;
 
-use generation::{ingest_version, sha256_hex, version_gate_tripped, PARSER_LOGIC_VERSION};
+use generation::{PARSER_LOGIC_VERSION, ingest_version, sha256_hex, version_gate_tripped};
 use schema::ParserSchema;
 
 fn schema_json(a_first: bool) -> String {

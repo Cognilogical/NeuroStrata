@@ -182,7 +182,7 @@ pub fn is_stored_plain_target(
 pub fn exact_target_spellings<'a>(
     namespace: &str,
     declared: &'a str,
-) -> impl Iterator<Item = &'a str> {
+) -> impl Iterator<Item = &'a str> + use<'a> {
     let stripped = declared
         .strip_prefix(namespace)
         .and_then(|rest| rest.strip_prefix(NAMESPACE_SEPARATOR))
@@ -291,9 +291,9 @@ mod tests {
     #[test]
     fn a_symbol_id_keeps_its_three_segments_when_scoped() {
         let id = generation_scoped_id("ns", 3, &symbol_id("a.rs", "functions", "main", "deadbeef"));
-        let (ns, gen, path) = split_scoped_id(&id).expect("scoped");
+        let (ns, generation_no, path) = split_scoped_id(&id).expect("scoped");
         assert_eq!(ns, "ns");
-        assert_eq!(gen, 3);
+        assert_eq!(generation_no, 3);
         assert_eq!(path, "a.rs#functions:main@deadbeef");
     }
 
@@ -433,8 +433,9 @@ mod tests {
             hash,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        assert!(hash
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            hash.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
     }
 }

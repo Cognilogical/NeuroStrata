@@ -70,21 +70,23 @@ async fn par01_lexical_acl_compatibility_matrix() {
     let store = LadybugStore::for_testing(&db, 4).unwrap();
     store.init("probe").await.unwrap();
     // Load the empty index first, so upserts must update an already loaded index.
-    assert!(store
-        .search_lexical(crate::traits::LexicalSearchRequest {
-            namespace: "probe",
-            query: "parityneedle",
-            limit: 100,
-            include_tasks: false,
-            include_archived: false,
-            domains: &[],
-            principal: "admin",
-            fuzzy_max_distance: 0
-        })
-        .await
-        .unwrap()
-        .results
-        .is_empty());
+    assert!(
+        store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "parityneedle",
+                limit: 100,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0
+            })
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
     let cases: Vec<(&str, Value, &[&str])> = vec![
         (
             "object-viewer",
@@ -185,9 +187,10 @@ async fn par01_lexical_acl_compatibility_matrix() {
                 actual, expected,
                 "in-house {phase}, principal {principal:?}"
             );
-            assert!(hits
-                .iter()
-                .all(|hit| hit.payload.content == "parityneedle confidential memory"));
+            assert!(
+                hits.iter()
+                    .all(|hit| hit.payload.content == "parityneedle confidential memory")
+            );
             let tantivy = store
                 .search_tantivy_lexical(
                     "probe",

@@ -1,7 +1,7 @@
-use super::escape_ladybug_string;
-use super::estimate_field_row_bytes;
 use super::LadybugStore;
 use super::RowResult;
+use super::escape_ladybug_string;
+use super::estimate_field_row_bytes;
 use anyhow::Result;
 
 /// IntakeStore implementation for LadybugStore (PQTH durable intake ledger).
@@ -85,6 +85,8 @@ impl crate::traits::IntakeStore for LadybugStore {
             &text,
             &now,
         ]);
+        let mut serialized_candidates: Vec<(String, String, String)> =
+            Vec::with_capacity(candidates.len());
         for cand in &candidates {
             incoming = incoming.saturating_add(estimate_field_row_bytes(&[
                 &cand.id,
@@ -103,19 +105,25 @@ impl crate::traits::IntakeStore for LadybugStore {
             ]));
             // These three columns are serialized JSON written verbatim; a
             // large payload or provenance span must be paid for at admission.
-            for value in [
-                serde_json::to_string(&cand.payload).unwrap_or_default(),
-                cand.source_span
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_default(),
-                cand.provenance
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_default(),
-            ] {
-                incoming = incoming.saturating_add(value.len() as u64);
-            }
+            let payload_json = serde_json::to_string(&cand.payload).map_err(|e| {
+                format!("Failed to serialize intake candidate '{}': {}", cand.id, e)
+            })?;
+            let source_span_json = match &cand.source_span {
+                Some(v) => serde_json::to_string(v).map_err(|e| {
+                    format!("Failed to serialize intake candidate '{}': {}", cand.id, e)
+                })?,
+                None => String::new(),
+            };
+            let provenance_json = match &cand.provenance {
+                Some(v) => serde_json::to_string(v).map_err(|e| {
+                    format!("Failed to serialize intake candidate '{}': {}", cand.id, e)
+                })?,
+                None => String::new(),
+            };
+            incoming = incoming.saturating_add(payload_json.len() as u64);
+            incoming = incoming.saturating_add(source_span_json.len() as u64);
+            incoming = incoming.saturating_add(provenance_json.len() as u64);
+            serialized_candidates.push((payload_json, source_span_json, provenance_json));
         }
         self.write_with_deadline_within_cap(
             "creating intake receipt and candidates",
@@ -132,42 +140,42 @@ impl crate::traits::IntakeStore for LadybugStore {
             conn.query(&receipt_query)?;
 
             // Insert candidates
-            for cand in &candidates_clone {
+            for (cand, (payload_json, source_span_json, provenance_json)) in
+                candidates_clone.iter().zip(serialized_candidates.iter())
+            {
                 let safe_cand_id = escape_ladybug_string(&cand.id);
                 let safe_receipt_id = escape_ladybug_string(&cand.receipt_id);
                 let safe_title = escape_ladybug_string(&cand.title);
-                let safe_desc = cand.description.as_ref().map(|d| escape_ladybug_string(d)).unwrap_or_default();
-                let safe_review_state = escape_ladybug_string(&format!("{:?}", cand.review_state).to_lowercase());
-                let safe_disposition = escape_ladybug_string(&format!("{:?}", cand.disposition).to_lowercase());
-                let safe_task_id = cand.task_id.as_ref().map(|t| escape_ladybug_string(t)).unwrap_or_default();
+                let safe_desc = cand
+                    .description
+                    .as_ref()
+                    .map(|d| escape_ladybug_string(d))
+                    .unwrap_or_default();
+                let safe_review_state =
+                    escape_ladybug_string(&format!("{:?}", cand.review_state).to_lowercase());
+                let safe_disposition =
+                    escape_ladybug_string(&format!("{:?}", cand.disposition).to_lowercase());
+                let safe_task_id = cand
+                    .task_id
+                    .as_ref()
+                    .map(|t| escape_ladybug_string(t))
+                    .unwrap_or_default();
                 let safe_created = escape_ladybug_string(&cand.created_at);
                 let safe_updated = escape_ladybug_string(&cand.updated_at);
                 let safe_kind = escape_ladybug_string(&cand.candidate_kind);
-                let safe_payload = escape_ladybug_string(
-                    &serde_json::to_string(&cand.payload).unwrap_or_else(|e| {
-                        tracing::warn!("failed to serialize intake candidate payload: {e}");
-                        "null".to_string()
-                    }),
+                let safe_payload = escape_ladybug_string(payload_json);
+                let safe_span = escape_ladybug_string(source_span_json);
+                let safe_fp = escape_ladybug_string(
+                    &cand.extractor_fingerprint.clone().unwrap_or_default(),
                 );
-                let safe_span = escape_ladybug_string(
-                    &cand.source_span
-                        .as_ref()
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|e| {
-                            tracing::warn!("failed to serialize intake candidate source_span: {e}");
-                            String::new()
-                        }))
-                        .unwrap_or_default(),
-                );
-                let safe_fp = escape_ladybug_string(&cand.extractor_fingerprint.clone().unwrap_or_default());
                 let safe_conf = cand.confidence.unwrap_or(0.0);
                 let safe_cand_kind = escape_ladybug_string(&cand.kind);
-                let safe_category = cand.category.as_ref().map(|c| escape_ladybug_string(c)).unwrap_or_default();
-                let safe_provenance = escape_ladybug_string(
-                    &cand.provenance.as_ref().map(|p| serde_json::to_string(p).unwrap_or_else(|e| {
-                        tracing::warn!("failed to serialize intake candidate provenance: {e}");
-                        String::new()
-                    })).unwrap_or_default(),
-                );
+                let safe_category = cand
+                    .category
+                    .as_ref()
+                    .map(|c| escape_ladybug_string(c))
+                    .unwrap_or_default();
+                let safe_provenance = escape_ladybug_string(provenance_json);
 
                 let cand_query = format!(
                     "MERGE (c:IntakeCandidate {{id: '{}' }})\n                     ON CREATE SET c.namespace = '{}', c.receipt_id = '{}', c.title = '{}',\n                         c.description = '{}', c.review_state = '{}', c.disposition = '{}',\n                         c.task_id = '{}', c.cas_version = {}, c.created_at = '{}', c.updated_at = '{}',\n                         c.candidate_kind = '{}', c.kind = '{}', c.category = '{}', c.provenance = '{}',
@@ -257,7 +265,7 @@ impl crate::traits::IntakeStore for LadybugStore {
                 };
 
                 let detected_intents: Vec<crate::task::intake::DetectedIntent> =
-                    serde_json::from_str(&detected_intents_str).unwrap_or_default();
+                    parse_detected_intents(&detected_intents_str, &id)?;
 
                 results.push(crate::task::intake::IntakeReceipt {
                     id,
@@ -576,5 +584,22 @@ impl crate::traits::IntakeStore for LadybugStore {
         )
         .await
         .map_err(|e| format!("Failed to resolve candidate: {}", e))
+    }
+}
+
+pub(super) fn parse_detected_intents(
+    detected_intents_str: &str,
+    receipt_id: &str,
+) -> anyhow::Result<Vec<crate::task::intake::DetectedIntent>> {
+    if detected_intents_str.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        serde_json::from_str(detected_intents_str).map_err(|e| {
+            anyhow::anyhow!(
+                "corrupt detected_intents JSON for intake receipt '{}': {}",
+                receipt_id,
+                e
+            )
+        })
     }
 }

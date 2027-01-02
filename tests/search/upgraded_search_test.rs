@@ -1,11 +1,13 @@
+#[allow(dead_code)]
 #[path = "../../src/task/routing.rs"]
 mod routing;
+#[allow(dead_code)]
 #[path = "../../src/search.rs"]
 mod search;
 
 use search::{
-    append_search_contract_line, passes_filters, SearchFilters, SearchMemoryContract,
-    INCLUDE_RELATED_DEPRECATION_WARNING,
+    INCLUDE_RELATED_DEPRECATION_WARNING, SearchFilters, SearchMemoryContract,
+    append_search_contract_line, passes_filters,
 };
 use serde_json::json;
 use std::fs;
@@ -45,18 +47,21 @@ fn mode_and_search_errors_carry_additive_search_contract() {
         "ERROR [MODE]: unknown search mode 'bogus'. Use 'hybrid' (default), 'vector', 'lexical', or 'lexical-inhouse'.",
         "Failed to search database.",
     ] {
-        let out = append_search_contract_line(
-            error.to_string(),
-            &json!({ "mode": "lexical" }),
-            vec![],
-        );
+        let out =
+            append_search_contract_line(error.to_string(), &json!({ "mode": "lexical" }), vec![]);
         assert!(
             out.starts_with(&format!("{error}\n\nsearch_contract: ")),
             "error text must stay byte-identical: {out}"
         );
-        let line = out.split("search_contract: ").nth(1).expect("contract line");
+        let line = out
+            .split("search_contract: ")
+            .nth(1)
+            .expect("contract line");
         let contract: serde_json::Value = serde_json::from_str(line).expect("contract JSON");
-        assert_eq!(contract["mode"], "lexical", "explicit mode preserved: {contract}");
+        assert_eq!(
+            contract["mode"], "lexical",
+            "explicit mode preserved: {contract}"
+        );
         assert_eq!(contract["graph_expanded_ids"], json!([]));
     }
 }
@@ -236,7 +241,7 @@ fn line_has_token(line: &str, token: &str) -> bool {
     line.match_indices(token).any(|(i, _)| {
         let before = line[..i].chars().last();
         let after = line[i + token.len()..].chars().next();
-        let boundary = |c: Option<char>| c.map_or(true, |c| !c.is_alphanumeric() && c != '_');
+        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
         boundary(before) && boundary(after)
     })
 }

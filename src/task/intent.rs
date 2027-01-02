@@ -93,10 +93,10 @@ pub fn detect_task_intents(text: &str) -> Vec<TaskIntentSignal> {
         let clause_start = text[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
         // also consider sentence boundary ". "
         let mut start = clause_start;
-        if let Some(pos) = text[..idx].rfind(". ") {
-            if pos + 2 > start {
-                start = pos + 2;
-            }
+        if let Some(pos) = text[..idx].rfind(". ")
+            && pos + 2 > start
+        {
+            start = pos + 2;
         }
         let clause_prefix = text[start..idx].trim_start().to_lowercase();
         let negated = NEGATION_PREFIXES
@@ -286,10 +286,10 @@ impl<'a> RulingClauseScan<'a> {
                 .expect("pos is inside the text");
             self.pos += c.len_utf8();
             if c.is_whitespace() {
-                if let Some(start) = self.word_start.take() {
-                    if self.trimmed_word().is_some_and(is_ruling_negation) {
-                        self.last_negation_start = Some(start);
-                    }
+                if let Some(start) = self.word_start.take()
+                    && self.trimmed_word().is_some_and(is_ruling_negation)
+                {
+                    self.last_negation_start = Some(start);
                 }
                 self.word_first_kept = None;
             } else {

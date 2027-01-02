@@ -197,53 +197,55 @@ impl ActionTypeDefinition {
                         .to_string(),
                 });
             }
-            if let Some(min) = spec.min {
-                if !min.is_finite() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.bounds"),
-                        why: "min bound must be finite".to_string(),
-                    });
-                }
+            if let Some(min) = spec.min
+                && !min.is_finite()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.bounds"),
+                    why: "min bound must be finite".to_string(),
+                });
             }
-            if let Some(max) = spec.max {
-                if !max.is_finite() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.bounds"),
-                        why: "max bound must be finite".to_string(),
-                    });
-                }
+            if let Some(max) = spec.max
+                && !max.is_finite()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.bounds"),
+                    why: "max bound must be finite".to_string(),
+                });
             }
-            if let (Some(min), Some(max)) = (spec.min, spec.max) {
-                if min.is_finite() && max.is_finite() && min > max {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.bounds"),
-                        why: "min bound must be <= max bound".to_string(),
-                    });
-                }
+            if let (Some(min), Some(max)) = (spec.min, spec.max)
+                && min.is_finite()
+                && max.is_finite()
+                && min > max
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.bounds"),
+                    why: "min bound must be <= max bound".to_string(),
+                });
             }
-            if let Some(vals) = &spec.in_values {
-                if vals.is_empty() || vals.iter().any(|v| v.is_empty()) {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.in_values"),
-                        why: "in_values must be non-empty with non-empty strings".to_string(),
-                    });
-                }
+            if let Some(vals) = &spec.in_values
+                && (vals.is_empty() || vals.iter().any(|v| v.is_empty()))
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.in_values"),
+                    why: "in_values must be non-empty with non-empty strings".to_string(),
+                });
             }
-            if let Some(tmt) = &spec.target_memory_type {
-                if tmt.trim().is_empty() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.target_memory_type"),
-                        why: "target_memory_type must be non-empty when set".to_string(),
-                    });
-                }
+            if let Some(tmt) = &spec.target_memory_type
+                && tmt.trim().is_empty()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.target_memory_type"),
+                    why: "target_memory_type must be non-empty when set".to_string(),
+                });
             }
-            if let Some(tsi) = &spec.target_schema_id {
-                if tsi.trim().is_empty() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.target_schema_id"),
-                        why: "target_schema_id must be non-empty when set".to_string(),
-                    });
-                }
+            if let Some(tsi) = &spec.target_schema_id
+                && tsi.trim().is_empty()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.target_schema_id"),
+                    why: "target_schema_id must be non-empty when set".to_string(),
+                });
             }
         }
 
@@ -988,10 +990,9 @@ async fn resolve_namespace_target_row_with_staged(
         .get(namespace, raw_id)
         .await
         .map_err(|e| ActionError::Storage(e.to_string()))?
+        && is_active_payload(&payload, now_ts)
     {
-        if is_active_payload(&payload, now_ts) {
-            return Ok(Some((raw_id.to_string(), payload)));
-        }
+        return Ok(Some((raw_id.to_string(), payload)));
     }
 
     if is_twin_lookup {
@@ -1100,22 +1101,20 @@ pub async fn evaluate_action(
             message: "authenticated principal is required".to_string(),
         });
     }
-    if invocation.security.authenticated_principal != "admin" {
-        if let Some(req) = invocation
+    if invocation.security.authenticated_principal != "admin"
+        && let Some(req) = invocation
             .security
             .requested_principal
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            if req != invocation.security.authenticated_principal {
-                submission_failures.push(ActionSubmissionFailure {
-                    code: "unauthorized_principal".to_string(),
-                    target: "principal".to_string(),
-                    message: "non-admin caller cannot impersonate another principal".to_string(),
-                });
-            }
-        }
+        && req != invocation.security.authenticated_principal
+    {
+        submission_failures.push(ActionSubmissionFailure {
+            code: "unauthorized_principal".to_string(),
+            target: "principal".to_string(),
+            message: "non-admin caller cannot impersonate another principal".to_string(),
+        });
     }
 
     // 1. Reject unknown parameters without echoing caller-supplied values.
@@ -1173,25 +1172,25 @@ pub async fn evaluate_action(
                         });
                         continue;
                     };
-                    if let Some(min) = spec.min {
-                        if f < min {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is below minimum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(min) = spec.min
+                        && f < min
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is below minimum bound"),
+                        });
+                        continue;
                     }
-                    if let Some(max) = spec.max {
-                        if f > max {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is above maximum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(max) = spec.max
+                        && f > max
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is above maximum bound"),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::json!(f));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -1223,25 +1222,25 @@ pub async fn evaluate_action(
                         });
                         continue;
                     };
-                    if let Some(min) = spec.min {
-                        if (i as f64) < min {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is below minimum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(min) = spec.min
+                        && (i as f64) < min
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is below minimum bound"),
+                        });
+                        continue;
                     }
-                    if let Some(max) = spec.max {
-                        if (i as f64) > max {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is above maximum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(max) = spec.max
+                        && (i as f64) > max
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is above maximum bound"),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::json!(i));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -1258,17 +1257,17 @@ pub async fn evaluate_action(
             },
             "string" => match raw_val {
                 serde_json::Value::String(s) => {
-                    if let Some(allowed) = &spec.in_values {
-                        if !allowed.contains(s) {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "invalid_enum_value".to_string(),
-                                target: name.clone(),
-                                message: format!(
-                                    "parameter '{name}' is not in the allowed enum values"
-                                ),
-                            });
-                            continue;
-                        }
+                    if let Some(allowed) = &spec.in_values
+                        && !allowed.contains(s)
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "invalid_enum_value".to_string(),
+                            target: name.clone(),
+                            message: format!(
+                                "parameter '{name}' is not in the allowed enum values"
+                            ),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::Value::String(s.clone()));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -1303,17 +1302,17 @@ pub async fn evaluate_action(
             },
             "memory_id" | "twin_id" => match raw_val {
                 serde_json::Value::String(raw_id) if !raw_id.trim().is_empty() => {
-                    if let Some(allowed) = &spec.in_values {
-                        if !allowed.contains(raw_id) {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "invalid_enum_value".to_string(),
-                                target: name.clone(),
-                                message: format!(
-                                    "parameter '{name}' is not in the allowed enum values"
-                                ),
-                            });
-                            continue;
-                        }
+                    if let Some(allowed) = &spec.in_values
+                        && !allowed.contains(raw_id)
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "invalid_enum_value".to_string(),
+                            target: name.clone(),
+                            message: format!(
+                                "parameter '{name}' is not in the allowed enum values"
+                            ),
+                        });
+                        continue;
                     }
                     let is_twin_lookup = spec.param_type == "twin_id"
                         || spec.target_memory_type.as_deref() == Some("digital_twin");
@@ -1345,10 +1344,10 @@ pub async fn evaluate_action(
                                 None
                             });
                     let mut type_ok = true;
-                    if let Some(exp) = expected_type {
-                        if row_payload.memory_type != exp {
-                            type_ok = false;
-                        }
+                    if let Some(exp) = expected_type
+                        && row_payload.memory_type != exp
+                    {
+                        type_ok = false;
                     }
                     for effect in &definition.effects {
                         match effect {
@@ -1466,36 +1465,45 @@ pub async fn evaluate_action(
     // For targetless actions (or when the action_type definition row carries an explicit visible_to ACL),
     // verify the caller satisfies required_role on the action_type definition row itself.
     let now_ts = chrono::Utc::now().timestamp();
-    if let Ok(action_rows) = store
+    let action_rows = store
         .list(&invocation.namespace, None, Some("action_type"))
         .await
-    {
-        if let Some(def_row) = action_rows.into_iter().rev().find(|r| {
-            is_active_payload(&r.payload, now_ts)
-                && ActionTypeDefinition::from_payload(&r.payload)
-                    .map(|d| d.slug == definition.slug)
-                    .unwrap_or(false)
-        }) {
-            let has_explicit_acl =
-                !crate::rebac::extract_acl_with_roles(&def_row.payload.metadata).is_empty();
-            if (targets.is_empty() || has_explicit_acl)
-                && !crate::rebac::can_execute_action_on_row(
-                    &effective_principal,
-                    &def_row.payload.user_id,
-                    &definition.required_role,
-                    &def_row.payload.metadata,
-                )
-            {
-                submission_failures.push(ActionSubmissionFailure {
-                    code: "rebac_denied".to_string(),
-                    target: definition.slug.clone(),
-                    message: format!(
-                        "principal lacks required role '{}' for action '{}'",
-                        definition.required_role, definition.slug
-                    ),
-                });
-            }
+        .map_err(|e| ActionError::Storage(e.to_string()))?;
+    let def_row = action_rows.into_iter().rev().find(|r| {
+        is_active_payload(&r.payload, now_ts)
+            && ActionTypeDefinition::from_payload(&r.payload)
+                .map(|d| d.slug == definition.slug)
+                .unwrap_or(false)
+    });
+    if let Some(def_row) = def_row {
+        let has_explicit_acl =
+            !crate::rebac::extract_acl_with_roles(&def_row.payload.metadata).is_empty();
+        if (targets.is_empty() || has_explicit_acl)
+            && !crate::rebac::can_execute_action_on_row(
+                &effective_principal,
+                &def_row.payload.user_id,
+                &definition.required_role,
+                &def_row.payload.metadata,
+            )
+        {
+            submission_failures.push(ActionSubmissionFailure {
+                code: "rebac_denied".to_string(),
+                target: definition.slug.clone(),
+                message: format!(
+                    "principal lacks required role '{}' for action '{}'",
+                    definition.required_role, definition.slug
+                ),
+            });
         }
+    } else if targets.is_empty() {
+        submission_failures.push(ActionSubmissionFailure {
+            code: "action_type_inactive".to_string(),
+            target: definition.slug.clone(),
+            message: format!(
+                "active action_type definition row for '{}' is required for targetless action authorization",
+                definition.slug
+            ),
+        });
     }
 
     // 2. Evaluate submission_criteria (SPARQL ASK + TwinVarPrecondition)
@@ -1569,29 +1577,29 @@ pub async fn evaluate_action(
                     });
                     continue;
                 };
-                if let Some(lo) = min {
-                    if val < *lo {
-                        submission_failures.push(ActionSubmissionFailure {
-                            code: "twin_precondition_failed".to_string(),
-                            target: target_label,
-                            message: format!(
-                                "twin variable '{variable}' on '{twin_param}' is below min bound"
-                            ),
-                        });
-                        continue;
-                    }
+                if let Some(lo) = min
+                    && val < *lo
+                {
+                    submission_failures.push(ActionSubmissionFailure {
+                        code: "twin_precondition_failed".to_string(),
+                        target: target_label,
+                        message: format!(
+                            "twin variable '{variable}' on '{twin_param}' is below min bound"
+                        ),
+                    });
+                    continue;
                 }
-                if let Some(hi) = max {
-                    if val > *hi {
-                        submission_failures.push(ActionSubmissionFailure {
-                            code: "twin_precondition_failed".to_string(),
-                            target: target_label,
-                            message: format!(
-                                "twin variable '{variable}' on '{twin_param}' is above max bound"
-                            ),
-                        });
-                        continue;
-                    }
+                if let Some(hi) = max
+                    && val > *hi
+                {
+                    submission_failures.push(ActionSubmissionFailure {
+                        code: "twin_precondition_failed".to_string(),
+                        target: target_label,
+                        message: format!(
+                            "twin variable '{variable}' on '{twin_param}' is above max bound"
+                        ),
+                    });
+                    continue;
                 }
             }
         }
@@ -1746,27 +1754,28 @@ fn render_template_value_inner(
 ) -> Result<serde_json::Value, ActionSubmissionFailure> {
     match template {
         serde_json::Value::String(s) => {
-            if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
-                if !inner.contains("{{") && !inner.contains("}}") {
-                    if !is_valid_placeholder_ident(inner) {
-                        return Err(ActionSubmissionFailure {
-                            code: "invalid_template_placeholder".to_string(),
-                            target: "template".to_string(),
-                            message: "template placeholder must be a bare parameter identifier"
-                                .to_string(),
-                        });
-                    }
-                    let Some(bound) = params.get(inner) else {
-                        return Err(ActionSubmissionFailure {
-                            code: "unbound_template_parameter".to_string(),
-                            target: inner.to_string(),
-                            message: format!("unbound template parameter '{inner}'"),
-                        });
-                    };
-                    // Validate scalar & finite before returning exact JSON type
-                    let _ = scalar_value_to_string(inner, bound)?;
-                    return Ok(bound.clone());
+            if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}"))
+                && !inner.contains("{{")
+                && !inner.contains("}}")
+            {
+                if !is_valid_placeholder_ident(inner) {
+                    return Err(ActionSubmissionFailure {
+                        code: "invalid_template_placeholder".to_string(),
+                        target: "template".to_string(),
+                        message: "template placeholder must be a bare parameter identifier"
+                            .to_string(),
+                    });
                 }
+                let Some(bound) = params.get(inner) else {
+                    return Err(ActionSubmissionFailure {
+                        code: "unbound_template_parameter".to_string(),
+                        target: inner.to_string(),
+                        message: format!("unbound template parameter '{inner}'"),
+                    });
+                };
+                // Validate scalar & finite before returning exact JSON type
+                let _ = scalar_value_to_string(inner, bound)?;
+                return Ok(bound.clone());
             }
             Ok(serde_json::Value::String(render_template_string(
                 s, params,
@@ -2236,7 +2245,14 @@ pub async fn stage_action(
                         *merge,
                         Some(&source_tag),
                         now_ts,
-                    );
+                    )
+                    .map_err(|e| {
+                        ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
+                            code: "twin_mutation_invalid".to_string(),
+                            target: effect_target.clone(),
+                            message: e.to_string(),
+                        }])
+                    })?;
 
                 let hash_suffix = &deterministic_effect_hash(
                     &eval.namespace,
@@ -2952,11 +2968,10 @@ pub async fn apply_action(
         }
         if let Some(definition) = ont.action_types.get(&invocation.slug) {
             for effect in &definition.effects {
-                if let ActionEffectTemplate::TransitionTask { target_param, .. } = effect {
-                    if let Some(serde_json::Value::String(id)) = invocation.params.get(target_param)
-                    {
-                        task_ids.insert(id.clone());
-                    }
+                if let ActionEffectTemplate::TransitionTask { target_param, .. } = effect
+                    && let Some(serde_json::Value::String(id)) = invocation.params.get(target_param)
+                {
+                    task_ids.insert(id.clone());
                 }
             }
         }
@@ -4439,6 +4454,72 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
+    #[tokio::test]
+    async fn targetless_action_missing_active_action_type_row_is_rejected_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::ladybug::LadybugStore::new(dir.path().join("db"), 4).unwrap();
+        let ns = "act-targetless";
+        store.init(ns).await.unwrap();
+
+        let payload = MemoryPayload {
+            content: "Action: noop-targetless".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "action_type".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "action_type": {
+                    "slug": "noop-targetless",
+                    "title": "Noop",
+                    "description": "targetless",
+                    "required_role": "editor",
+                    "parameters": { "reason": { "param_type": "string", "required": true } },
+                    "submission_criteria": [],
+                    "effects": [{
+                        "op": "upsert_memory",
+                        "memory_type": "fact",
+                        "content_template": "ok {{reason}}",
+                        "metadata_template": {}
+                    }]
+                }
+            }),
+        };
+        // Insert active row and refresh so ontology knows the action type.
+        store
+            .upsert(ns, "act-noop", vec![0.1; 4], payload.clone())
+            .await
+            .unwrap();
+        store.refresh_ontology(ns).await;
+        // Remove the active action_type row (overwrite as non-action_type) without refreshing ontology cache.
+        let mut gone = payload;
+        gone.memory_type = "fact".to_string();
+        gone.metadata = json!({});
+        store
+            .upsert(ns, "act-noop", vec![0.1; 4], gone)
+            .await
+            .unwrap();
+
+        let mut p = BTreeMap::new();
+        p.insert("reason".to_string(), json!("hi"));
+        let invocation = ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "noop-targetless".to_string(),
+            params: p,
+            security: ActionSecurityContext {
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+                session_id: None,
+            },
+        };
+        let eval = evaluate_action(&store, &invocation).await.unwrap();
+        assert!(
+            eval.submission_failures
+                .iter()
+                .any(|f| f.code == "action_type_inactive")
+        );
+    }
+
     #[test]
     fn action_type_serde_round_trip_preserves_all_five_effects() {
         let mut params = BTreeMap::new();
@@ -5375,73 +5456,85 @@ mod tests {
         let cfg = crate::rdf::sparql::SparqlConfig::default();
 
         // 1. Malformed syntax
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { ??? }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { ??? }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 2. SELECT instead of ASK
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "SELECT ?s WHERE { ?s ?p ?o }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "SELECT ?s WHERE { ?s ?p ?o }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 3. SERVICE clause
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { SERVICE <https://example.com/sparql> { ?s ?p ?o } }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { SERVICE <https://example.com/sparql> { ?s ?p ?o } }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 4. UPDATE statement
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 5. Timeout (0ms budget)
         let timeout_cfg = crate::rdf::sparql::SparqlConfig {
             timeout_ms: 0,
             ..cfg.clone()
         };
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { ?s ?p ?o }",
-            &[],
-            timeout_cfg
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { ?s ?p ?o }",
+                &[],
+                timeout_cfg
+            )
+            .await
+            .is_err()
+        );
         // 6. Large algebra (max_algebra_nodes = 0)
         let small_algebra_cfg = crate::rdf::sparql::SparqlConfig {
             max_algebra_nodes: 0,
             ..cfg
         };
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { ?s ?p ?o }",
-            &[],
-            small_algebra_cfg
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { ?s ?p ?o }",
+                &[],
+                small_algebra_cfg
+            )
+            .await
+            .is_err()
+        );
 
         let after_count = store.list("ns-ask", None, None).await.unwrap().len();
         assert_eq!(before_count, after_count, "row count must remain unchanged");
@@ -7020,10 +7113,12 @@ mod tests {
         assert_eq!(receipt_row.memory_type, "action_receipt");
         assert_eq!(receipt_row.metadata["eligibility"], json!("private"));
 
-        assert!(store
-            .has_edge("ns-batch-commit", "rule-1", "GOVERNS", "fact-1")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .has_edge("ns-batch-commit", "rule-1", "GOVERNS", "fact-1")
+                .await
+                .unwrap()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7160,17 +7255,21 @@ mod tests {
             rule1.metadata.get("valid_to").is_none(),
             "rule-1 must remain active after rollback"
         );
-        assert!(store
-            .get("ns-batch-rb", &stage.receipt_id)
-            .await
-            .unwrap()
-            .is_none());
-        for created_id in &stage.receipt.created_ids {
-            assert!(store
-                .get("ns-batch-rb", created_id)
+        assert!(
+            store
+                .get("ns-batch-rb", &stage.receipt_id)
                 .await
                 .unwrap()
-                .is_none());
+                .is_none()
+        );
+        for created_id in &stage.receipt.created_ids {
+            assert!(
+                store
+                    .get("ns-batch-rb", created_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -7305,11 +7404,13 @@ mod tests {
             "expected ConflictWithNewerVersion on stale head, got {:?}",
             res
         );
-        assert!(store
-            .get("ns-batch-cas", &stage.receipt_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get("ns-batch-cas", &stage.receipt_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7381,10 +7482,12 @@ mod tests {
 
         // 1. Failed commit must not populate lexical index
         store.set_action_batch_fail_after_writes(Some(1));
-        assert!(store
-            .commit_action_batch("ns-batch-idx", stage.write_set.clone())
-            .await
-            .is_err());
+        assert!(
+            store
+                .commit_action_batch("ns-batch-idx", stage.write_set.clone())
+                .await
+                .is_err()
+        );
         store.set_action_batch_fail_after_writes(None);
 
         let hits_after_abort = store
@@ -7734,15 +7837,17 @@ mod tests {
 
             let created_upsert_id =
                 deterministic_upsert_id("ns-all-five", "all-five-op", &params, 2);
-            assert!(store
-                .has_edge(
-                    "ns-all-five",
-                    "edge-anchor-rule",
-                    "GOVERNS",
-                    "fact-fresh-edge"
-                )
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .has_edge(
+                        "ns-all-five",
+                        "edge-anchor-rule",
+                        "GOVERNS",
+                        "fact-fresh-edge"
+                    )
+                    .await
+                    .unwrap()
+            );
             let (_, task_after_apply) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
             assert_eq!(
                 task_after_apply.metadata["task"]["status"],
@@ -7875,24 +7980,28 @@ mod tests {
                     restored_upsert_row.metadata["tag"],
                     pre_replaced_upsert.metadata["tag"]
                 );
-                assert!(store
-                    .has_edge(
-                        "ns-all-five",
-                        "edge-anchor-rule",
-                        "GOVERNS",
-                        "fact-existing-edge"
-                    )
-                    .await
-                    .unwrap());
-                assert!(!store
-                    .has_edge(
-                        "ns-all-five",
-                        "edge-anchor-rule",
-                        "GOVERNS",
-                        "fact-fresh-edge"
-                    )
-                    .await
-                    .unwrap());
+                assert!(
+                    store
+                        .has_edge(
+                            "ns-all-five",
+                            "edge-anchor-rule",
+                            "GOVERNS",
+                            "fact-existing-edge"
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .has_edge(
+                            "ns-all-five",
+                            "edge-anchor-rule",
+                            "GOVERNS",
+                            "fact-fresh-edge"
+                        )
+                        .await
+                        .unwrap()
+                );
                 let _ = std::fs::remove_dir_all(&tmp);
                 continue;
             }
@@ -9626,9 +9735,9 @@ mod tests {
             .await
             .unwrap()
             .expect("r3 receipt row");
-        if let Some(meta_obj) = r3_payload.metadata["action_receipt"]["row_deltas"][0]
-            ["after_payload"]["metadata"]
-            .as_object_mut()
+        if let Some(meta_obj) =
+            r3_payload.metadata["action_receipt"]["row_deltas"][0]["after_payload"]["metadata"]
+                .as_object_mut()
         {
             meta_obj.remove("facets");
             meta_obj.insert(
@@ -9937,8 +10046,8 @@ mod tests {
             .await
             .unwrap()
             .expect("receipt row");
-        let after_metadata = &mut receipt_payload.metadata["action_receipt"]["row_deltas"][0]
-            ["after_payload"]["metadata"];
+        let after_metadata = &mut receipt_payload.metadata["action_receipt"]["row_deltas"][0]["after_payload"]
+            ["metadata"];
         after_metadata["topology"] = raw_topology;
         if let Some(obj) = after_metadata.as_object_mut() {
             obj.remove("facets");

@@ -1,3 +1,11 @@
+use super::LadybugStore;
+use super::MemoriesForFileRequest;
+use super::OntologyStore;
+use super::QUARANTINE_NAMESPACE;
+use super::RelatedRequest;
+use super::RowResult;
+use super::TaskStore;
+use super::TaskSummaryRow;
 use super::active_generation_of_source;
 use super::active_generations_of;
 use super::escape_ladybug_string;
@@ -7,14 +15,6 @@ use super::is_registry_row;
 use super::is_retired_at;
 use super::parse_metadata_or_warn;
 use super::rows_by_id;
-use super::LadybugStore;
-use super::MemoriesForFileRequest;
-use super::OntologyStore;
-use super::RelatedRequest;
-use super::RowResult;
-use super::TaskStore;
-use super::TaskSummaryRow;
-use super::QUARANTINE_NAMESPACE;
 use crate::traits::{GraphRead, VectorStore};
 use crate::traits::{MemoryHit, MemoryPayload};
 use anyhow::Result;
@@ -29,7 +29,7 @@ use std::collections::HashSet;
 /// always reachable.
 pub(super) fn is_active_id(id: &str, active_gens: &std::collections::HashSet<u64>) -> bool {
     match crate::parser::ingest::split_scoped_id(id) {
-        Some((_, gen, _)) => active_gens.contains(&gen),
+        Some((_, generation_no, _)) => active_gens.contains(&generation_no),
         None => true,
     }
 }
@@ -867,12 +867,11 @@ impl LadybugStore {
                         if let Some(by) = metadata
                             .get("superseded_by")
                             .and_then(|v| v.as_str())
-                        {
-                            if !by.is_empty()
+    && !by.is_empty()
                                 && !crate::registry::is_registry_row(&metadata)
                                 && is_active_id(by, &active_gens)
-                                && !seen.contains(by)
-                            {
+                                && !seen.contains(by) {
+
                                 let safe_by = escape_ladybug_string(by);
                                 let target_q = format!(
                                     "MATCH (t:Memory) WHERE t.id = '{safe_by}' AND t.namespace = '{safe_ns}' RETURN t.id, t.content, t.memory_type, t.metadata LIMIT 1"
@@ -923,7 +922,6 @@ impl LadybugStore {
                                     }
                                 }
                             }
-                        }
                     }
                 }
 

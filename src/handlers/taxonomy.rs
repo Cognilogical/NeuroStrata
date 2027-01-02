@@ -5,10 +5,10 @@ use crate::events::{
     MemorySubscriber, RecursionToken, SubscriberContext, ThalamicBus, ThalamicPulse,
 };
 use crate::rdf::action::ActionSecurityContext;
-use crate::rdf::taxonomy::{execute_taxonomy, TaxonomyRequest};
+use crate::rdf::taxonomy::{TaxonomyRequest, execute_taxonomy};
 use crate::store::ladybug::LadybugStore;
 use crate::traits::{Embedder, VectorStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -95,7 +95,12 @@ pub async fn tee_taxonomy_pulse_to_project_outbox(
         namespace,
         ts: chrono::Utc::now().timestamp(),
     };
-    let _ = sub.handle(pulse, &RecursionToken::root(), &ctx).await;
+    if let Err(e) = sub.handle(pulse, &RecursionToken::root(), &ctx).await {
+        tracing::warn!(
+            namespace = %namespace,
+            "tee_taxonomy_pulse_to_project_outbox failed to enqueue mesh pulse: {e}"
+        );
+    }
 }
 
 /// Dispatch a `neurostrata_taxonomy` request with the runtime-authenticated principal and optional `ThalamicBus`.
@@ -331,24 +336,30 @@ mod tests {
         for _ in 0..(MAX_TAXONOMY_NESTING_DEPTH + 1) {
             deep = json!([deep]);
         }
-        assert!(validated_taxonomy_arguments(&json!({
-            "operation": "briefing",
-            "query": deep,
-        }))
-        .is_err());
+        assert!(
+            validated_taxonomy_arguments(&json!({
+                "operation": "briefing",
+                "query": deep,
+            }))
+            .is_err()
+        );
 
-        assert!(validated_taxonomy_arguments(&json!({
-            "operation": "briefing",
-            "query": "x".repeat(MAX_TAXONOMY_STRING_CHARS + 1),
-        }))
-        .is_err());
+        assert!(
+            validated_taxonomy_arguments(&json!({
+                "operation": "briefing",
+                "query": "x".repeat(MAX_TAXONOMY_STRING_CHARS + 1),
+            }))
+            .is_err()
+        );
 
         let too_many: Vec<String> = (0..MAX_TAXONOMY_ITEMS + 1).map(|i| i.to_string()).collect();
-        assert!(validated_taxonomy_arguments(&json!({
-            "operation": "gaps",
-            "slugs": too_many,
-        }))
-        .is_err());
+        assert!(
+            validated_taxonomy_arguments(&json!({
+                "operation": "gaps",
+                "slugs": too_many,
+            }))
+            .is_err()
+        );
 
         assert!(validated_taxonomy_arguments(&json!("not an object")).is_err());
     }

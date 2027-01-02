@@ -26,8 +26,8 @@ pub(in crate::store::ladybug::tests) fn seed(path: &Path, ddl: &str, statements:
 
 pub(in crate::store::ladybug::tests) fn memory_ddl(primary_key: &str) -> String {
     format!(
-            "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, PRIMARY KEY({primary_key}))"
-        )
+        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, PRIMARY KEY({primary_key}))"
+    )
 }
 
 pub(in crate::store::ladybug::tests) fn rel_table_ddl() -> &'static str {
@@ -56,13 +56,13 @@ pub(in crate::store::ladybug::tests) fn insert_row_with_location(
         .map(|ns| format!(", namespace: '{}'", escape_ladybug_string(ns)))
         .unwrap_or_default();
     format!(
-            "CREATE (:Memory {{id: '{}'{namespace}, content: 'content-{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(id),
-            escape_ladybug_string(location),
-            escape_ladybug_string(metadata),
-            escape_ladybug_string(id),
-        )
+        "CREATE (:Memory {{id: '{}'{namespace}, content: 'content-{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(id),
+        escape_ladybug_string(location),
+        escape_ladybug_string(metadata),
+        escape_ladybug_string(id),
+    )
 }
 
 pub(in crate::store::ladybug::tests) fn insert_row(
@@ -85,11 +85,11 @@ pub(in crate::store::ladybug::tests) async fn seed_legacy_row(
     // older binary left it: no embedding or name column, and the id stays
     // unqualified inside its namespace.
     let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'content-{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(id),
-        );
+        "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'content-{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(id),
+    );
     store
         .with_conn(move |conn| {
             conn.query(&query)?;

@@ -78,7 +78,7 @@ Detection: on plugin load and before first bridge call, run `node --version` (or
 If Node missing/too-old:
 
 - emit explicit actionable message: `NeuroStrata Hermes plugin requires Node.js runtime (node not found in PATH). Install Node.js and restart Hermes.` (or version-specific variant).
-- **Guard-path (`pre_tool_call` mutating / policy-relevant):** fail-closed in strict mode with same message (no black hole). In non-strict mode, allow with loud warning (configurable; default strict).
+- **Guard-path (`pre_tool_call` mutating / policy-relevant):** fail-closed in strict mode with same message (no black hole). In non-strict mode, allow with loud warning (configurable; default non-strict).
 - **Non-guard paths (recall/lifecycle/telemetry/working-set):** fail-soft, one-time visible warning per session/process, no hang.
 - Never silently swallow missing-node errors. `ENOENT` at spawn is treated as runtime-unavailable.
 
@@ -150,7 +150,7 @@ No Python product dependency introduced; Python tests run only where Python avai
 ## 10. Risks / Mitigations
 
 - **Nous hook signature drift:** confirm against live `VALID_HOOKS`/docs during implementation; feature-detect, version-pin notes.
-- **Node missing on host:** explicit detection/message; fail-closed for guard.
+- **Node missing on host:** explicit detection/message; the guard fails closed only with `strictMode: true`, and warns otherwise.
 - **Bridge overhead:** stateless per-hook spawn acceptable for v1; sidecar only if measured need.
 - **Hook-channel limits:** some context injection may be constrained; degrade per capability matrix.
 - **Name collision confusion:** docs explicitly say “Official Nous Hermes (hermesagent.com)”.

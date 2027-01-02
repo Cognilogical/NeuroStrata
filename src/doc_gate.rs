@@ -240,7 +240,12 @@ impl GateRev {
 
 /// The added lines of a watched file within `range` (from [`GateRev::range`])
 /// only; the whole file at `rev` when git cannot show that diff.
-fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev, range: Option<&str>) -> String {
+fn committed_added_lines(
+    root: &Path,
+    rel_path: &str,
+    at: &GateRev,
+    range: Option<&str>,
+) -> Result<String, String> {
     if let Some(range) = range {
         let source = rename_source(root, range, rel_path);
         // --text: a file git takes for binary still shows its added lines;
@@ -260,18 +265,29 @@ fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev, range: Optio
         args.extend(source.as_deref());
         args.push(rel_path);
         if let Some(out) = git_stdout(root, &args) {
-            return String::from_utf8_lossy(&out)
+            return Ok(String::from_utf8_lossy(&out)
                 .lines()
                 .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
                 .map(|l| &l[1..])
                 .collect::<Vec<_>>()
-                .join("\n");
+                .join("\n"));
         }
     }
     let spec = format!("{}:{}", at.rev, rel_path);
-    git_stdout(root, &["show", &spec])
-        .map(|out| String::from_utf8_lossy(&out).into_owned())
-        .unwrap_or_default()
+    if let Some(out) = git_stdout(root, &["show", &spec]) {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
+    }
+
+    match git_stdout(
+        root,
+        &["ls-tree", "--name-only", at.rev.as_str(), "--", rel_path],
+    ) {
+        Some(out) if String::from_utf8_lossy(&out).trim().is_empty() => Ok(String::new()),
+        _ => Err(format!(
+            "failed to read '{}' at {} for doc-gate added-lines inspection",
+            rel_path, at.rev
+        )),
+    }
 }
 
 fn watched_added_lines(root: &Path, rel_path: &str) -> String {
@@ -810,7 +826,18 @@ fn evaluate_docs(
                 .any(|wp| cp == wp || cp.starts_with(wp));
             if matches_watch {
                 let added = match at {
-                    Some(at) => committed_added_lines(root, cp, at, at_range.as_deref()),
+                    Some(at) => match committed_added_lines(root, cp, at, at_range.as_deref()) {
+                        Ok(s) => s,
+                        Err(detail) => {
+                            violations.push(DocViolation {
+                                rule_id: rule.id.clone(),
+                                kind: "docs_unreadable".to_string(),
+                                path: cp.clone(),
+                                detail,
+                            });
+                            continue;
+                        }
+                    },
                     None => watched_added_lines(root, cp),
                 };
                 for ident in extract_public_surface_identifiers(&added) {
@@ -972,7 +999,7 @@ mod tests {
     fn rejects_prohibited_competitor_filename() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let docs_dir = tmp_dir.path().join("docs");
-        std::fs::create_dir_all(&docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
         let bad_token_a = concat!("cog", "nee");
         let bad_token_b = concat!("oxi", "rs");
         let bad_name = format!("design-{}", bad_token_a);
@@ -1523,12 +1550,13 @@ mod tests {
         let module = head_sha(root);
         run_git(root, &["checkout", "-q", "-f", &base_branch]);
         let (copy, _) = committed_docs_copy(root, &module).unwrap().unwrap();
-        assert!(copy
-            .path()
-            .join("docs")
-            .join("vision")
-            .join("target_doc.md")
-            .is_dir());
+        assert!(
+            copy.path()
+                .join("docs")
+                .join("vision")
+                .join("target_doc.md")
+                .is_dir()
+        );
         let found = kinds(&module);
         assert!(
             found.contains(&"missing_target_doc".to_string()),
@@ -2377,6 +2405,42 @@ mod tests {
                 .iter()
                 .any(|v| v.kind == "maintainer_machine_path"),
             "tracked non-ASCII doc with machine path must be flagged: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn failing_committed_added_lines_read_emits_docs_unreadable_violation() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+
+        let at = GateRev {
+            rev: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+            branch: None,
+        };
+        let report = evaluate_docs(
+            root,
+            root,
+            Some(vec!["src/server.rs".to_string()]),
+            Some(&at),
+        );
+
+        assert!(
+            report.violations.iter().any(|v| {
+                v.kind == "docs_unreadable"
+                    && v.path == "src/server.rs"
+                    && v.detail.contains("failed to read 'src/server.rs' at")
+            }),
+            "expected docs_unreadable violation, got {:?}",
+            report.violations
+        );
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.kind == "undocumented_public_identifier"),
+            "must not emit undocumented_public_identifier when source is unreadable: {:?}",
             report.violations
         );
     }

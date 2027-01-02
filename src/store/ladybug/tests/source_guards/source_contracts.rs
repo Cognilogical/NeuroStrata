@@ -1,6 +1,6 @@
 use super::guard_tokens::{
-    guard_count_sequence, guard_find_sequence, guard_matching_brace_end, guard_tokens,
-    guard_tokens_contain, matching_brace_end_in_code, GuardTokKind,
+    GuardTokKind, guard_count_sequence, guard_find_sequence, guard_matching_brace_end,
+    guard_tokens, guard_tokens_contain, matching_brace_end_in_code,
 };
 use super::production_sources::{production_ladybug_negative_sources, production_ladybug_sources};
 use super::source_masking::mask_rust_literals_and_comments;
@@ -133,8 +133,8 @@ pub(in crate::store::ladybug::tests) fn check_wal_recovery_source_contract_with_
     let outside_open_count = total_open_count.saturating_sub(reported_inside_count);
     if inside_open_count != 1 || negative_inside_open_count > 1 || outside_open_count != 0 {
         return Err(format!(
-                "every production open must go through the arm table's shared opener, found {total_open_count} occurrence(s) ({reported_inside_count} inside open_in_mode, {outside_open_count} outside)"
-            ));
+            "every production open must go through the arm table's shared opener, found {total_open_count} occurrence(s) ({reported_inside_count} inside open_in_mode, {outside_open_count} outside)"
+        ));
     }
 
     // 2. Every arm is dispatched in the funnel, not merely listed.

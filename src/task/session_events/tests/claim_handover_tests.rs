@@ -650,3 +650,70 @@ async fn takeover_never_names_the_incoming_session_by_its_raw_id() {
         "{note}"
     );
 }
+
+#[tokio::test]
+async fn compact_report_extreme_occurred_at_does_not_panic_and_uses_receipt_time() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["occurred_at"] = json!("-9223372036854775808");
+    ev["excerpt"] = json!("handoff survives i64::MIN");
+    let reply = send(&f, "admin", ev, NOW).await;
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let task = task_of(&f.store, "t-1").await;
+    let expected_at = chrono::DateTime::from_timestamp(NOW, 0)
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let expected_note_stamp = format!("handoff (compact, {expected_at})");
+    assert!(
+        task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["note"].as_str().is_some_and(|n| {
+                n.contains("handoff survives i64::MIN") && n.contains(&expected_note_stamp)
+            })),
+        "expected receipt time {expected_at} in {task}"
+    );
+    assert_eq!(task["claim"]["seen_at"], json!(expected_at), "{task}");
+}
+
+#[tokio::test]
+async fn task_get_include_history_redacts_legacy_handover_note_while_preserving_stored_note() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-c", None), &f.root(), NOW).await;
+    let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+    let raw_note = "session ses-a replaced by ses-c (clear)";
+    task.payload.metadata["task"]["claim"]["history"] = json!([{
+        "holder": { "session_id": "ses-a", "agent_id": null },
+        "claimed_at": "2026-01-01T00:00:00Z",
+        "seen_at": "2026-01-01T00:00:00Z",
+        "ended": {
+            "reason": "handed_over",
+            "at": "2026-01-01T00:01:00Z",
+            "note": raw_note
+        }
+    }]);
+    save_task(&f.store, NS, "t-1", vector, task.payload)
+        .await
+        .unwrap();
+
+    let reply = crate::task::handle_task_get(
+        json!({ "namespace": NS, "id": "t-1", "include_history": true }),
+        f.store.clone(),
+    )
+    .await;
+    let parsed: Value = serde_json::from_str(&reply).expect("task_get json");
+    let claim_str = serde_json::to_string(&parsed["claim"]).unwrap();
+    assert!(
+        !claim_str.contains("ses-a") && !claim_str.contains("ses-c"),
+        "claim view must redact raw session ids: {claim_str}"
+    );
+    let stored = task_of(&f.store, "t-1").await;
+    assert_eq!(
+        stored["claim"]["history"][0]["ended"]["note"],
+        json!(raw_note),
+        "stored note must remain untouched"
+    );
+}

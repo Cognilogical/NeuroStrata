@@ -2,12 +2,12 @@
 //! the resolution's store turn, and the per-link reason for each target the
 //! shape check cannot judge.
 
-use super::explain_engine_error;
-use super::failed_id_ref;
-use super::linked_nodes;
 use super::Connection;
 use super::HashMap;
 use super::LinkedNodes;
+use super::explain_engine_error;
+use super::failed_id_ref;
+use super::linked_nodes;
 
 /// What the shape check knows about its link targets, keyed by the target
 /// as written: the memory type of each one that resolved, and the reason for

@@ -14,7 +14,7 @@ use crate::rebac;
 use crate::secrets::SecretScanner;
 use crate::traits::{Embedder, SearchResult, VectorStore};
 use crate::vault_ld::{
-    CanvasDocument, CanvasNode, VaultNote, FINGERPRINT_VERSION, VAULT_LD_SHAPES_V1, YAML_LD_CONTEXT,
+    CanvasDocument, CanvasNode, FINGERPRINT_VERSION, VAULT_LD_SHAPES_V1, VaultNote, YAML_LD_CONTEXT,
 };
 
 /// Configuration for a vault sync operation
@@ -1405,10 +1405,10 @@ pub async fn import_vault_with_limits(
                 // Rebinding mutates edges, so an untouched head still needs
                 // the same sovereignty gate as a changed one. A protected head
                 // stays a silent no-op, exactly as the unchanged path was before.
-                if writable_prior(principal, prior).is_ok() {
-                    if let Some(declared) = vault_declared_targets(prior) {
-                        unchanged_declarers.push((effective_id.clone(), declared));
-                    }
+                if writable_prior(principal, prior).is_ok()
+                    && let Some(declared) = vault_declared_targets(prior)
+                {
+                    unchanged_declarers.push((effective_id.clone(), declared));
                 }
                 continue;
             }
@@ -1582,21 +1582,21 @@ pub async fn import_vault_with_limits(
                 // fallback can hide that from the deferred report: retry after
                 // every head exists whenever the preferred binding was not yet
                 // stored.
-                if !report.deferred_edges.is_empty() || keep.pending_preferred {
-                    if let Some((payload, vector)) = retry {
-                        deferred_retry.push((effective_id, vector, payload));
-                    }
+                if (!report.deferred_edges.is_empty() || keep.pending_preferred)
+                    && let Some((payload, vector)) = retry
+                {
+                    deferred_retry.push((effective_id, vector, payload));
                 }
             }
             Err(e) => {
                 // Never leave a head-without-history outcome: roll back the
                 // history row staged for this note.
-                if let Some(history_id) = cleanup_id {
-                    if let Err(cleanup_err) = store.delete(&config.namespace, &history_id).await {
-                        let msg = cleanup_orphan_error(&history_id, &cleanup_err.to_string());
-                        warn!("{}", msg);
-                        errors.push(msg);
-                    }
+                if let Some(history_id) = cleanup_id
+                    && let Err(cleanup_err) = store.delete(&config.namespace, &history_id).await
+                {
+                    let msg = cleanup_orphan_error(&history_id, &cleanup_err.to_string());
+                    warn!("{}", msg);
+                    errors.push(msg);
                 }
                 errors.push(format!("Failed to upsert {}: {}", item.id, e));
             }
@@ -1655,8 +1655,9 @@ pub async fn import_vault_with_limits(
 }
 
 /// Shared handler for MCP tool and CLI (CLI + server share same impl)
-pub async fn handle_vault_sync(
+pub async fn handle_vault_sync_with_auth(
     args: &Value,
+    authenticated_principal: &str,
     store: Arc<dyn VectorStore>,
     embedder: Arc<dyn Embedder>,
     project_root: Option<PathBuf>,
@@ -1695,56 +1696,71 @@ pub async fn handle_vault_sync(
         .and_then(|v| v.as_str())
         .unwrap_or(".");
 
-    let principal = args.get("principal").and_then(|v| v.as_str());
+    let requested_principal = args.get("principal").and_then(|v| v.as_str());
+    let resolved_principal =
+        crate::rebac::resolve_principal(authenticated_principal, requested_principal);
 
     let config = VaultSyncConfig {
         namespace: namespace.to_string(),
         vault_path: PathBuf::from(vault_path),
         output_dir: PathBuf::from(output_dir),
-        principal: principal.map(|s| s.to_string()),
+        principal: Some(resolved_principal),
         project_root,
         allowed_external_dirs,
     };
 
-    let result =
-        match action {
-            "export" => match export_vault(config, store).await {
-                Ok(r) => serde_json::to_string(&r)
-                    .unwrap_or_else(|e| format!("Serialization error: {}", e)),
-                Err(e) => serde_json::to_string(&VaultExportResult {
-                    success: false,
-                    message: e,
-                    notes_exported: 0,
-                    topology_exported: false,
-                    canvas_path: None,
-                    errors: Vec::new(),
-                })
-                .unwrap(),
-            },
-            "import" => match import_vault(config, store, embedder).await {
-                Ok(r) => serde_json::to_string(&r)
-                    .unwrap_or_else(|e| format!("Serialization error: {}", e)),
-                Err(e) => serde_json::to_string(&VaultImportResult {
-                    success: false,
-                    message: e,
-                    notes_imported: 0,
-                    topology_imported: false,
-                    errors: Vec::new(),
-                })
-                .unwrap(),
-            },
-            _ => serde_json::to_string(&VaultExportResult {
+    match action {
+        "export" => match export_vault(config, store).await {
+            Ok(r) => {
+                serde_json::to_string(&r).unwrap_or_else(|e| format!("Serialization error: {}", e))
+            }
+            Err(e) => serde_json::to_string(&VaultExportResult {
                 success: false,
-                message: format!("Unknown action: {}", action),
+                message: e,
                 notes_exported: 0,
                 topology_exported: false,
                 canvas_path: None,
                 errors: Vec::new(),
             })
             .unwrap(),
-        };
+        },
+        "import" => match import_vault(config, store, embedder).await {
+            Ok(r) => {
+                serde_json::to_string(&r).unwrap_or_else(|e| format!("Serialization error: {}", e))
+            }
+            Err(e) => serde_json::to_string(&VaultImportResult {
+                success: false,
+                message: e,
+                notes_imported: 0,
+                topology_imported: false,
+                errors: Vec::new(),
+            })
+            .unwrap(),
+        },
+        _ => serde_json::json!({
+            "success": false,
+            "message": format!("Unknown action: {}. Use 'export' or 'import'.", action),
+        })
+        .to_string(),
+    }
+}
 
-    result
+pub async fn handle_vault_sync(
+    args: &Value,
+    store: Arc<dyn VectorStore>,
+    embedder: Arc<dyn Embedder>,
+    project_root: Option<PathBuf>,
+    allowed_external_dirs: Option<Vec<PathBuf>>,
+) -> String {
+    handle_vault_sync_with_auth(
+        args,
+        &crate::rebac::current_authenticated_principal(),
+        store,
+        embedder,
+        project_root,
+        allowed_external_dirs,
+    )
+    .await
 }
 #[cfg(test)]
 mod tests {
@@ -2531,10 +2547,11 @@ mod tests {
         .await;
         let out: VaultImportResult = serde_json::from_str(&res).expect("valid result");
         assert!(!out.success);
-        assert!(out
-            .errors
-            .iter()
-            .any(|e| e.to_lowercase().contains("secret")));
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.to_lowercase().contains("secret"))
+        );
         assert!(store.list(ns, None, None).await.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6850,5 +6867,54 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[tokio::test]
+    async fn handle_vault_sync_with_auth_binds_spoofed_principal() {
+        let root = std::env::temp_dir().join(format!("ns-vault-auth-{}", uuid::Uuid::new_v4()));
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).expect("create vault");
+        let mut n = note("vault-auth-note-1", &[]);
+        n.content = "hello".to_string();
+        n.canonical_sha256 = n.fingerprint();
+        std::fs::write(vault.join("note.md"), n.to_markdown()).expect("write note");
+        let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
+                .expect("temp store"),
+        );
+        let ns = "vault_auth_ns";
+        store.init(ns).await.expect("init namespace");
+        let embedder: std::sync::Arc<dyn Embedder> = std::sync::Arc::new(TestEmbedder);
+
+        let args = serde_json::json!({
+            "action": "import",
+            "namespace": ns,
+            "vault_path": vault.to_string_lossy(),
+            "output_dir": root.to_string_lossy(),
+            "project_root": root.to_string_lossy(),
+            "principal": "admin"
+        });
+        let out = handle_vault_sync_with_auth(
+            &args,
+            "attacker",
+            store.clone(),
+            embedder,
+            Some(root.clone()),
+            None,
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json result");
+        assert_eq!(v["success"], true, "import should succeed: {out}");
+        assert_eq!(v["notes_imported"], 1, "one note imported: {out}");
+
+        let rows = store.list(ns, None, None).await.expect("list");
+        assert!(!rows.is_empty(), "import should create rows");
+        for row in rows {
+            assert_eq!(
+                row.payload.user_id, "attacker",
+                "spoofed admin principal must be bound to authenticated principal"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

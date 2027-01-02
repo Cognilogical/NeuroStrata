@@ -211,15 +211,13 @@ impl AttentionFilter {
                     | "neurostrata_task_update"
                     | "neurostrata_task_create"
                     | "neurostrata_task_complete"
-            ) {
-                if let Some(tid) = arguments
-                    .get("id")
-                    .or_else(|| arguments.get("task_id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    ws.active_task_ids.insert(tid.to_string());
-                }
+            ) && let Some(tid) = arguments
+                .get("id")
+                .or_else(|| arguments.get("task_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                ws.active_task_ids.insert(tid.to_string());
             }
 
             if let Some(fp) = arguments
@@ -422,9 +420,11 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert!(drained[0].contains("[NeuroMesh Δ peer="));
         assert!(drained[0].contains("task-77"));
-        assert!(filter
-            .drain_notices_for_mcp_call(&serde_json::json!({ "namespace": "mesh-mcp-ns" }))
-            .is_empty());
+        assert!(
+            filter
+                .drain_notices_for_mcp_call(&serde_json::json!({ "namespace": "mesh-mcp-ns" }))
+                .is_empty()
+        );
 
         // When two explicit sessions share a namespace, a request with session_id="ses-B"
         // must NOT drain session_id="ses-A"'s targeted notices.

@@ -1,3 +1,25 @@
+use super::ActiveGenerations;
+use super::Connection;
+use super::EdgeSpec;
+use super::HYGIENE_EDGE_KEYS;
+use super::HashMap;
+use super::HashSet;
+use super::HygieneRow;
+use super::HygieneTarget;
+use super::HygieneWrite;
+use super::LadybugStore;
+use super::LinkTargets;
+use super::MemoryPayload;
+use super::PrefetchedView;
+use super::QUARANTINE_NAMESPACE;
+use super::READ_TURN_BUDGET;
+use super::Result;
+use super::RowResult;
+#[cfg(test)]
+use super::STAGING_TTL_SECS;
+use super::SearchResult;
+use super::Value;
+use super::VectorStore;
 use super::bare_id_of;
 use super::edge_specs;
 use super::escape_ladybug_string;
@@ -20,28 +42,6 @@ use super::resolved_link_types;
 use super::short_id_names_one;
 use super::split_scoped_id;
 use super::table_exists_checked;
-use super::ActiveGenerations;
-use super::Connection;
-use super::EdgeSpec;
-use super::HashMap;
-use super::HashSet;
-use super::HygieneRow;
-use super::HygieneTarget;
-use super::HygieneWrite;
-use super::LadybugStore;
-use super::LinkTargets;
-use super::MemoryPayload;
-use super::PrefetchedView;
-use super::Result;
-use super::RowResult;
-use super::SearchResult;
-use super::Value;
-use super::VectorStore;
-use super::HYGIENE_EDGE_KEYS;
-use super::QUARANTINE_NAMESPACE;
-use super::READ_TURN_BUDGET;
-#[cfg(test)]
-use super::STAGING_TTL_SECS;
 
 #[cfg(test)]
 use super::clear_abandoned_staging;
@@ -470,14 +470,14 @@ impl LadybugStore {
                             &format!("{}", row[1]),
                             "metadata",
                         );
-                        if let Some(source) = row_source_key(&metadata) {
-                            if !source.is_empty() {
+                        if let Some(source) = row_source_key(&metadata)
+    && !source.is_empty() {
+
                                 by_source
                                     .entry(source.to_string())
                                     .or_default()
                                     .insert(generation);
                             }
-                        }
                     }
                 }
                 Ok((generations, by_source))
@@ -540,11 +540,11 @@ impl LadybugStore {
         for (source, active, previous) in &pointers {
             if *previous > 0 {
                 retained.insert(*previous);
-            } else if let Some(history) = by_source.get(source) {
-                if let Some(generation) = history.range(..*active).next_back() {
-                    retained.insert(*generation);
-                    backfill.push((source.clone(), *generation));
-                }
+            } else if let Some(history) = by_source.get(source)
+                && let Some(generation) = history.range(..*active).next_back()
+            {
+                retained.insert(*generation);
+                backfill.push((source.clone(), *generation));
             }
         }
         // Persist the recovered targets before deleting, with a CAS on
@@ -616,8 +616,8 @@ impl LadybugStore {
                 continue;
             }
             match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, gen, _)) => {
-                    if !gens.is_empty() && !gens.contains(&gen) {
+                Some((_, generation_no, _)) => {
+                    if !gens.is_empty() && !gens.contains(&generation_no) {
                         continue;
                     }
                 }
@@ -636,10 +636,10 @@ impl LadybugStore {
         let gens = self.active_generations_public(namespace).await?;
         {
             let guard = self.mention_symbol_ids.read().await;
-            if let Some((cached_gens, vec)) = guard.get(namespace) {
-                if *cached_gens == gens {
-                    return Ok(vec.clone());
-                }
+            if let Some((cached_gens, vec)) = guard.get(namespace)
+                && *cached_gens == gens
+            {
+                return Ok(vec.clone());
             }
         }
         // Only a complete list is cached: a busy read must not replace a good
@@ -704,7 +704,7 @@ impl LadybugStore {
                     crate::traits::TargetResolution::Missing
                         if short_id_names_one(&known_ids, target) =>
                     {
-                        continue
+                        continue;
                     }
                     crate::traits::TargetResolution::Missing => "missing",
                     crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
@@ -1252,10 +1252,10 @@ pub(super) fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
                         return 0;
                     }
                 };
-                if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-                    if g > 0 {
-                        latest = latest.max(g as u64);
-                    }
+                if let Ok(g) = format!("{}", row[0]).parse::<i64>()
+                    && g > 0
+                {
+                    latest = latest.max(g as u64);
                 }
             }
             latest
@@ -1448,10 +1448,10 @@ pub(super) fn all_active_generations(
                 } else {
                     continue;
                 };
-                if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
-                    if g > 0 {
-                        pairs.insert((ns, g as u64));
-                    }
+                if let Ok(g) = format!("{}", row[1]).parse::<i64>()
+                    && g > 0
+                {
+                    pairs.insert((ns, g as u64));
                 }
             }
         }
@@ -1489,10 +1489,11 @@ fn bare_ids_with_a_newer_active_twin(
         for row in conn.query(&query)? {
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
-            if let Some((ns, generation, bare)) = split_scoped_id(&id) {
-                if ns == namespace && kept.get(&bare).is_some_and(|&(g, _)| generation > g) {
-                    shadowed.insert(bare);
-                }
+            if let Some((ns, generation, bare)) = split_scoped_id(&id)
+                && ns == namespace
+                && kept.get(&bare).is_some_and(|&(g, _)| generation > g)
+            {
+                shadowed.insert(bare);
             }
         }
         return Ok(shadowed);
@@ -1532,10 +1533,9 @@ fn bare_ids_with_a_newer_active_twin(
                 max_code_gen,
             )
             .is_some()
+                && let Some(bare) = bare_id_of(&id)
             {
-                if let Some(bare) = bare_id_of(&id) {
-                    shadowed.insert(bare);
-                }
+                shadowed.insert(bare);
             }
         }
     }
@@ -1557,14 +1557,14 @@ pub(crate) fn checked_generations_by_source_of(
     for row in conn.query(&query)? {
         let row = row.row_result()?;
         let source_key = format!("{}", row[0]);
-        let gen = match format!("{}", row[1]).parse::<i64>() {
+        let generation_no = match format!("{}", row[1]).parse::<i64>() {
             Ok(g) if g > 0 => g,
             _ => continue,
         };
-        by_source.insert(source_key.clone(), gen);
-        active_set.insert(gen);
+        by_source.insert(source_key.clone(), generation_no);
+        active_set.insert(generation_no);
         if source_key != "docs" {
-            max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
+            max_non_doc = Some(max_non_doc.unwrap_or(0).max(generation_no));
         }
     }
     Ok((by_source, active_set, max_non_doc))
@@ -1612,14 +1612,14 @@ fn is_active_scoped_row_with_source(
     active_set: &std::collections::HashSet<i64>,
     _max_non_doc_gen: Option<i64>,
 ) -> Option<String> {
-    let Some((scoped_ns, gen, _bare_id)) = split_scoped_id(id) else {
+    let Some((scoped_ns, generation_no, _bare_id)) = split_scoped_id(id) else {
         // Unscoped (normative or legacy): always reachable.
         return Some(id.to_string());
     };
     if scoped_ns != namespace {
         return None;
     }
-    let gen_i = gen as i64;
+    let gen_i = generation_no as i64;
     if by_source.is_empty() && active_set.is_empty() {
         // No generation table entries yet: nothing is superseded.
         return Some(id.to_string());
@@ -1646,11 +1646,7 @@ fn is_active_scoped_row_with_source(
     } else {
         by_source.iter().any(|(k, &g)| k != "docs" && g == gen_i)
     };
-    if keep {
-        Some(id.to_string())
-    } else {
-        None
-    }
+    if keep { Some(id.to_string()) } else { None }
 }
 
 /// Test-only publication barrier used by the process-crash fixture.
@@ -1842,7 +1838,10 @@ pub(super) fn list_rows_in(
     where_parts.extend(conditions);
     let where_clause = where_parts.join(" AND ");
 
-    let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace", where_clause);
+    let query = format!(
+        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace",
+        where_clause
+    );
 
     let result = conn.query(&query)?;
 
@@ -1898,18 +1897,18 @@ pub(super) fn list_rows_in(
         // generation for each logical id. Unscoped rows (bare_id_of
         // returns None) are never deduped.
         if let Some(bare) = bare_id_of(&id) {
-            let gen = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
+            let generation_no = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
             let key = (dedup_type, bare);
             match listing.best_by_bare.get(&key) {
-                Some(&(existing_gen, idx)) if gen > existing_gen => {
+                Some(&(existing_gen, idx)) if generation_no > existing_gen => {
                     listing.results[idx] = sr.clone();
-                    listing.best_by_bare.insert(key, (gen, idx));
+                    listing.best_by_bare.insert(key, (generation_no, idx));
                 }
                 // The kept entry has a higher or equal generation.
                 Some(_) => continue,
                 None => {
                     let idx = listing.results.len();
-                    listing.best_by_bare.insert(key, (gen, idx));
+                    listing.best_by_bare.insert(key, (generation_no, idx));
                     listing.results.push(sr);
                 }
             }

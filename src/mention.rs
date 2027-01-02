@@ -69,23 +69,26 @@ pub fn build_candidates(index: &KnownIds) -> HashMap<String, String> {
         pairs.push((logical.clone(), id.to_string()));
         // File path portion before '#'.
         let file_path = logical.split('#').next().unwrap_or("").to_string();
-        if !file_path.is_empty() && file_path != logical {
-            if !is_short_alias(&file_path) || alias_allowed(&file_path) {
-                pairs.push((file_path.clone(), id.to_string()));
-            }
+        if !file_path.is_empty()
+            && file_path != logical
+            && (!is_short_alias(&file_path) || alias_allowed(&file_path))
+        {
+            pairs.push((file_path.clone(), id.to_string()));
         }
         // Symbol name after kind: (e.g. functions:bar -> bar)
         let rest = logical.split('#').nth(1).unwrap_or("");
         let name = if rest.contains(':') {
-            rest.split(':').last().unwrap_or(rest)
+            rest.split(':').next_back().unwrap_or(rest)
         } else {
             rest
         };
         let name = name.to_string();
-        if !name.is_empty() && name != logical && name != file_path {
-            if !is_short_alias(&name) || alias_allowed(&name) {
-                pairs.push((name.clone(), id.to_string()));
-            }
+        if !name.is_empty()
+            && name != logical
+            && name != file_path
+            && (!is_short_alias(&name) || alias_allowed(&name))
+        {
+            pairs.push((name.clone(), id.to_string()));
         }
         // Short aliases (final path components), guard + uniqueness handled later.
         if !file_path.is_empty() {
@@ -131,7 +134,7 @@ fn has_unattached_occurrence(text: &str, needle: &str) -> bool {
         let right = text[pos + mat.len()..].chars().next();
         let glued =
             |c: char| matches!(c, '/' | '\\' | ':' | '-' | '_' | '.') || c.is_alphanumeric();
-        if !left.map_or(false, glued) && !right.map_or(false, glued) {
+        if !left.is_some_and(glued) && !right.is_some_and(glued) {
             return true;
         }
     }
@@ -203,7 +206,7 @@ mod tests {
 
     #[test]
     fn basic_detection() {
-        let ids = vec![
+        let ids = [
             "ns::1::src/foo.rs#functions:bar@abc".to_string(),
             "ns::1::src/baz.rs".to_string(),
         ];
@@ -217,7 +220,7 @@ mod tests {
 
     #[test]
     fn short_alias_glued_to_separator_not_mention() {
-        let ids = vec!["ns::1::src/bar.rs#functions:bar@abc".to_string()];
+        let ids = ["ns::1::src/bar.rs#functions:bar@abc".to_string()];
         let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
         let index = KnownIds::new(refs);
         // "-bar-": token strips to the short alias "bar", but its only

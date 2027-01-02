@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, memory_ddl, open, rel_table_ddl, row_payload, seed,
-    stored_namespace, DIMS,
+    DIMS, alias_target, count_memory, insert_row, memory_ddl, open, rel_table_ddl, row_payload,
+    seed, stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{edge_count, insert_row_as};
 
@@ -41,15 +41,15 @@ async fn a_legacy_bare_id_is_found_by_identity_after_migration_not_duplicated() 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                rel_table_ddl(),
-                &insert_row("src/main.rs", Some("alpha"), "{}"),
-                &insert_row("src/lib.rs", Some("alpha"), "{}"),
-                "MATCH (a:Memory {id: 'src/main.rs'}), (b:Memory {id: 'src/lib.rs'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            rel_table_ddl(),
+            &insert_row("src/main.rs", Some("alpha"), "{}"),
+            &insert_row("src/lib.rs", Some("alpha"), "{}"),
+            "MATCH (a:Memory {id: 'src/main.rs'}), (b:Memory {id: 'src/lib.rs'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");

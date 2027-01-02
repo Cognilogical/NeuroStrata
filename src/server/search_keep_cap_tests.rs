@@ -2,7 +2,7 @@
 //! store applies them to its direct matches before it cuts them, so rows it
 //! counts as kept are rows the reply shows.
 
-use super::search_reader_tests::{payload, search_as, store_and_tilt, NO_KEYWORD, QUERY};
+use super::search_reader_tests::{NO_KEYWORD, QUERY, payload, search_as, store_and_tilt};
 use super::*;
 
 /// A rule only alice may read, owned by kenton.

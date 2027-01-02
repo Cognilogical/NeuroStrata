@@ -1,3 +1,21 @@
+use super::AuditInFlight;
+use super::CachedStoreState;
+use super::EmbeddingIdentityRefusal;
+use super::FirstWriteFlip;
+use super::FirstWriteMarker;
+use super::LadybugStore;
+use super::LockedUnknownMigration;
+use super::LockedUnknownStamp;
+use super::ROW_IDENTITY_AUDIT_BUDGET;
+use super::ROW_IDENTITY_AUDIT_LOG_SAMPLE;
+use super::ROW_IDENTITY_AUDIT_PAGE_SIZE;
+use super::RestartToApplyError;
+use super::RowIdentityAudit;
+use super::RowIdentityMismatch;
+use super::RowIdentityMismatchKind;
+use super::StoreIdentityAdoption;
+use super::StoreIdentityMarker;
+use super::VectorIdentityGate;
 use super::audit_row_identity_page;
 use super::bounded;
 use super::classify_row_identity;
@@ -13,24 +31,6 @@ use super::read_store_identity_marker;
 use super::read_store_state_for_path;
 use super::store_has_real_vector;
 use super::write_timeout;
-use super::AuditInFlight;
-use super::CachedStoreState;
-use super::EmbeddingIdentityRefusal;
-use super::FirstWriteFlip;
-use super::FirstWriteMarker;
-use super::LadybugStore;
-use super::LockedUnknownMigration;
-use super::LockedUnknownStamp;
-use super::RestartToApplyError;
-use super::RowIdentityAudit;
-use super::RowIdentityMismatch;
-use super::RowIdentityMismatchKind;
-use super::StoreIdentityAdoption;
-use super::StoreIdentityMarker;
-use super::VectorIdentityGate;
-use super::ROW_IDENTITY_AUDIT_BUDGET;
-use super::ROW_IDENTITY_AUDIT_LOG_SAMPLE;
-use super::ROW_IDENTITY_AUDIT_PAGE_SIZE;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -521,19 +521,19 @@ impl LadybugStore {
                 }
             }
             CachedStoreState::FreshUnrecorded if !data_bearing_without_marker => {
-                if let Some(serving) = self.serving_descriptor() {
-                    if self.serving_matches_configured(&serving) {
-                        let state = crate::model_choice::StoreState::new(false, serving.clone());
-                        match crate::model_choice::write_store_state_identity(
-                            &db_alias_key(&self.local_path),
-                            &state,
-                        ) {
-                            Ok(()) => self.set_cached_store_state(CachedStoreState::Recorded(
-                                Box::new(state),
-                            )),
-                            Err(e) => {
-                                tracing::warn!("store-state sidecar write failed: {e}")
-                            }
+                if let Some(serving) = self.serving_descriptor()
+                    && self.serving_matches_configured(&serving)
+                {
+                    let state = crate::model_choice::StoreState::new(false, serving.clone());
+                    match crate::model_choice::write_store_state_identity(
+                        &db_alias_key(&self.local_path),
+                        &state,
+                    ) {
+                        Ok(()) => {
+                            self.set_cached_store_state(CachedStoreState::Recorded(Box::new(state)))
+                        }
+                        Err(e) => {
+                            tracing::warn!("store-state sidecar write failed: {e}")
                         }
                     }
                 }
@@ -699,38 +699,38 @@ impl LadybugStore {
     /// guard protects. Every refusal is a [`RestartToApplyError`], so
     /// callers can surface it verbatim.
     pub(super) fn guard_first_write(&self) -> Result<()> {
-        if let CachedStoreState::Recorded(recorded) = self.cached_store_state() {
-            if !recorded.has_data {
-                match self.serving_descriptor() {
-                    Some(serving) => {
-                        let current = self.configured_embedding_descriptor()?;
-                        if current != serving {
-                            return Err(RestartToApplyError::new(format!(
+        if let CachedStoreState::Recorded(recorded) = self.cached_store_state()
+            && !recorded.has_data
+        {
+            match self.serving_descriptor() {
+                Some(serving) => {
+                    let current = self.configured_embedding_descriptor()?;
+                    if current != serving {
+                        return Err(RestartToApplyError::new(format!(
                                 "refusing to store data: this process serves embedding model '{}', but the configured model is now '{}' (a setup-time model choice was persisted while this process was running). Restart the daemon (or this process) so the store is opened under the new model before the first write; data is never stored under a model different from the one producing it.",
                                 serving.model,
                                 current.model
                             ))
                             .into());
-                        }
-                        if serving != recorded.descriptor {
-                            return Err(RestartToApplyError::new(format!(
+                    }
+                    if serving != recorded.descriptor {
+                        return Err(RestartToApplyError::new(format!(
                                 "refusing to store data: this store's recorded embedding model is '{}', but this process serves '{}'. Restart the daemon (or this process) so the store's record and the serving model agree before the first write.",
                                 recorded.descriptor.model,
                                 serving.model
                             ))
                             .into());
-                        }
                     }
-                    None => {
-                        let current = self.configured_embedding_descriptor()?;
-                        if current != recorded.descriptor {
-                            return Err(RestartToApplyError::new(format!(
+                }
+                None => {
+                    let current = self.configured_embedding_descriptor()?;
+                    if current != recorded.descriptor {
+                        return Err(RestartToApplyError::new(format!(
                                 "refusing to store data: this store was opened under embedding model '{}', but the configured model is now '{}' (a setup-time model choice was persisted while this process was running). Restart the daemon (or this process) so the store is opened under the new model before the first write; data is never stored under a model different from the one the store will next be opened with.",
                                 recorded.descriptor.model,
                                 current.model
                             ))
                             .into());
-                        }
                     }
                 }
             }
@@ -796,18 +796,12 @@ impl LadybugStore {
                 &reason,
             ));
         }
-        if let CachedStoreState::Recorded(recorded) = self.cached_store_state() {
-            if recorded.has_data {
-                if let Some(serving) = self.serving_descriptor() {
-                    if serving != recorded.descriptor {
-                        return Err(EmbeddingIdentityRefusal::between(
-                            &recorded.descriptor,
-                            &serving,
-                        )
-                        .into());
-                    }
-                }
-            }
+        if let CachedStoreState::Recorded(recorded) = self.cached_store_state()
+            && recorded.has_data
+            && let Some(serving) = self.serving_descriptor()
+            && serving != recorded.descriptor
+        {
+            return Err(EmbeddingIdentityRefusal::between(&recorded.descriptor, &serving).into());
         }
         Ok(())
     }

@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
-use super::manifest::{MeshManifest, MeshPolicy, MESH_MANIFEST_SCHEMA_VERSION};
+use super::manifest::{MESH_MANIFEST_SCHEMA_VERSION, MeshManifest, MeshPolicy};
 
 /// The manifest's name inside every mesh repo.
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -147,7 +147,7 @@ impl MeshStorage {
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!("mesh pointer could not be read at {}", path.display())
-                })
+                });
             }
         };
 
@@ -460,8 +460,8 @@ pub(crate) fn git_timeout() -> Duration {
 /// exactly the interleaving a snapshot taken too early would truncate.
 #[cfg(test)]
 mod append_seam {
-    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender};
 
     /// Only a chunk carrying this marker pauses: other tests spawn git
     /// concurrently in the same process, and the seam must never steal their
@@ -889,7 +889,7 @@ fn read_pipe_chunk<R: Read + std::os::windows::io::AsRawHandle>(
 /// buffered byte count without blocking on an empty pipe.
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn PeekNamedPipe(
         named_pipe: *mut std::ffi::c_void,
         buffer: *mut std::ffi::c_void,
@@ -930,9 +930,14 @@ fn probe_on_cancel(
                 return StreamEnd::CancelledLagging;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= quiet {
-                    return StreamEnd::CancelledIdle;
+                match empty_since {
+                    None => {
+                        empty_since = Some(Instant::now());
+                    }
+                    Some(since) if since.elapsed() >= quiet => {
+                        return StreamEnd::CancelledIdle;
+                    }
+                    Some(_) => {}
                 }
                 std::thread::sleep(GIT_POLL_INTERVAL);
             }
@@ -1260,13 +1265,13 @@ pub(crate) mod git_test_support {
     impl EnvRestore {
         pub(crate) fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
             let prior = std::env::var_os(key);
-            std::env::set_var(key, value);
+            unsafe { std::env::set_var(key, value) };
             Self { key, prior }
         }
 
         pub(crate) fn unset(key: &'static str) -> Self {
             let prior = std::env::var_os(key);
-            std::env::remove_var(key);
+            unsafe { std::env::remove_var(key) };
             Self { key, prior }
         }
     }
@@ -1274,8 +1279,8 @@ pub(crate) mod git_test_support {
     impl Drop for EnvRestore {
         fn drop(&mut self) {
             match self.prior.take() {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
+                Some(value) => unsafe { std::env::set_var(self.key, value) },
+                None => unsafe { std::env::remove_var(self.key) },
             }
         }
     }
@@ -1729,9 +1734,10 @@ mod tests {
         let memories = mesh.root().join("stripe-api").join("memories");
         std::fs::create_dir_all(&memories).unwrap();
         std::fs::write(memories.join("m1.json"), r#"{"id":"m1"}"#).unwrap();
-        assert!(mesh
-            .commit_all("first record with a local key", "node-key")
-            .unwrap());
+        assert!(
+            mesh.commit_all("first record with a local key", "node-key")
+                .unwrap()
+        );
 
         let gitignore = std::fs::read_to_string(mesh.root().join(".gitignore")).unwrap();
         assert!(
@@ -1884,7 +1890,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_hang_times_out_and_kills() {
-        use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
+        use super::git_test_support::{EnvRestore, GitShim, assert_reaped, read_pid};
         use std::time::{Duration, Instant};
 
         let _env = crate::daemon::ENV_LOCK
@@ -1940,7 +1946,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_timeout_kills_descendants_too() {
-        use super::git_test_support::{read_pid, EnvRestore, GitShim};
+        use super::git_test_support::{EnvRestore, GitShim, read_pid};
         use std::time::{Duration, Instant};
 
         let _env = crate::daemon::ENV_LOCK
@@ -1985,7 +1991,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_timeout_sends_term_before_kill_so_lockfiles_can_clean_up() {
-        use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
+        use super::git_test_support::{EnvRestore, GitShim, assert_reaped, read_pid};
         use std::time::Duration;
 
         // The shim's cleanup is one exec, so this test alone no longer shows
@@ -2224,9 +2230,9 @@ mod tests {
     #[test]
     fn stream_end_distinguishes_idle_from_lagging_cancel() {
         use std::io;
+        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
-        use std::sync::Mutex;
 
         fn scripted(
             outcomes: Vec<io::Result<usize>>,
@@ -2272,7 +2278,7 @@ mod tests {
             probe_on_cancel(
                 |buf: &mut [u8]| {
                     calls += 1;
-                    if calls < 3 {
+                    if calls == 1 {
                         Err(io::Error::from(io::ErrorKind::WouldBlock))
                     } else {
                         buf[0] = b'y';
@@ -2284,6 +2290,10 @@ mod tests {
             ),
             StreamEnd::CancelledLagging,
             "bytes arriving inside the quiet window are not lost"
+        );
+        assert_eq!(
+            calls, 2,
+            "probe must re-read after the first empty read before certifying idle"
         );
         assert_eq!(sink.lock().unwrap().as_slice(), b"y");
         sink.lock().unwrap().clear();

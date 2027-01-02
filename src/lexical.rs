@@ -2,15 +2,15 @@
 //! Unconditionally compiled; `tantivy = "0.27"` is present in Cargo.toml.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, QueryParser, RangeQuery, TermQuery};
 use tantivy::schema::{
-    Field as TantivyField, IndexRecordOption, Schema, Value as TantivyValue, FAST, INDEXED, STORED,
-    STRING,
+    FAST, Field as TantivyField, INDEXED, IndexRecordOption, STORED, STRING, Schema,
+    Value as TantivyValue,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
@@ -709,13 +709,13 @@ impl TantivyLexicalIndex {
                 }
                 // F5: a scoped rebuild replaces one namespace; it must never
                 // insert a row that belongs to another one under this scope.
-                if let Some(scope) = namespace {
-                    if ns != scope {
-                        tracing::warn!(
-                            "scoped lexical rebuild for '{scope}' skipped a row from '{ns}': {id}"
-                        );
-                        continue;
-                    }
+                if let Some(scope) = namespace
+                    && ns != scope
+                {
+                    tracing::warn!(
+                        "scoped lexical rebuild for '{scope}' skipped a row from '{ns}': {id}"
+                    );
+                    continue;
                 }
                 let composite = Self::composite_key(ns, id);
                 let mut doc = TantivyDocument::default();
@@ -994,10 +994,10 @@ impl TantivyLexicalIndex {
             let valid_to = vt_val.as_ref().and_then(|v| v.as_i64()).unwrap_or(0);
             let has_valid_to = hvt_val.as_ref().and_then(|v| v.as_i64()).unwrap_or(0) != 0;
             let visible_at = as_of.unwrap_or(now);
-            if let Some(ts) = as_of {
-                if valid_from > ts {
-                    continue;
-                }
+            if let Some(ts) = as_of
+                && valid_from > ts
+            {
+                continue;
             }
             if has_valid_to && valid_to <= visible_at {
                 continue;

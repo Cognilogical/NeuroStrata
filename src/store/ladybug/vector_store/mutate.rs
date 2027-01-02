@@ -1,10 +1,10 @@
 use crate::store::ladybug::{
+    Arc, LadybugStore, OntologyMetadata, RelocateOutcome, RowResult, VectorStore,
     add_managed_ontology_graph_on_conn, drop_managed_ontology_graph_on_conn,
     ensure_no_dependent_managed_imports_on_conn, escape_ladybug_string, estimate_bulk_delete_bytes,
     estimate_maintenance_wal_bytes, finish_write_tx, legacy_alias_in_conn, memory_payload_in_conn,
     ontology_projection_options, ontology_projection_role, reject_embedded_namespace,
-    reject_quarantine_namespace, table_exists_checked, Arc, LadybugStore, OntologyMetadata,
-    RelocateOutcome, RowResult, VectorStore,
+    reject_quarantine_namespace, table_exists_checked,
 };
 use anyhow::Result;
 
@@ -98,11 +98,11 @@ impl LadybugStore {
             if canonical_id != raw_id {
                 candidates.push(canonical_id.clone());
             }
-            if let Some(stored) = stored_id.as_ref() {
-                if !candidates.contains(stored) {
+            if let Some(stored) = stored_id.as_ref()
+    && !candidates.contains(stored) {
+
                     candidates.push(stored.clone());
                 }
-            }
             let mut found = None;
             for candidate in &candidates {
                 if exists(candidate)? {

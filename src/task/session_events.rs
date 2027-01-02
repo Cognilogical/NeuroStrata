@@ -13,11 +13,11 @@
 //! nothing about the harness that sent them.
 
 use super::claim::{self, EndReason, Holder};
-use super::machine::{annotate, Ctx, Status, Task};
+use super::machine::{Ctx, Status, Task, annotate};
 use super::{claim_lock, gate, is_admin_or_owner, load_task, redact_into, save_task, task_obj_mut};
-use crate::formal_kernel::{handover_allowed, KernelClaimState};
+use crate::formal_kernel::{KernelClaimState, handover_allowed};
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -321,17 +321,16 @@ pub(crate) async fn handle_report(
     // report applies nothing, not even an epoch reset (F0374). Resolve to
     // the stored namespace id so it reaches the scope a file touch recorded
     // (#666 V20).
-    if reply.get("skipped").is_none_or(Value::is_null) {
-        if let Some(namespace) = event
+    if reply.get("skipped").is_none_or(Value::is_null)
+        && let Some(namespace) = event
             .namespace
             .as_deref()
             .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-        {
-            let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
-            crate::server::as_principal(principal, || {
-                begin_recall_epoch(&event, &resolved_namespace, delivered)
-            });
-        }
+    {
+        let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
+        crate::server::as_principal(principal, || {
+            begin_recall_epoch(&event, &resolved_namespace, delivered)
+        });
     }
     reply
 }
@@ -579,7 +578,10 @@ pub(crate) async fn handle_session_event_at(
     } else {
         OCCURRED_AT_SKEW_SECS
     };
-    let timed_at = ev.occurred_at.filter(|t| *t <= now && now - *t <= max_age);
+    let timed_at = ev.occurred_at.filter(|t| {
+        now.checked_sub(*t)
+            .is_some_and(|age| age >= 0 && age <= max_age)
+    });
     let now = timed_at.unwrap_or(now);
     let reason_raw = ev.reason.as_deref().unwrap_or(kind.as_str());
     let reason: String = reason_raw
@@ -1331,13 +1333,13 @@ fn annotate_handoff(task: &Task, ctx: &Ctx) -> Task {
     let mut noted = annotate(task, ctx);
     if let Some(idx) = existing {
         let obj = task_obj_mut(&mut noted.payload);
-        if let Some(history) = obj.get_mut("history").and_then(Value::as_array_mut) {
-            if let Some(entry) = history.pop() {
-                if idx < history.len() {
-                    history[idx] = entry;
-                } else {
-                    history.push(entry);
-                }
+        if let Some(history) = obj.get_mut("history").and_then(Value::as_array_mut)
+            && let Some(entry) = history.pop()
+        {
+            if idx < history.len() {
+                history[idx] = entry;
+            } else {
+                history.push(entry);
             }
         }
     }
@@ -1527,11 +1529,7 @@ async fn in_progress_tasks(
 /// place, so reporting `ended` for it would claim a release that did not
 /// happen.
 fn handoff_action(end: bool, ended: bool) -> &'static str {
-    if end && ended {
-        "ended"
-    } else {
-        "handoff"
-    }
+    if end && ended { "ended" } else { "handoff" }
 }
 
 /// The write context shared by the session lifecycle handlers: the store,
@@ -1651,10 +1649,8 @@ async fn note_session_tasks(
             // when its text changed (a compaction's excerpt is read again
             // from a transcript that grew): this task's own note with that
             // id makes it a repeat, so the accepted handoff stays.
-            if !repeat {
-                if let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
-                    repeat = task_has_event_note(&value, session, &safe_event_id(id));
-                }
+            if !repeat && let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
+                repeat = task_has_event_note(&value, session, &safe_event_id(id));
             }
         }
         // A replayed end from before the claim's latest revival or claim cycle
@@ -2072,11 +2068,12 @@ async fn hand_over_session(
             entry["signed"] = json!(false);
         }
         did.did.push(entry);
-        // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: a claim write
-        // would sign an entry for `new` that names the claim, and a refresh in
-        // the folder the claim is recorded for can (when the file already
-        // names it for `new`, or the refresh picks that task).
+        // A handover by a principal that may not sign for the claim moves it
+        // but writes no session file for it, in the start folder or the
+        // claim's own: a claim write would sign an entry for `new` that names
+        // the claim, and a refresh in the folder the claim is recorded for can
+        // (when the file already names it for `new`, or the refresh picks that
+        // task).
         if !may_sign {
             if recorded {
                 tracing::warn!(

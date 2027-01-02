@@ -803,15 +803,15 @@ impl AuditGraph {
             return;
         };
         let i = self.all.len();
-        if let Some(v) = self.by_pred.get_mut(t.predicate.as_str()) {
-            if v.last() == Some(&i) {
-                v.pop();
-            }
+        if let Some(v) = self.by_pred.get_mut(t.predicate.as_str())
+            && v.last() == Some(&i)
+        {
+            v.pop();
         }
-        if let Some(v) = self.by_subject.get_mut(&t.subject) {
-            if v.last() == Some(&i) {
-                v.pop();
-            }
+        if let Some(v) = self.by_subject.get_mut(&t.subject)
+            && v.last() == Some(&i)
+        {
+            v.pop();
         }
     }
 
@@ -819,17 +819,20 @@ impl AuditGraph {
         self.base_nts.contains(nt)
     }
 
-    fn triples_with_pred(&self, pred: &str) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
+    fn triples_with_pred<'s>(
+        &'s self,
+        pred: &str,
+    ) -> impl Iterator<Item = &'s oxrdf::Triple> + use<'s> {
         self.by_pred
             .get(pred)
             .into_iter()
             .flat_map(|idxs| idxs.iter().map(|&i| &self.all[i]))
     }
 
-    fn triples_with_subject(
-        &self,
+    fn triples_with_subject<'s>(
+        &'s self,
         subj: &oxrdf::NamedOrBlankNode,
-    ) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
+    ) -> impl Iterator<Item = &'s oxrdf::Triple> + use<'s> {
         self.by_subject
             .get(subj)
             .into_iter()
@@ -946,13 +949,13 @@ fn audit_cax_eqc(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
         }
         // Orientation 2: t.object-class is the axiom subject (symmetric).
-        if let Some(t_obj_nb) = term_to_nb(&t.object) {
-            if ax.subject == t_obj_nb {
-                let c1 = ax.object.clone();
-                for m in g.triples_with_pred(RDF_TYPE) {
-                    if member_nb(m) == &t.subject && m.object == c1 {
-                        cand.push(vec![ax.clone(), m.clone()]);
-                    }
+        if let Some(t_obj_nb) = term_to_nb(&t.object)
+            && ax.subject == t_obj_nb
+        {
+            let c1 = ax.object.clone();
+            for m in g.triples_with_pred(RDF_TYPE) {
+                if member_nb(m) == &t.subject && m.object == c1 {
+                    cand.push(vec![ax.clone(), m.clone()]);
                 }
             }
         }
@@ -1027,12 +1030,12 @@ fn audit_prp_eqp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
         }
         // Direction B: (t.pred, eqp, B) ; member predicate B.
-        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone()) {
-            if let Some(p_other) = term_named(&ax.object) {
-                for m in g.triples_with_pred(p_other.as_str()) {
-                    if member_nb(m) == &t.subject && m.object == t.object {
-                        cand.push(vec![ax.clone(), m.clone()]);
-                    }
+        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone())
+            && let Some(p_other) = term_named(&ax.object)
+        {
+            for m in g.triples_with_pred(p_other.as_str()) {
+                if member_nb(m) == &t.subject && m.object == t.object {
+                    cand.push(vec![ax.clone(), m.clone()]);
                 }
             }
         }
@@ -1054,12 +1057,12 @@ fn audit_prp_inv(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
         }
         // Case 2: ax=(P, inverseOf, q); m=(x, q, y).
-        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone()) {
-            if let Some(q) = term_named(&ax.object) {
-                for m in g.triples_with_pred(q.as_str()) {
-                    if member_nb(m) == &t_obj_nb && m.object == nb_to_term(&t.subject) {
-                        cand.push(vec![ax.clone(), m.clone()]);
-                    }
+        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone())
+            && let Some(q) = term_named(&ax.object)
+        {
+            for m in g.triples_with_pred(q.as_str()) {
+                if member_nb(m) == &t_obj_nb && m.object == nb_to_term(&t.subject) {
+                    cand.push(vec![ax.clone(), m.clone()]);
                 }
             }
         }
@@ -1425,11 +1428,7 @@ fn audit_scm_eqp1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         (Some(a), Some(b)) => {
             let na = a.premises.iter().filter(|p| !g.is_base(p)).count();
             let nb = b.premises.iter().filter(|p| !g.is_base(p)).count();
-            if na <= nb {
-                Some(a)
-            } else {
-                Some(b)
-            }
+            if na <= nb { Some(a) } else { Some(b) }
         }
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -3113,11 +3112,11 @@ fn restrict_to_rdfs_profile(
         if !keep.contains(&nt_triple(t)) {
             continue;
         }
-        if let Some(step) = audit_step(&graph, t) {
-            if is_rdfs_profile_rule(&step.rule) {
-                inferred.push(t.clone());
-                steps.push(step);
-            }
+        if let Some(step) = audit_step(&graph, t)
+            && is_rdfs_profile_rule(&step.rule)
+        {
+            inferred.push(t.clone());
+            steps.push(step);
         }
     }
     (inferred, steps)
@@ -3433,7 +3432,7 @@ pub fn verify_persisted_certificate(
                         "step conclusion {} is not an inferred triple",
                         st.conclusion
                     ),
-                })
+                });
             }
         };
         let outcome = audit_step_outcome(&graph, conclusion);
@@ -4556,12 +4555,16 @@ mod tests {
             }
         }));
         let adapter = ReasoningAdapter::new_with(ReasoningConfig::default());
-        assert!(adapter
-            .expand_domain(&idx, "auth")
-            .contains(&"tls".to_string()));
-        assert!(adapter
-            .expand_identifiers(&idx, "ssl")
-            .contains(&"tls".to_string()));
+        assert!(
+            adapter
+                .expand_domain(&idx, "auth")
+                .contains(&"tls".to_string())
+        );
+        assert!(
+            adapter
+                .expand_identifiers(&idx, "ssl")
+                .contains(&"tls".to_string())
+        );
         assert!(!adapter.expand_relation(&idx, "GOVERNS").is_empty());
         let results = adapter.execute(&idx, "auth", "ssl", &["tls::src/tls.rs".to_string()]);
         assert!(results.iter().any(|r| r.id == "src/tls.rs"));
@@ -5969,11 +5972,12 @@ mod tests {
                 && t.object == named_term(RDF_PROPERTY)
         });
         assert!(property, "rdf:_n rdf:type rdf:Property must be inferred");
-        assert!(out
-            .certificate
-            .steps
-            .iter()
-            .any(|st| st.rule == Owl2RlRuleId::RdfsContainer));
+        assert!(
+            out.certificate
+                .steps
+                .iter()
+                .any(|st| st.rule == Owl2RlRuleId::RdfsContainer)
+        );
     }
 
     #[test]
@@ -6010,18 +6014,21 @@ mod tests {
             out.rdf_star_annotations.len(),
             out.certificate.steps.len() * 2
         );
-        assert!(out
-            .rdf_star_annotations
-            .iter()
-            .any(|a| a.contains("derivedByRule")));
-        assert!(out
-            .rdf_star_annotations
-            .iter()
-            .any(|a| a.contains("certificateHash")));
-        assert!(out
-            .rdf_star_annotations
-            .iter()
-            .any(|a| a.contains(&out.certificate.certificate_sha256)));
+        assert!(
+            out.rdf_star_annotations
+                .iter()
+                .any(|a| a.contains("derivedByRule"))
+        );
+        assert!(
+            out.rdf_star_annotations
+                .iter()
+                .any(|a| a.contains("certificateHash"))
+        );
+        assert!(
+            out.rdf_star_annotations
+                .iter()
+                .any(|a| a.contains(&out.certificate.certificate_sha256))
+        );
     }
 
     #[test]
@@ -6101,9 +6108,10 @@ mod tests {
         let owl = adapter
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("owl-rl must certify");
-        assert!(owl
-            .inferred_triples
-            .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d")));
+        assert!(
+            owl.inferred_triples
+                .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d"))
+        );
         let summary = owl.materialization_summary();
         assert!(
             summary.contains("profile=owl-rl"),
@@ -6139,11 +6147,12 @@ mod tests {
             owl.inferred_triples.contains(&ex_tb(y, p, x)),
             "OWL RL must materialize the symmetric entailment"
         );
-        assert!(owl
-            .certificate
-            .steps
-            .iter()
-            .any(|s| s.rule == Owl2RlRuleId::PrpSymp));
+        assert!(
+            owl.certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpSymp)
+        );
 
         let rdfs = adapter
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::Rdfs)
@@ -6183,11 +6192,12 @@ mod tests {
             out.inferred_triples.contains(&want),
             "prp-fp must entail owl:sameAs between the two values"
         );
-        assert!(out
-            .certificate
-            .steps
-            .iter()
-            .any(|s| s.rule == Owl2RlRuleId::PrpFp && s.conclusion == nt_triple(&want)));
+        assert!(
+            out.certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpFp && s.conclusion == nt_triple(&want))
+        );
         all_inferred_are_certified(&out);
     }
 
@@ -6207,11 +6217,12 @@ mod tests {
             out.inferred_triples.contains(&want),
             "prp-ifp must entail owl:sameAs between the two subjects"
         );
-        assert!(out
-            .certificate
-            .steps
-            .iter()
-            .any(|s| s.rule == Owl2RlRuleId::PrpIfp && s.conclusion == nt_triple(&want)));
+        assert!(
+            out.certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpIfp && s.conclusion == nt_triple(&want))
+        );
         all_inferred_are_certified(&out);
     }
 
@@ -6283,11 +6294,12 @@ mod tests {
             out.inferred_triples.contains(&b_label),
             "eq-rep-s must substitute the equal subject"
         );
-        assert!(out
-            .certificate
-            .steps
-            .iter()
-            .any(|s| s.rule == Owl2RlRuleId::EqRepS && s.conclusion == nt_triple(&b_label)));
+        assert!(
+            out.certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::EqRepS && s.conclusion == nt_triple(&b_label))
+        );
         all_inferred_are_certified(&out);
 
         // Direct drive of the equality closure: the reverse equality is
@@ -6780,11 +6792,12 @@ mod tests {
         let out = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("irreflexive self-loop is an inconsistency report, not a rejection");
-        assert!(out
-            .certificate
-            .disjointness_violations
-            .iter()
-            .any(|v| v.rule == Owl2RlRuleId::PrpIrp));
+        assert!(
+            out.certificate
+                .disjointness_violations
+                .iter()
+                .any(|v| v.rule == Owl2RlRuleId::PrpIrp)
+        );
     }
 
     #[test]
@@ -6798,11 +6811,12 @@ mod tests {
         let out = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("asymmetric cycle is an inconsistency report, not a rejection");
-        assert!(out
-            .certificate
-            .disjointness_violations
-            .iter()
-            .any(|v| v.rule == Owl2RlRuleId::PrpAsyp));
+        assert!(
+            out.certificate
+                .disjointness_violations
+                .iter()
+                .any(|v| v.rule == Owl2RlRuleId::PrpAsyp)
+        );
     }
 
     #[test]
@@ -6819,11 +6833,12 @@ mod tests {
         let out = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("disjoint properties are an inconsistency report, not a rejection");
-        assert!(out
-            .certificate
-            .disjointness_violations
-            .iter()
-            .any(|v| v.rule == Owl2RlRuleId::PrpPdw));
+        assert!(
+            out.certificate
+                .disjointness_violations
+                .iter()
+                .any(|v| v.rule == Owl2RlRuleId::PrpPdw)
+        );
     }
 
     #[test]
@@ -6838,11 +6853,12 @@ mod tests {
         let out = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("complementary classes are an inconsistency report, not a rejection");
-        assert!(out
-            .certificate
-            .disjointness_violations
-            .iter()
-            .any(|v| v.rule == Owl2RlRuleId::ClsCom));
+        assert!(
+            out.certificate
+                .disjointness_violations
+                .iter()
+                .any(|v| v.rule == Owl2RlRuleId::ClsCom)
+        );
     }
 
     // ---- I2: independent persisted-certificate verification (RED-first) ----
@@ -8463,7 +8479,10 @@ mod tests {
                 let conclusion =
                     nt_triple(&ex_tb("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b"));
                 assert!(
-                    !out.certificate.steps.iter().any(|s| s.rule == Owl2RlRuleId::EqTrans && s.conclusion == conclusion),
+                    !out.certificate
+                        .steps
+                        .iter()
+                        .any(|s| s.rule == Owl2RlRuleId::EqTrans && s.conclusion == conclusion),
                     "out-of-span non-grounded chain must not produce eq-trans certificate for {conclusion}"
                 );
             }

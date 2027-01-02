@@ -229,16 +229,20 @@ impl KgeModel {
         let mut entity_bytes = vec![0u8; entity_embedding_count * 4];
         model_file.read_exact(&mut entity_bytes)?;
         let entity_embeddings: Vec<f32> = entity_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
 
         let relation_embedding_count = relation_count_stored * model_dim;
         let mut relation_bytes = vec![0u8; relation_embedding_count * 4];
         model_file.read_exact(&mut relation_bytes)?;
         let relation_embeddings: Vec<f32> = relation_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
 
         let entity_index: Vec<usize> = (0..entity_ids.len()).collect();
@@ -445,11 +449,7 @@ impl KgeModel {
                 distances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let idx = ((distances.len() as f32 - 1.0) * 0.95).round() as usize;
                 let p95 = distances[idx];
-                if p95 > 1e-6 {
-                    p95
-                } else {
-                    1.0
-                }
+                if p95 > 1e-6 { p95 } else { 1.0 }
             }
         };
 
@@ -549,10 +549,22 @@ impl KgeModel {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KgeTrainReport {
+    pub scope: String,
+    pub epochs: u32,
+    pub dim: u32,
+    pub kge_weight: f32,
+    pub triples: usize,
+    pub entities: usize,
+    pub final_loss: f32,
+}
+
 /// CLI entry point (spec §5.4):
 /// `neurostrata-mcp kge train [--namespace <ns>|--all] [--epochs N] [--dim D]`.
-/// Extracts triples from `.NeuroStrata/graph/graph.json` (current working dir) if present,
-/// else falls back to dummy entities so CLI tests work in temp dirs without a graph.
+/// Extracts triples from `.NeuroStrata/graph/graph.json` (or
+/// `NEUROSTRATA_KGE_GRAPH_DIR/graph.json`) and fails closed when the graph
+/// snapshot is missing or has fewer than 2 entities.
 pub fn cli_train(
     namespace: Option<&str>,
     all: bool,
@@ -560,37 +572,52 @@ pub fn cli_train(
     dim: Option<u32>,
     kge_weight: Option<f32>,
 ) -> anyhow::Result<()> {
+    let _ = train_for_scope(namespace, all, epochs, dim, kge_weight, None, false)?;
+    Ok(())
+}
+
+pub fn train_for_scope(
+    namespace: Option<&str>,
+    all: bool,
+    epochs: Option<u32>,
+    dim: Option<u32>,
+    kge_weight: Option<f32>,
+    project_root: Option<&std::path::Path>,
+    quiet: bool,
+) -> anyhow::Result<KgeTrainReport> {
     // Validate arguments: require either namespace.is_some() or all == true (bail if neither or both)
     if namespace.is_some() == all {
         anyhow::bail!("Specify either --namespace <ns> or --all, not both or neither");
     }
-    let scope = namespace.unwrap_or("global");
+    let scope = namespace.unwrap_or("global").to_string();
     let epochs = epochs.unwrap_or(DEFAULT_EPOCHS);
     let dim = dim.unwrap_or(DEFAULT_DIM);
+    let base = project_root
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
 
-    // Determine KGE storage directory: .NeuroStrata/kge under current working directory or NEUROSTRATA_KGE_DIR env override
-    let kge_dir = std::env::var("NEUROSTRATA_KGE_DIR").unwrap_or_else(|_| {
-        std::env::current_dir()
-            .unwrap_or_else(|_| "/tmp".into())
-            .join(".NeuroStrata/kge")
-            .to_string_lossy()
-            .to_string()
-    });
-    let scope_dir = std::path::PathBuf::from(&kge_dir).join(scope);
-    std::fs::create_dir_all(&scope_dir)?;
+    // Determine KGE storage directory: .NeuroStrata/kge under project/current working directory or NEUROSTRATA_KGE_DIR env override
+    let kge_dir = std::env::var("NEUROSTRATA_KGE_DIR")
+        .unwrap_or_else(|_| base.join(".NeuroStrata/kge").to_string_lossy().to_string());
+    let scope_dir = std::path::PathBuf::from(&kge_dir).join(&scope);
 
     let mut entity_ids: Vec<String> = Vec::new();
     let mut edges: Vec<(String, EdgeType, String)> = Vec::new();
 
-    // Load `.NeuroStrata/graph/graph.json` from current working directory.
+    // Load `.NeuroStrata/graph/graph.json`.
     // NEUROSTRATA_KGE_GRAPH_DIR overrides the graph source dir; without it the
-    // default stays cwd-relative, exactly as the README documents.
+    // default stays project/cwd-relative.
     let graph_path = match std::env::var("NEUROSTRATA_KGE_GRAPH_DIR") {
         Ok(dir) => std::path::PathBuf::from(dir).join("graph.json"),
-        Err(_) => std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
-            .join(".NeuroStrata/graph/graph.json"),
+        Err(_) => base.join(".NeuroStrata/graph/graph.json"),
     };
+    if !graph_path.exists() {
+        anyhow::bail!(
+            "KGE graph snapshot not found at '{}'; run `neurostrata-mcp export-graph` first",
+            graph_path.display()
+        );
+    }
     if graph_path.exists() {
         let content = std::fs::read_to_string(&graph_path)?;
         let json: serde_json::Value = serde_json::from_str(&content)?;
@@ -607,7 +634,7 @@ pub fn cli_train(
                 if all {
                     collected.insert(id_str.clone());
                 } else {
-                    let in_scope = ns_val.map_or(true, |ns| ns == scope || ns.is_empty())
+                    let in_scope = ns_val.is_none_or(|ns| ns == scope || ns.is_empty())
                         || id_str.starts_with(&format!("{}::", scope));
                     if in_scope {
                         collected.insert(id_str.clone());
@@ -640,21 +667,20 @@ pub fn cli_train(
                 .or_else(|| e.get("type"))
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str) {
-                if collected.contains(&s) && collected.contains(&t) {
-                    if let Ok(et) = rel.parse::<EdgeType>() {
-                        if matches!(
-                            et,
-                            EdgeType::Governs
-                                | EdgeType::Contains
-                                | EdgeType::RelatesTo
-                                | EdgeType::DependsOn
-                                | EdgeType::ExtractedFrom
-                        ) {
-                            edges.push((s.clone(), et, t.clone()));
-                        }
-                    }
-                }
+            if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str)
+                && collected.contains(&s)
+                && collected.contains(&t)
+                && let Ok(et) = rel.parse::<EdgeType>()
+                && matches!(
+                    et,
+                    EdgeType::Governs
+                        | EdgeType::Contains
+                        | EdgeType::RelatesTo
+                        | EdgeType::DependsOn
+                        | EdgeType::ExtractedFrom
+                )
+            {
+                edges.push((s.clone(), et, t.clone()));
             }
         }
         // Ensure all edge endpoints are in entity_ids
@@ -672,10 +698,14 @@ pub fn cli_train(
     }
 
     if entity_ids.len() < 2 {
-        tracing::warn!("namespace '{}' has fewer than 2 entities ({}); KGE training using minimal bootstrap pair", scope, entity_ids.len());
-        entity_ids = vec!["entity1".to_string(), "entity2".to_string()];
-        edges = vec![];
+        anyhow::bail!(
+            "namespace '{}' has fewer than 2 entities ({}) in '{}'; cannot train KGE model",
+            scope,
+            entity_ids.len(),
+            graph_path.display()
+        );
     }
+    std::fs::create_dir_all(&scope_dir)?;
 
     // Train the KgeModel using real triples and entities
     let model = KgeModel::train(
@@ -705,39 +735,49 @@ pub fn cli_train(
 
     // Also mirror to <db_path_parent>/kge/<scope>/ (spec §5.9) when NEUROSTRATA_KGE_DIR is not overridden,
     // so the background daemon (whose cwd may differ from the project directory) loads the trained artifact.
-    if std::env::var("NEUROSTRATA_KGE_DIR").is_err() {
-        if let Ok(cfg) = crate::config::Config::from_default_path() {
-            let (db_model_path, db_meta_path) =
-                artifact_paths(std::path::Path::new(&cfg.db_path), scope);
-            if db_model_path != model_path {
-                if let Err(e) = model.save(
-                    &db_model_path,
-                    &db_meta_path,
-                    epochs,
-                    edges.len(),
-                    model.final_loss,
-                    Some(effective_weight),
-                ) {
-                    tracing::warn!(
-                        "Failed to mirror KGE model artifact to {}: {e}",
-                        db_model_path.display()
-                    );
-                }
-            }
+    if std::env::var("NEUROSTRATA_KGE_DIR").is_err()
+        && let Ok(cfg) = crate::config::Config::from_default_path()
+    {
+        let (db_model_path, db_meta_path) =
+            artifact_paths(std::path::Path::new(&cfg.db_path), &scope);
+        if db_model_path != model_path
+            && let Err(e) = model.save(
+                &db_model_path,
+                &db_meta_path,
+                epochs,
+                edges.len(),
+                model.final_loss,
+                Some(effective_weight),
+            )
+        {
+            tracing::warn!(
+                "Failed to mirror KGE model artifact to {}: {e}",
+                db_model_path.display()
+            );
         }
     }
 
     // Print summary
-    println!(
-        "Trained KGE model for '{}': entities={}, edges={}, dim={}, epochs={}, loss={}",
+    if !quiet {
+        println!(
+            "Trained KGE model for '{}': entities={}, edges={}, dim={}, epochs={}, loss={}",
+            scope,
+            entity_ids.len(),
+            edges.len(),
+            dim,
+            epochs,
+            model.final_loss
+        );
+    }
+    Ok(KgeTrainReport {
         scope,
-        entity_ids.len(),
-        edges.len(),
-        dim,
         epochs,
-        model.final_loss
-    );
-    Ok(())
+        dim,
+        kge_weight: effective_weight,
+        triples: edges.len(),
+        entities: entity_ids.len(),
+        final_loss: model.final_loss,
+    })
 }
 
 /// Env var reader: `NEUROSTRATA_KGE_WEIGHT` — structural weight, clamped [0, 0.3].
@@ -769,10 +809,11 @@ pub fn artifact_paths(
 pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel> {
     // Layout 1: `<db_parent>/kge/<scope>/`.
     let (model_path, meta_path) = artifact_paths(db_path, scope);
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
 
     // Layout 2: `.NeuroStrata/kge/<scope>/` under cwd, or NEUROSTRATA_KGE_DIR.
@@ -786,10 +827,11 @@ pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel
         });
     let model_path = kge_dir.join(scope).join("model.bin");
     let meta_path = kge_dir.join(scope).join("meta.json");
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
     None
 }
@@ -799,11 +841,14 @@ mod tests {
     use super::*;
 
     // Basic structure presence — prevents hidden-stub regression.
+    // The point of the test is that the constants have these values; the
+    // assertions are constant by design.
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn kge_constants_defined() {
         assert_eq!(DEFAULT_DIM, 64);
         assert_eq!(DEFAULT_EPOCHS, 50);
-        assert!(DEFAULT_KGE_WEIGHT > 0.0 && DEFAULT_KGE_WEIGHT <= 0.3);
+        const { assert!(DEFAULT_KGE_WEIGHT > 0.0 && DEFAULT_KGE_WEIGHT <= 0.3) };
         assert_eq!(EdgeType::count(), 5);
     }
 
@@ -880,9 +925,7 @@ mod tests {
         meta["version"] = serde_json::Value::String("2.0".into());
         std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
 
-        let err = KgeModel::load(&model_path, &meta_path)
-            .err()
-            .expect("version mismatch must bail");
+        let err = KgeModel::load(&model_path, &meta_path).expect_err("version mismatch must bail");
         assert!(
             err.to_string().contains("does not match metadata version"),
             "unexpected error: {}",
@@ -894,11 +937,11 @@ mod tests {
     // Argon review checkpoints: env parsing + artifact path (not hidden stubs).
     #[test]
     fn kge_env_parsing_and_artifact_paths() {
-        std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.25");
+        unsafe { std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.25") };
         assert!(kge_weight_from_env() - 0.25 < 1e-6);
-        std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.99");
+        unsafe { std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.99") };
         assert!(kge_weight_from_env() <= 0.3 + 1e-6);
-        std::env::remove_var("NEUROSTRATA_KGE_WEIGHT");
+        unsafe { std::env::remove_var("NEUROSTRATA_KGE_WEIGHT") };
         assert!(kge_weight_from_env() - DEFAULT_KGE_WEIGHT < 1e-6);
 
         let (model_path, meta_path) =
@@ -907,17 +950,47 @@ mod tests {
         assert!(meta_path.ends_with("kge/ns/meta.json"));
     }
 
+    static KGE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct KgeEnvGuard {
+        kge_dir: Option<std::ffi::OsString>,
+        graph_dir: Option<std::ffi::OsString>,
+    }
+
+    impl KgeEnvGuard {
+        fn set(kge_dir: &std::path::Path, graph_dir: &std::path::Path) -> Self {
+            let prev = Self {
+                kge_dir: std::env::var_os("NEUROSTRATA_KGE_DIR"),
+                graph_dir: std::env::var_os("NEUROSTRATA_KGE_GRAPH_DIR"),
+            };
+            unsafe {
+                std::env::set_var("NEUROSTRATA_KGE_DIR", kge_dir);
+                std::env::set_var("NEUROSTRATA_KGE_GRAPH_DIR", graph_dir);
+            }
+            prev
+        }
+    }
+
+    impl Drop for KgeEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.kge_dir {
+                    Some(v) => std::env::set_var("NEUROSTRATA_KGE_DIR", v),
+                    None => std::env::remove_var("NEUROSTRATA_KGE_DIR"),
+                }
+                match &self.graph_dir {
+                    Some(v) => std::env::set_var("NEUROSTRATA_KGE_GRAPH_DIR", v),
+                    None => std::env::remove_var("NEUROSTRATA_KGE_GRAPH_DIR"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn cli_train_extracts_from_graph_json_and_saves_model() {
+        let _lock = KGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp_dir = tempfile::tempdir().unwrap();
-        std::env::set_var(
-            "NEUROSTRATA_KGE_DIR",
-            tmp_dir
-                .path()
-                .join(".NeuroStrata/kge")
-                .to_string_lossy()
-                .to_string(),
-        );
+        let kge_dir = tmp_dir.path().join(".NeuroStrata/kge");
         let graph_dir = tmp_dir.path().join(".NeuroStrata/graph");
         std::fs::create_dir_all(&graph_dir).unwrap();
         let graph_json = serde_json::json!({
@@ -932,23 +1005,9 @@ mod tests {
             ]
         });
         std::fs::write(graph_dir.join("graph.json"), graph_json.to_string()).unwrap();
-        // The graph source is overridable by env, so this test never needs to
-        // chdir the whole test process into a self-deleting TempDir — that
-        // used to orphan every other test thread's working directory.
-        std::env::set_var(
-            "NEUROSTRATA_KGE_GRAPH_DIR",
-            graph_dir.to_string_lossy().to_string(),
-        );
-        std::env::set_var(
-            "NEUROSTRATA_KGE_DIR",
-            tmp_dir
-                .path()
-                .join(".NeuroStrata/kge")
-                .to_string_lossy()
-                .to_string(),
-        );
+        let _env = KgeEnvGuard::set(&kge_dir, &graph_dir);
         cli_train(Some("NeuroStrata"), false, Some(2), Some(8), None).unwrap();
-        let scope_dir = tmp_dir.path().join(".NeuroStrata/kge/NeuroStrata");
+        let scope_dir = kge_dir.join("NeuroStrata");
         assert!(
             scope_dir.join("model.bin").exists(),
             "model.bin should exist"
@@ -957,7 +1016,89 @@ mod tests {
             scope_dir.join("meta.json").exists(),
             "meta.json should exist"
         );
-        std::env::remove_var("NEUROSTRATA_KGE_DIR");
-        std::env::remove_var("NEUROSTRATA_KGE_GRAPH_DIR");
+    }
+
+    #[test]
+    fn cli_train_fails_closed_when_graph_json_missing() {
+        let _lock = KGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let kge_dir = tmp_dir.path().join(".NeuroStrata/kge");
+        let graph_dir = tmp_dir.path().join(".NeuroStrata/graph");
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        let _env = KgeEnvGuard::set(&kge_dir, &graph_dir);
+        let err = cli_train(Some("NeuroStrata"), false, Some(2), Some(8), None)
+            .expect_err("missing graph.json must fail closed");
+        assert!(
+            err.to_string().contains("not found"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !kge_dir.join("NeuroStrata").exists(),
+            "scope directory must not be created when graph.json is missing"
+        );
+    }
+
+    #[test]
+    fn cli_train_fails_closed_when_fewer_than_two_entities() {
+        let _lock = KGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let kge_dir = tmp_dir.path().join(".NeuroStrata/kge");
+        let graph_dir = tmp_dir.path().join(".NeuroStrata/graph");
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        let graph_json = serde_json::json!({
+            "nodes": [{"id":"ns::only","namespace":"NeuroStrata"}],
+            "edges": []
+        });
+        std::fs::write(graph_dir.join("graph.json"), graph_json.to_string()).unwrap();
+        let _env = KgeEnvGuard::set(&kge_dir, &graph_dir);
+        let err = cli_train(Some("NeuroStrata"), false, Some(2), Some(8), None)
+            .expect_err("single-entity graph must fail closed");
+        assert!(
+            err.to_string().contains("fewer than 2 entities"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !kge_dir.join("NeuroStrata/model.bin").exists(),
+            "model.bin must not be created with fewer than 2 entities"
+        );
+    }
+
+    #[test]
+    fn train_for_scope_reports_actual_params_and_uses_project_root() {
+        let _lock = KGE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let project_root = tmp.path().join("proj");
+        let graph_dir = project_root.join(".NeuroStrata/graph");
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        let graph_json = serde_json::json!({
+            "nodes": [
+                {"id":"NeuroStrata::a","namespace":"NeuroStrata"},
+                {"id":"NeuroStrata::b","namespace":"NeuroStrata"}
+            ],
+            "edges": [
+                {"source":"NeuroStrata::a","target":"NeuroStrata::b","rel_type":"GOVERNS"}
+            ]
+        });
+        std::fs::write(graph_dir.join("graph.json"), graph_json.to_string()).unwrap();
+        let kge_dir = tmp.path().join("kge");
+        let _env = KgeEnvGuard::set(&kge_dir, &graph_dir);
+        let report = train_for_scope(
+            Some("NeuroStrata"),
+            false,
+            Some(3),
+            Some(8),
+            Some(0.2),
+            Some(&project_root),
+            true,
+        )
+        .expect("train_for_scope should succeed");
+        assert_eq!(report.scope, "NeuroStrata");
+        assert_eq!(report.epochs, 3);
+        assert_eq!(report.dim, 8);
+        assert!((report.kge_weight - 0.2).abs() < 1e-6);
+        assert_eq!(report.entities, 2);
+        assert_eq!(report.triples, 1);
+        assert!(kge_dir.join("NeuroStrata/model.bin").exists());
+        assert!(kge_dir.join("NeuroStrata/meta.json").exists());
     }
 }

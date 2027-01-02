@@ -1,0 +1,13 @@
+diff --git a/src/learning/trainer.rs b/src/learning/trainer.rs
+index 00000000..00000000 100644
+--- a/src/learning/trainer.rs
++++ b/src/learning/trainer.rs
+@@ -885,7 +885,7 @@ impl Trainer {
+         }
+         let cand_bundle = safe_candidate_bundle_dir(&self.runtime.model_cache, version)?;
+         let root_cache = &self.runtime.model_cache;
+-        copy_bundle_to_root_cache(&cand_bundle, root_cache)?;
++        let _ = copy_bundle_to_root_cache(&cand_bundle, root_cache);
+         tracing::debug!(candidate = %version, score = score, "promoting candidate report");
+         manifest.previous_good_version = manifest.active_version.clone();
+         manifest.active_version = Some(version.to_string());

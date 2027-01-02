@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -103,6 +103,11 @@ pub struct WriteBackSnapshot {
 #[async_trait]
 pub trait DataConnector: Send + Sync {
     fn connector_id(&self) -> &str;
+    /// Whether this connector accepts dynamic `register_pool` calls during kernel hydration.
+    /// Fixed-schema connectors return `false` so hydration reuses their existing `pool_id`.
+    fn supports_pool_registration(&self) -> bool {
+        false
+    }
     async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema>;
     async fn register_pool(&self, schema: DataPoolSchema) -> Result<DataPoolSchema> {
         let _ = schema;
@@ -220,12 +225,11 @@ impl DataConnectorRegistry {
         if let Ok(schemas) = serde_json::from_str::<Vec<DataPoolSchema>>(&raw) {
             return schemas;
         }
-        if let Ok(wrapper) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = wrapper.get("pools") {
-                if let Ok(schemas) = serde_json::from_value::<Vec<DataPoolSchema>>(arr.clone()) {
-                    return schemas;
-                }
-            }
+        if let Ok(wrapper) = serde_json::from_str::<Value>(&raw)
+            && let Some(arr) = wrapper.get("pools")
+            && let Ok(schemas) = serde_json::from_value::<Vec<DataPoolSchema>>(arr.clone())
+        {
+            return schemas;
         }
         Vec::new()
     }
@@ -326,6 +330,7 @@ impl InMemoryPoolConnector {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn seed_records(&self, pool_id: &str, pointer_uri: &str, records: Vec<Value>) {
         let mut pools = self.pools.write().unwrap();
         let pool = pools
@@ -401,6 +406,10 @@ impl DataConnector for InMemoryPoolConnector {
         &self.id
     }
 
+    fn supports_pool_registration(&self) -> bool {
+        true
+    }
+
     async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema> {
         let pools = self.pools.read().unwrap();
         match pools.get(pool_id) {
@@ -468,7 +477,22 @@ impl DataConnector for InMemoryPoolConnector {
             all_records[start..std::cmp::min(end, all_records.len())].to_vec()
         };
         let slice_sha = InMemoryPoolConnector::compute_slice_sha256(&slice);
-        let payload_bytes = serde_json::to_vec(&slice).map(|v| v.len()).unwrap_or(0) as u32;
+        let payload_bytes_usize = serde_json::to_vec(&slice)
+            .map_err(|e| anyhow!("failed to serialize slice: {e}"))?
+            .len();
+        let payload_bytes = u32::try_from(payload_bytes_usize).map_err(|_| {
+            anyhow!(
+                "slice payload size {} exceeds u32::MAX",
+                payload_bytes_usize
+            )
+        })?;
+        if payload_bytes > max_bytes {
+            return Err(anyhow!(
+                "slice payload size {} exceeds requested max_bytes {}",
+                payload_bytes,
+                max_bytes
+            ));
+        }
         Ok(DataSlicePayload {
             pointer_id: pointer_uri.to_string(),
             connector_id: self.connector_id().to_string(),
@@ -495,7 +519,7 @@ impl DataConnector for InMemoryPoolConnector {
         let pool = pools
             .get_mut(pool_id)
             .ok_or_else(|| anyhow!("pool '{}' not found", pool_id))?;
-        let idempotency_key = effect_dedup_key(&req, pointer_uri);
+        let idempotency_key = effect_dedup_key(req, pointer_uri);
         if pool.schema.access_mode == DataPoolAccessMode::ReadOnly {
             return Err(anyhow!("pool '{}' is read-only", pool_id));
         }
@@ -517,14 +541,18 @@ impl DataConnector for InMemoryPoolConnector {
         })?;
         let prior_records = all_records.clone();
         let current_source_sha = InMemoryPoolConnector::compute_source_sha256(all_records);
-        if let Some(expected) = &req.expected_source_sha256 {
-            if !source_digest_matches(expected, all_records.as_slice()) {
-                return Err(anyhow!(
-                    "CAS conflict: expected source sha256 {}, got {}",
-                    expected,
-                    current_source_sha
-                ));
-            }
+        // F6: capture the legacy digest of the same pre-mutation records the
+        // current-encoding digest describes; hashing after the append would
+        // report the post-effect state as "prior".
+        let prior_source_sha256_legacy = hash_records_sha256_legacy(all_records.as_slice());
+        if let Some(expected) = &req.expected_source_sha256
+            && !source_digest_matches(expected, all_records.as_slice())
+        {
+            return Err(anyhow!(
+                "CAS conflict: expected source sha256 {}, got {}",
+                expected,
+                current_source_sha
+            ));
         }
         let operation = req.operation.to_lowercase();
         match operation.as_str() {
@@ -559,7 +587,7 @@ impl DataConnector for InMemoryPoolConnector {
             idempotency_key: req.idempotency_key.clone(),
             applied: true,
             prior_source_sha256: current_source_sha,
-            prior_source_sha256_legacy: hash_records_sha256_legacy(&all_records),
+            prior_source_sha256_legacy,
             new_source_sha256: new_source_sha,
             details: format!("{} applied", req.operation),
         };
@@ -590,10 +618,10 @@ impl DataConnector for InMemoryPoolConnector {
         // rejected stays out of later snapshots (and therefore out of the
         // durable row).
         let mut idempotency = HashMap::new();
-        if let Some(key) = entry.last_receipt_keys.get(pointer_uri) {
-            if let Some(receipt) = entry.idempotency.get(key) {
-                idempotency.insert(key.clone(), receipt.clone());
-            }
+        if let Some(key) = entry.last_receipt_keys.get(pointer_uri)
+            && let Some(receipt) = entry.idempotency.get(key)
+        {
+            idempotency.insert(key.clone(), receipt.clone());
         }
         Ok(Some(WriteBackSnapshot {
             prior_records,
@@ -721,8 +749,7 @@ impl JsonFilePoolConnector {
                 let parent_canonical = parent
                     .canonicalize()
                     .unwrap_or_else(|_| parent.to_path_buf());
-                let canonical = parent_canonical.join(file_name);
-                canonical
+                parent_canonical.join(file_name)
             }
         };
         if !canonical.starts_with(&root_canonical) {
@@ -785,6 +812,10 @@ impl DataConnector for JsonFilePoolConnector {
         &self.id
     }
 
+    fn supports_pool_registration(&self) -> bool {
+        true
+    }
+
     async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema> {
         let pools = self.pools.read().unwrap();
         match pools.get(pool_id) {
@@ -832,7 +863,22 @@ impl DataConnector for JsonFilePoolConnector {
             all_records[start..std::cmp::min(end, all_records.len())].to_vec()
         };
         let slice_sha = JsonFilePoolConnector::compute_sha(&slice);
-        let payload_bytes = serde_json::to_vec(&slice).map(|v| v.len()).unwrap_or(0) as u32;
+        let payload_bytes_usize = serde_json::to_vec(&slice)
+            .map_err(|e| anyhow!("failed to serialize slice: {e}"))?
+            .len();
+        let payload_bytes = u32::try_from(payload_bytes_usize).map_err(|_| {
+            anyhow!(
+                "slice payload size {} exceeds u32::MAX",
+                payload_bytes_usize
+            )
+        })?;
+        if payload_bytes > max_bytes {
+            return Err(anyhow!(
+                "slice payload size {} exceeds requested max_bytes {}",
+                payload_bytes,
+                max_bytes
+            ));
+        }
         Ok(DataSlicePayload {
             pointer_id: pointer_uri.to_string(),
             connector_id: self.connector_id().to_string(),
@@ -855,7 +901,7 @@ impl DataConnector for JsonFilePoolConnector {
         pointer_uri: &str,
         req: &ExternalEffectRequest,
     ) -> Result<ExternalEffectReceipt> {
-        let idempotency_key = format!("{}::{}", pool_id, effect_dedup_key(&req, pointer_uri));
+        let idempotency_key = format!("{}::{}", pool_id, effect_dedup_key(req, pointer_uri));
         let mut idem = self.idempotency.write().unwrap();
         let schema = {
             let pools = self.pools.read().unwrap();
@@ -873,14 +919,17 @@ impl DataConnector for JsonFilePoolConnector {
         let path = self.resolve_path(pointer_uri)?;
         let mut all_records = JsonFilePoolConnector::read_json_file(&path)?;
         let current_source_sha = JsonFilePoolConnector::compute_sha(&all_records);
-        if let Some(expected) = &req.expected_source_sha256 {
-            if !source_digest_matches(expected, all_records.as_slice()) {
-                return Err(anyhow!(
-                    "CAS conflict: expected source sha256 {}, got {}",
-                    expected,
-                    current_source_sha
-                ));
-            }
+        // F6: capture the legacy digest of the same pre-mutation records the
+        // current-encoding digest describes, before any write reaches disk.
+        let prior_source_sha256_legacy = hash_records_sha256_legacy(&all_records);
+        if let Some(expected) = &req.expected_source_sha256
+            && !source_digest_matches(expected, all_records.as_slice())
+        {
+            return Err(anyhow!(
+                "CAS conflict: expected source sha256 {}, got {}",
+                expected,
+                current_source_sha
+            ));
         }
         let operation = req.operation.to_lowercase();
         match operation.as_str() {
@@ -913,7 +962,7 @@ impl DataConnector for JsonFilePoolConnector {
             idempotency_key: req.idempotency_key.clone(),
             applied: true,
             prior_source_sha256: current_source_sha,
-            prior_source_sha256_legacy: hash_records_sha256_legacy(&all_records),
+            prior_source_sha256_legacy,
             new_source_sha256: new_source_sha,
             details: format!("{} applied to {}", req.operation, path.display()),
         };
@@ -947,7 +996,6 @@ impl JsonFilePoolConnector {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
     use tokio::runtime::Runtime;
 
     fn rt() -> Runtime {
@@ -1016,7 +1064,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_connector_rejection() {
-        let mut reg = DataConnectorRegistry::new();
+        let reg = DataConnectorRegistry::new();
         let c1: Arc<dyn DataConnector> = Arc::new(InMemoryPoolConnector::new());
         let c2: Arc<dyn DataConnector> = Arc::new(InMemoryPoolConnector::new());
         reg.register(c1).unwrap();
@@ -1318,9 +1366,10 @@ mod tests {
         let err = rt
             .block_on(c.resolve_slice("jp", "/etc/passwd", 0, 10, 1024))
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("must be relative to workspace root"));
+        assert!(
+            err.to_string()
+                .contains("must be relative to workspace root")
+        );
         let req = ExternalEffectRequest {
             pointer_id: "../outside.json".into(),
             operation: "append".into(),
@@ -1383,5 +1432,60 @@ mod tests {
         let mem_conn = reg.get("memory_pool").unwrap();
         let mem_default = rt.block_on(mem_conn.describe_pool("default")).unwrap();
         assert_eq!(mem_default.access_mode, DataPoolAccessMode::ReadWrite);
+    }
+
+    #[test]
+    fn test_inmemory_resolve_slice_rejects_payload_exceeding_max_bytes() {
+        let rt = rt();
+        let c = InMemoryPoolConnector::new();
+        c.upsert_pool(DataPoolSchema {
+            connector_id: "memory_pool".into(),
+            pool_id: "p".into(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec![],
+            max_slice_rows: 10,
+            max_slice_bytes: 1024,
+            description: "test".into(),
+        });
+        c.seed_records(
+            "p",
+            "uri",
+            vec![json!({"data": "abcdefghijklmnopqrstuvwxyz"})],
+        );
+        let err = rt
+            .block_on(c.resolve_slice("p", "uri", 0, 1, 8))
+            .expect_err("payload exceeding max_bytes must fail");
+        assert!(
+            err.to_string().contains("exceeds requested max_bytes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_json_file_resolve_slice_rejects_payload_exceeding_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("items.json"),
+            serde_json::to_string(&json!([{"data": "abcdefghijklmnopqrstuvwxyz"}])).unwrap(),
+        )
+        .unwrap();
+        let rt = rt();
+        let c = JsonFilePoolConnector::new(dir.path().to_path_buf());
+        c.register_pool(DataPoolSchema {
+            connector_id: "json_file".into(),
+            pool_id: "jp".into(),
+            access_mode: DataPoolAccessMode::ReadOnly,
+            entity_types: vec![],
+            max_slice_rows: 10,
+            max_slice_bytes: 1024,
+            description: "test".into(),
+        });
+        let err = rt
+            .block_on(c.resolve_slice("jp", "items.json", 0, 1, 8))
+            .expect_err("payload exceeding max_bytes must fail");
+        assert!(
+            err.to_string().contains("exceeds requested max_bytes"),
+            "unexpected error: {err}"
+        );
     }
 }

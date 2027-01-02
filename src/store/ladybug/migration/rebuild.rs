@@ -1,3 +1,5 @@
+use crate::store::ladybug::REBUILD_COMMIT_SENTINEL;
+use crate::store::ladybug::RowResult;
 use crate::store::ladybug::catalog_tables;
 use crate::store::ladybug::escape_ladybug_string;
 #[cfg(test)]
@@ -5,8 +7,6 @@ use crate::store::ladybug::fault_injection;
 use crate::store::ladybug::migration_value_string;
 use crate::store::ladybug::table_exists_checked;
 use crate::store::ladybug::validate_rebuild_ledger_row;
-use crate::store::ladybug::RowResult;
-use crate::store::ladybug::REBUILD_COMMIT_SENTINEL;
 use anyhow::Result;
 use lbug::Connection;
 use std::collections::HashMap;

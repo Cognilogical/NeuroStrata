@@ -1,3 +1,26 @@
+use super::ALIAS_MIGRATION_STATE_TABLE;
+use super::Arc;
+use super::ArmRequest;
+use super::CheckpointLatch;
+use super::Dirty;
+use super::HashMap;
+use super::LATCHED_CLOSE_OPEN_HINT;
+use super::LadybugStore;
+use super::LegacyPrimaryKeyMigrationError;
+#[cfg(test)]
+use super::MemoryPayload;
+use super::MigrationReport;
+use super::OpenProvenance;
+use super::PathBuf;
+use super::RecoveryArmId;
+use super::Result;
+use super::RowResult;
+use super::STAGING_TTL_SECS;
+use super::StoreLimits;
+use super::SystemConfig;
+#[cfg(test)]
+use super::TestCleanupDir;
+use super::WalSide;
 use super::alias_migration_complete;
 #[cfg(test)]
 use super::cypher_float_array;
@@ -22,29 +45,6 @@ use super::run_recovery_arm;
 use super::store_fault_key;
 use super::table_exists_checked;
 use super::verifying_config_for;
-use super::Arc;
-use super::ArmRequest;
-use super::CheckpointLatch;
-use super::Dirty;
-use super::HashMap;
-use super::LadybugStore;
-use super::LegacyPrimaryKeyMigrationError;
-#[cfg(test)]
-use super::MemoryPayload;
-use super::MigrationReport;
-use super::OpenProvenance;
-use super::PathBuf;
-use super::RecoveryArmId;
-use super::Result;
-use super::RowResult;
-use super::StoreLimits;
-use super::SystemConfig;
-#[cfg(test)]
-use super::TestCleanupDir;
-use super::WalSide;
-use super::ALIAS_MIGRATION_STATE_TABLE;
-use super::LATCHED_CLOSE_OPEN_HINT;
-use super::STAGING_TTL_SECS;
 
 /// The embedder config folder of a `for_testing` store: `<name>.embed-config`
 /// beside the database. Built from the database's canonical path (the
@@ -361,12 +361,9 @@ impl LadybugStore {
             lexical_loaded: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
             lexical_epoch: std::sync::atomic::AtomicU64::new(0),
             lexical_refresh_lock: tokio::sync::Mutex::new(()),
-            metrics: Arc::new(
-                crate::time_series::TimeSeriesStore::new(
-                    crate::time_series::SeriesConfig::default(),
-                )
-                .with_anomaly_callback(std::sync::Arc::new(|_key, _sample| {})),
-            ),
+            metrics: Arc::new(crate::time_series::TimeSeriesStore::new(
+                crate::time_series::SeriesConfig::default(),
+            )),
             tantivy_lexical: Arc::new(std::sync::RwLock::new(None)),
             embedding_registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             embed_config_dir: crate::embed::config_dir(),
@@ -495,18 +492,17 @@ impl LadybugStore {
     ) -> Result<Option<String>> {
         if let Some((scoped_namespace, generation, _)) =
             crate::parser::generation::split_scoped_id(requested_id)
+            && scoped_namespace == namespace
         {
-            if scoped_namespace == namespace {
-                if self.is_staging_generation(namespace, generation).await {
-                    return Ok(None);
-                }
-                let namespace = namespace.to_string();
-                if self
-                    .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
-                    .await?
-                {
-                    return Ok(None);
-                }
+            if self.is_staging_generation(namespace, generation).await {
+                return Ok(None);
+            }
+            let namespace = namespace.to_string();
+            if self
+                .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
+                .await?
+            {
+                return Ok(None);
             }
         }
         let canonical_id = crate::parser::ingest::qualified_id(

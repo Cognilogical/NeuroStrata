@@ -1,4 +1,4 @@
-use super::{git_stdout_in, hook_bash, write_exec_hook, SCAFFOLDED_PRE_PUSH_HOOK};
+use super::{SCAFFOLDED_PRE_PUSH_HOOK, git_stdout_in, hook_bash, write_exec_hook};
 
 const STUB: &str = r#"#!/bin/sh
 echo "$*" >> "$STUB_LOG"

@@ -8,7 +8,7 @@
 //! SHA-256 digests are written.
 
 use fs2::FileExt as _;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -29,6 +29,7 @@ pub const MAX_RETURNED_IDS: usize = 32;
 
 /// Exact R6 receipt field set. Tests pin this so an accidental raw field or a
 /// missing attribution field cannot drift in silently.
+#[allow(dead_code)]
 pub const RECEIPT_FIELD_NAMES: &[&str] = &[
     "event_id",
     "ts",
@@ -240,10 +241,10 @@ fn mutate_session_ledger_inner<F>(path: &std::path::Path, namespace: &str, mutat
 where
     F: FnOnce(&mut Value),
 {
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
     }
     let mut doc: Value = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<Value>(&text) {
@@ -322,10 +323,10 @@ pub fn append_event(doc: &mut Value, mut event: Value) {
     // Defense in depth: bound `returned_ids` even on events built by hand, not
     // only through `ReceiptFields::new`. The ledger can never grow without bound
     // from a single oversized response.
-    if let Some(ids) = event.get_mut("returned_ids").and_then(Value::as_array_mut) {
-        if ids.len() > MAX_RETURNED_IDS {
-            ids.truncate(MAX_RETURNED_IDS);
-        }
+    if let Some(ids) = event.get_mut("returned_ids").and_then(Value::as_array_mut)
+        && ids.len() > MAX_RETURNED_IDS
+    {
+        ids.truncate(MAX_RETURNED_IDS);
     }
     let events = doc
         .get_mut("events")
@@ -361,6 +362,7 @@ pub fn bump_tool_invocation(doc: &mut Value, tool: &str) {
 /// Model the SynapticMesh export filter over candidate rows. Only rows whose
 /// `memory_type` is in the shareable allowlist can leave the machine; receipts
 /// carry no `memory_type`, so zero receipt rows are ever exported.
+#[allow(dead_code)]
 pub fn mesh_exportable_rows(rows: &[Value], shareable_types: &[&str]) -> Vec<Value> {
     rows.iter()
         .filter(|row| {
@@ -376,10 +378,9 @@ pub fn mesh_exportable_rows(rows: &[Value], shareable_types: &[&str]) -> Vec<Val
 /// Derive the honest receipt status from a tool's REAL returned text. This is
 /// only ever called AFTER the handler returns — never at dispatch time — so an
 /// unsupported/empty/failed outcome cannot be recorded as `success`.
+/// UNSUPPORTED is checked FIRST (before isError) because an unsupported
+/// operation is a valid control-flow outcome, not a failure.
 pub fn derive_status(result_text: &str, is_error: bool) -> ReceiptStatus {
-    if is_error {
-        return ReceiptStatus::Failed;
-    }
     let lower = result_text.to_ascii_lowercase();
     if lower.contains("\"unsupported\":true")
         || lower.contains("\"status\":\"unsupported\"")
@@ -387,15 +388,19 @@ pub fn derive_status(result_text: &str, is_error: bool) -> ReceiptStatus {
     {
         return ReceiptStatus::Unsupported;
     }
+    if let Ok(v) = serde_json::from_str::<Value>(result_text)
+        && (v.get("unsupported").and_then(Value::as_bool) == Some(true)
+            || v.get("status").and_then(Value::as_str) == Some("unsupported"))
+    {
+        return ReceiptStatus::Unsupported;
+    }
+    if is_error {
+        return ReceiptStatus::Failed;
+    }
+    // A failed lookup still carries an empty result array (`query_failure_response`
+    // emits `{status:"failed", memories:[]}`). Failure outranks emptiness:
+    // counting it as genuine coverage would inflate coverage/diversity.
     if let Ok(v) = serde_json::from_str::<Value>(result_text) {
-        if v.get("unsupported").and_then(Value::as_bool) == Some(true)
-            || v.get("status").and_then(Value::as_str) == Some("unsupported")
-        {
-            return ReceiptStatus::Unsupported;
-        }
-        // A failed lookup still carries an empty result array (`query_failure_response`
-        // emits `{status:"failed", memories:[]}`). Failure outranks emptiness:
-        // counting it as genuine coverage would inflate coverage/diversity.
         if v.get("status").and_then(Value::as_str) == Some("failed")
             || v.get("error")
                 .and_then(Value::as_str)
@@ -458,10 +463,10 @@ fn is_ask_verdict(v: &Value) -> bool {
 
 /// Append a non-empty id, bounded to [`MAX_RETURNED_IDS`]. No raw text is kept.
 fn push_bounded(ids: &mut Vec<String>, id: Option<&str>) {
-    if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
-        if ids.len() < MAX_RETURNED_IDS {
-            ids.push(id.to_string());
-        }
+    if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty())
+        && ids.len() < MAX_RETURNED_IDS
+    {
+        ids.push(id.to_string());
     }
 }
 
@@ -719,6 +724,7 @@ pub fn build_dispatch_receipt(
 /// receipt reads: the memories sent whole, across the files. `None` when no
 /// file was looked up (a control call, a refusal, every lookup failed), so
 /// such a call records nothing.
+#[allow(dead_code)]
 pub fn file_touch_receipt_text(reply: &str) -> Option<String> {
     let v: Value = serde_json::from_str(reply).ok()?;
     let files = v.get("files")?.as_array()?;
@@ -743,15 +749,15 @@ pub fn taxonomy_operation_fallback(
     is_taxonomy: bool,
     args: Option<&Value>,
 ) -> String {
-    if is_taxonomy && operation == "taxonomy" {
-        if let Some(op) = args
+    if is_taxonomy
+        && operation == "taxonomy"
+        && let Some(op) = args
             .and_then(|a| a.get("operation"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            return op.to_string();
-        }
+    {
+        return op.to_string();
     }
     operation.to_string()
 }
@@ -770,15 +776,15 @@ pub fn trigger_context_from_result(result_text: &str) -> (String, Vec<String>) {
             continue;
         };
         for action in actions {
-            if let Some(id) = action.get("trigger_id").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    triggers.insert(id.to_string());
-                }
+            if let Some(id) = action.get("trigger_id").and_then(Value::as_str)
+                && !id.trim().is_empty()
+            {
+                triggers.insert(id.to_string());
             }
-            if let Some(id) = action.get("action_id").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    action_ids.push(id.to_string());
-                }
+            if let Some(id) = action.get("action_id").and_then(Value::as_str)
+                && !id.trim().is_empty()
+            {
+                action_ids.push(id.to_string());
             }
         }
     }
@@ -1083,6 +1089,7 @@ mod tests {
         std::fs::write(&path, r#"{"namespace":"ns","queries":[],"events":[]}"#).unwrap();
         let lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(path.with_file_name("session_queries.json.lock"))
             .unwrap();

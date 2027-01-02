@@ -1,10 +1,10 @@
-use crate::store::ladybug::bare_id_of;
-use crate::store::ladybug::split_scoped_id;
 use crate::store::ladybug::DomainMatchMode;
 use crate::store::ladybug::HashMap;
 use crate::store::ladybug::HashSet;
 use crate::store::ladybug::MemoryPayload;
 use crate::store::ladybug::SearchResult;
+use crate::store::ladybug::bare_id_of;
+use crate::store::ladybug::split_scoped_id;
 
 /// The vector scan's widening floor: the lexical path's cap, kept here so
 /// search does not import lexical (a test keeps the two equal).
@@ -29,9 +29,9 @@ impl PrimaryPool {
             self.add(sr, domain_match, normative);
             return;
         };
-        let gen = split_scoped_id(&sr.id).map(|(_, g, _)| g).unwrap_or(0);
+        let generation_no = split_scoped_id(&sr.id).map(|(_, g, _)| g).unwrap_or(0);
         match self.best_by_bare.get(&bare) {
-            Some(&(existing_gen, idx)) if gen > existing_gen => {
+            Some(&(existing_gen, idx)) if generation_no > existing_gen => {
                 // Supersede the lower-generation entry in place.
                 self.all[idx] = sr.clone();
                 if domain_match {
@@ -42,11 +42,12 @@ impl PrimaryPool {
                         None => self.filtered.push(sr),
                     }
                 }
-                self.best_by_bare.insert(bare, (gen, idx));
+                self.best_by_bare.insert(bare, (generation_no, idx));
             }
             Some(_) => {}
             None => {
-                self.best_by_bare.insert(bare, (gen, self.all.len()));
+                self.best_by_bare
+                    .insert(bare, (generation_no, self.all.len()));
                 self.add(sr, domain_match, normative);
             }
         }

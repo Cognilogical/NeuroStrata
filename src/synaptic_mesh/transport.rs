@@ -1,5 +1,7 @@
 //! Pluggable `MeshTransport` trait and explicit-zero status surfaces for NeuroMesh.
 
+use serde::{Deserialize, Serialize};
+
 use crate::synaptic_mesh::frame::{MeshFrame, SyncHello, TaskLease};
 
 /// Explicit-zero transport health snapshot surfaced by `neurostrata-mcp mesh status`.
@@ -33,8 +35,10 @@ pub struct PublishReceipt {
     pub queued_in_wal: bool,
 }
 
-/// Outcome of distributed `task_claim` lease arbitration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Outcome of distributed `task_claim` lease arbitration. Serializable so
+/// transports can carry the verdict back over their wire protocol (the P2P
+/// transport answers lease requests with it inside the encrypted stream).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeaseVerdict {
     Acquired(TaskLease),
     HeldByPeer(TaskLease),
@@ -74,8 +78,9 @@ pub trait MeshTransport: Send + Sync {
     ) -> Result<tokio::sync::broadcast::Receiver<MeshFrame>, MeshTransportError>;
 
     /// Request missing frames from peers or local outbox based on `hello.peer_cursors`.
+    #[allow(dead_code)]
     async fn request_catchup(&self, hello: SyncHello)
-        -> Result<Vec<MeshFrame>, MeshTransportError>;
+    -> Result<Vec<MeshFrame>, MeshTransportError>;
 
     /// Deterministically arbitrate or renew a distributed Central Executive task lease.
     async fn acquire_or_renew_lease(
@@ -89,4 +94,11 @@ pub trait MeshTransport: Send + Sync {
 
     /// Register a peer endpoint discovered via handshake (`SyncHello`).
     fn register_peer_endpoint(&self, _endpoint: &str) {}
+
+    /// Register connectivity to a peer endpoint (`host:port`) by probing it.
+    async fn connect_peer(&self, _peer_addr: &str) -> Result<(), MeshTransportError> {
+        Err(MeshTransportError::Io(
+            "connect_peer is not supported by this transport".into(),
+        ))
+    }
 }

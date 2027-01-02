@@ -265,9 +265,11 @@ async fn only_the_task_worked_on_gets_the_handoff() {
     );
     let newer = task_of(&f.store, "t-new").await;
     let older = task_of(&f.store, "t-old").await;
-    assert!(notes(&newer)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact, ")));
+    assert!(
+        notes(&newer)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact, "))
+    );
     assert!(!notes(&older).iter().any(|n| n.starts_with("handoff (")));
 
     let reply = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 10).await;
@@ -393,10 +395,12 @@ async fn a_report_without_a_message_keeps_the_last_message_and_its_date() {
     late["occurred_at"] = json!(utc(NOW + 15));
     let reply = send(&f, "admin", late, NOW + 25).await;
     assert_eq!(reply["did"], json!([]), "{reply}");
-    assert!(notes(&task_of(&f.store, "t-1").await)
-        .pop()
-        .unwrap()
-        .contains("Wrote the parser"));
+    assert!(
+        notes(&task_of(&f.store, "t-1").await)
+            .pop()
+            .unwrap()
+            .contains("Wrote the parser")
+    );
 }
 
 #[tokio::test]
@@ -650,4 +654,66 @@ async fn a_successor_start_carries_the_predecessors_excerpt() {
         "the end lands"
     );
     assert_eq!(handoff_count(&task), 1, "the excerpt is not written twice");
+}
+
+/// A later handoff replaces the earlier one in its slot: the paged read finds
+/// the new text at the same index, ahead of notes written after it, and the
+/// history does not grow (neurostrata-7psu).
+#[tokio::test]
+async fn a_replaced_handoff_keeps_its_index_in_paged_reads() {
+    use crate::task::notes_page::{NotesPaging, put_page, put_recent};
+    let f = fixture().await;
+    seed(&f.store, "t-held", ("ses-a", None), &f.root(), NOW).await;
+    let mut compact = event("compact", "ses-a", &f.root());
+    compact["excerpt"] = json!("Wrote the parser");
+    send(&f, "admin", compact.clone(), NOW + 5).await;
+    let page_for = |task: &Value, query: &str| {
+        let notes = task["history"].as_array().unwrap().clone();
+        let mut obj = Map::new();
+        let paging = NotesPaging {
+            before: None,
+            limit: 5,
+            query: Some(query.to_lowercase()),
+        };
+        put_page(&mut obj, &notes, &paging);
+        obj
+    };
+    let task = task_of(&f.store, "t-held").await;
+    let first = page_for(&task, "wrote the parser");
+    let index = first["history"][0]["index"].as_u64().expect("index");
+    let count = first["history_count"].clone();
+
+    // Six later notes, then a compaction with news.
+    let mut stored = f.store.get(NS, "t-held").await.unwrap().unwrap();
+    for n in 0..6 {
+        stored.1.metadata["task"]["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "note": format!("note {n}"), "at": utc(NOW + 6 + n) }));
+    }
+    f.store
+        .upsert(NS, "t-held", stored.0, stored.1)
+        .await
+        .unwrap();
+    compact["excerpt"] = json!("Wrote the lexer");
+    send(&f, "admin", compact, NOW + 20).await;
+
+    let task = task_of(&f.store, "t-held").await;
+    let second = page_for(&task, "wrote the lexer");
+    assert_eq!(second["history"][0]["index"], json!(index), "{second:?}");
+    assert!(
+        page_for(&task, "wrote the parser")["history"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        second["history_count"].as_u64().unwrap(),
+        count.as_u64().unwrap() + 6
+    );
+    // The default read shows it as last_handoff: its index is below the
+    // latest five, though it is the newest note.
+    let mut obj = Map::new();
+    put_recent(&mut obj, task["history"].as_array().unwrap());
+    assert_eq!(obj["last_handoff"]["index"], json!(index), "{obj:?}");
 }

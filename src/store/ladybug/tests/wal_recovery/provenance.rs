@@ -1,8 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    allow_unverified_wal_recovery, plant_recoverable_wal_with_corrupted_tail, read_sidecar,
-    restore_model_env, restore_wal_env, serving_descriptor_dims, serving_descriptor_for,
-    store_state_fixture, store_state_payload, without_model_env, WAL_ENV_LOCK,
+    WAL_ENV_LOCK, allow_unverified_wal_recovery, plant_recoverable_wal_with_corrupted_tail,
+    read_sidecar, restore_model_env, restore_wal_env, serving_descriptor_dims,
+    serving_descriptor_for, store_state_fixture, store_state_payload, without_model_env,
 };
 use serde_json::json;
 
@@ -415,10 +415,10 @@ async fn unverified_wal_recovery_reopens_with_verifying_config_after_checkpoint(
             .expect("write probe row on recovered live session");
     let live_wal_header = std::fs::read(&wal_file).expect("live session wrote .wal");
     assert_eq!(
-            live_wal_header.get(16).copied(),
-            Some(1),
-            "live recovered session must run under verifying_config() (WAL header byte 16 enableChecksums == 1), not unverified_config() (#192)"
-        );
+        live_wal_header.get(16).copied(),
+        Some(1),
+        "live recovered session must run under verifying_config() (WAL header byte 16 enableChecksums == 1), not unverified_config() (#192)"
+    );
 
     drop(store);
     restore_wal_env(previous_wal);

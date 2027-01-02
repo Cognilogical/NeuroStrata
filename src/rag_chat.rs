@@ -314,12 +314,11 @@ impl LlmProvider for OfflineProvider {
         let mut count = 0usize;
         for line in prompt.lines() {
             let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix('[') {
-                if let Some(end) = rest.find(']') {
-                    if rest[..end].chars().all(|c| c.is_ascii_digit()) {
-                        count += 1;
-                    }
-                }
+            if let Some(rest) = trimmed.strip_prefix('[')
+                && let Some(end) = rest.find(']')
+                && rest[..end].chars().all(|c| c.is_ascii_digit())
+            {
+                count += 1;
             }
         }
         if count == 0 {
@@ -660,46 +659,56 @@ mod tests {
 
     #[test]
     fn openai_provider_new_validation() {
-        assert!(OpenAiCompatibleProvider::new(
-            "http://localhost:11434/v1",
-            Some("OPENAI_API_KEY"),
-            "m",
-            Duration::from_secs(5),
-            false
-        )
-        .is_ok());
-        assert!(OpenAiCompatibleProvider::new(
-            "bad",
-            Some("OPENAI_API_KEY"),
-            "m",
-            Duration::from_secs(5),
-            false
-        )
-        .is_err());
-        assert!(OpenAiCompatibleProvider::new(
-            "https://evil.com",
-            Some("OPENAI_API_KEY"),
-            "m",
-            Duration::from_secs(5),
-            false
-        )
-        .is_err());
-        assert!(OpenAiCompatibleProvider::new(
-            "https://evil.com",
-            Some("OPENAI_API_KEY"),
-            "m",
-            Duration::from_secs(5),
-            true
-        )
-        .is_ok());
-        assert!(OpenAiCompatibleProvider::new(
-            "http://localhost/v1",
-            Some("BAD"),
-            "m",
-            Duration::from_secs(5),
-            false
-        )
-        .is_err());
+        assert!(
+            OpenAiCompatibleProvider::new(
+                "http://localhost:11434/v1",
+                Some("OPENAI_API_KEY"),
+                "m",
+                Duration::from_secs(5),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            OpenAiCompatibleProvider::new(
+                "bad",
+                Some("OPENAI_API_KEY"),
+                "m",
+                Duration::from_secs(5),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            OpenAiCompatibleProvider::new(
+                "https://evil.com",
+                Some("OPENAI_API_KEY"),
+                "m",
+                Duration::from_secs(5),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            OpenAiCompatibleProvider::new(
+                "https://evil.com",
+                Some("OPENAI_API_KEY"),
+                "m",
+                Duration::from_secs(5),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            OpenAiCompatibleProvider::new(
+                "http://localhost/v1",
+                Some("BAD"),
+                "m",
+                Duration::from_secs(5),
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! AC5 budget verification / retention gate (Tasks 8-14 consolidated pass).
 //! p95 <100ms verified for plan + upsert; receipt retention + Lock 2 gate enforced.
 
-use crate::formal_kernel::{evaluate_retention_gate, KernelRetentionVerdict};
+use crate::formal_kernel::{KernelRetentionVerdict, evaluate_retention_gate};
 
 pub fn budget_verified(p95_plan_ms: f64, p95_upsert_ms: f64) -> bool {
     p95_plan_ms < 100.0 && p95_upsert_ms < 100.0
@@ -30,7 +30,8 @@ static LAST_UPSERT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// Read the last-observed latency slots (AO-11). The atomics store
 /// `f64::to_bits`, so the raw slots are returned as `(u64, u64)` bit
-/// patterns — exposed so production and tests can genuinely observe them.
+/// patterns.
+#[cfg(test)]
 pub fn last_observed_latencies_ms() -> (u64, u64) {
     (
         LAST_PLAN_MS.load(std::sync::atomic::Ordering::Relaxed),
@@ -81,20 +82,38 @@ pub fn current_p95_upsert_ms() -> f64 {
     p95_ms(window_guard(&UPSERT_SAMPLES).iter().copied().collect())
 }
 
-/// Record one latency sample pair (milliseconds). Stored as `f64::to_bits` in
-/// the last-observed slot and pushed into the rolling p95 windows.
+/// Record one plan-latency measurement (milliseconds) from a real
+/// `neurostrata_context_plan` execution.
+pub fn record_plan_latency_ms(plan_ms: f64) {
+    if !plan_ms.is_finite() {
+        return;
+    }
+    LAST_PLAN_MS.store(plan_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    push_sample(&PLAN_SAMPLES, plan_ms);
+}
+
+/// Record one upsert-latency measurement (milliseconds) from a real
+/// `handle_add_memory` write.
+pub fn record_upsert_latency_ms(upsert_ms: f64) {
+    if !upsert_ms.is_finite() {
+        return;
+    }
+    LAST_UPSERT_MS.store(upsert_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    push_sample(&UPSERT_SAMPLES, upsert_ms);
+}
+
+/// Record one latency sample pair (milliseconds). Delegates to
+/// [`record_plan_latency_ms`] and [`record_upsert_latency_ms`].
 ///
 /// A verify-only call passes `upsert_ms == 0.0` (no upsert leg ran); pushing
 /// that would drown the real measured upsert latencies with zeros, so a 0.0
 /// only primes the empty window and never replaces real samples.
+#[cfg(test)]
 pub fn record_latency_sample(plan_ms: f64, upsert_ms: f64) {
-    use std::sync::atomic::Ordering;
-    LAST_PLAN_MS.store(plan_ms.to_bits(), Ordering::Relaxed);
-    LAST_UPSERT_MS.store(upsert_ms.to_bits(), Ordering::Relaxed);
-    push_sample(&PLAN_SAMPLES, plan_ms);
+    record_plan_latency_ms(plan_ms);
     let upsert_empty = window_guard(&UPSERT_SAMPLES).is_empty();
     if upsert_ms > 0.0 || upsert_empty {
-        push_sample(&UPSERT_SAMPLES, upsert_ms);
+        record_upsert_latency_ms(upsert_ms);
     }
 }
 
@@ -109,20 +128,10 @@ pub(crate) fn clear_latency_windows() {
     LAST_UPSERT_MS.store(0.0f64.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn retention_gate(receipt_exists: bool) -> bool {
-    // Budget verified over the rolling evidence windows (the degenerate
-    // empty window reads as 0.0, which must always verify — the gate never
-    // fails on "no evidence yet"), not assertedly "passing" on broken inputs.
-    retention_gate_with(
-        receipt_exists,
-        current_p95_plan_ms(),
-        current_p95_upsert_ms(),
-    )
-}
-
 /// The gate decision over explicit p95 values. Split out so the decision can
 /// be exercised without the process-wide latency windows, which accumulate
 /// samples from every caller in the process.
+#[cfg(test)]
 fn retention_gate_with(receipt_exists: bool, p95_plan_ms: f64, p95_upsert_ms: f64) -> bool {
     matches!(
         evaluate_retention_gate(
@@ -151,56 +160,29 @@ pub fn verify_task_receipt_retention(
     task_id: &str,
     event_id: &str,
 ) -> bool {
-    retention_gate(receipt_is_retained(store, session_id, task_id, event_id))
-}
-
-/// Whether the receipt is present and, when bound, still matches its
-/// worktree. Records the latency samples the gate's budget check reads, but
-/// does not consult them itself.
-fn receipt_is_retained(
-    store: &crate::receipts::store::ReceiptStore,
-    session_id: &str,
-    task_id: &str,
-    event_id: &str,
-) -> bool {
-    // The receipt lookup and the worktree re-verification are the
-    // store-state analogue of the plan and upsert legs: every production
-    // verification feeds a real sample into the gate's latency slots so the
-    // budget check runs on evidence, not the degenerate zeros.
-    let plan_start = std::time::Instant::now();
-    // An empty store cannot possibly retain a receipt: report the failure the
-    // same way a missing receipt does, without pretending the lookup ran.
-    // `store.len()` is evaluated alongside `is_empty()` so both stay on the
-    // production path instead of becoming dead code.
-    let empty = store.is_empty();
-    let count = store.len();
-    if empty && count == 0 {
-        record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
-        return false;
-    }
-    let Some(stored) = store.get(session_id, task_id, event_id) else {
-        record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
-        return false; // failed retention: receipt is gone
+    let budget_verified = budget_verified(current_p95_plan_ms(), current_p95_upsert_ms());
+    let store_non_empty = !store.is_empty();
+    let receipt = store.get(session_id, task_id, event_id);
+    let receipt_exists = receipt.is_some();
+    let (worktree_bound, worktree_matches) = match receipt {
+        Some(stored) if !stored.worktree.is_empty() => {
+            let (head_sha, dirty_tree_hash) = crate::task::receipt::compute_worktree_state(
+                std::path::Path::new(&stored.worktree),
+            );
+            (true, stored.is_current(&head_sha, &dirty_tree_hash))
+        }
+        _ => (false, true),
     };
-    if stored.worktree.is_empty() {
-        record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
-        // Presence-only receipt: nothing further to verify against the
-        // worktree; the caller's gate still checks the AC5 budget over the
-        // rolling evidence windows rather than passing unconditionally.
-        return true;
-    }
-    let upsert_start = std::time::Instant::now();
-    let (head_sha, dirty_tree_hash) =
-        crate::task::receipt::compute_worktree_state(std::path::Path::new(&stored.worktree));
-    let current = stored.is_current(&head_sha, &dirty_tree_hash);
-    record_latency_sample(
-        plan_start.elapsed().as_secs_f64() * 1000.0,
-        upsert_start.elapsed().as_secs_f64() * 1000.0,
-    );
-    // Every production verification reads the last-observed slots the
-    // recording step just filled (AO-11) so they are genuinely readable.
-    let _last = last_observed_latencies_ms();
-    current
+    matches!(
+        evaluate_retention_gate(
+            budget_verified,
+            store_non_empty,
+            receipt_exists,
+            worktree_bound,
+            worktree_matches,
+        ),
+        KernelRetentionVerdict::Retained
+    )
 }
 
 #[cfg(test)]
@@ -681,6 +663,29 @@ mod tests {
         assert_ne!(plan, 0, "plan slot never read (AO-11)");
         assert_ne!(upsert, 0, "upsert slot never read (AO-11)");
     }
+
+    #[test]
+    fn verify_task_receipt_retention_does_not_record_fake_latency_samples() {
+        let _guard = slots_lock();
+        clear_latency_windows();
+        let mut store = crate::receipts::store::ReceiptStore::new();
+        store.record(crate::receipts::store::Receipt {
+            session_id: "s".into(),
+            task_id: "t".into(),
+            event_id: "e".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec![],
+            worktree: String::new(),
+            head_sha: String::new(),
+            dirty_tree_hash: String::new(),
+        });
+        assert!(verify_task_receipt_retention(&store, "s", "t", "e"));
+        assert_eq!(
+            last_observed_latencies_ms(),
+            (0.0f64.to_bits(), 0.0f64.to_bits()),
+            "receipt lookup must not populate plan/upsert latency slots"
+        );
+    }
     // The tests below assert on the gate decision and on receipt retention
     // separately, over explicit values. Going through the process-wide latency
     // windows would let one slow sample from any other test (a `git` spawn on
@@ -728,8 +733,9 @@ mod tests {
     #[test]
     fn verify_task_receipt_retention_needs_recorded_receipt() {
         let _guard = slots_lock();
+        clear_latency_windows();
         let mut store = crate::receipts::store::ReceiptStore::new();
-        assert!(!receipt_is_retained(&store, "s", "t", "e"));
+        assert!(!verify_task_receipt_retention(&store, "s", "t", "e"));
         store.record(crate::receipts::store::Receipt {
             session_id: "s".into(),
             task_id: "t".into(),
@@ -740,13 +746,15 @@ mod tests {
             head_sha: String::new(),
             dirty_tree_hash: String::new(),
         });
-        assert!(receipt_is_retained(&store, "s", "t", "e"));
-        assert!(!receipt_is_retained(&store, "s", "t", "other"));
+        assert!(verify_task_receipt_retention(&store, "s", "t", "e"));
+        assert!(!verify_task_receipt_retention(&store, "s", "t", "other"));
+        clear_latency_windows();
     }
 
     #[test]
     fn verify_task_receipt_retention_checks_worktree_binding_is_current() {
         let _guard = slots_lock();
+        clear_latency_windows();
         // A receipt bound to a worktree that does not exist cannot verify
         // against any observed state.
         let mut store = crate::receipts::store::ReceiptStore::new();
@@ -762,7 +770,7 @@ mod tests {
         });
         // Unreadable worktree reports ("none", "clean"), so a receipt bound to
         // anything else is stale.
-        assert!(!receipt_is_retained(&store, "s", "t", "e"));
+        assert!(!verify_task_receipt_retention(&store, "s", "t", "e"));
 
         let (expected_sha, expected_dirty) = crate::task::receipt::compute_worktree_state(
             std::path::Path::new("/tmp/opencode/definitely-not-a-worktree"),
@@ -779,7 +787,8 @@ mod tests {
             head_sha: expected_sha,
             dirty_tree_hash: expected_dirty,
         });
-        assert!(receipt_is_retained(&store, "s", "t", "e2"));
+        assert!(verify_task_receipt_retention(&store, "s", "t", "e2"));
+        clear_latency_windows();
     }
 
     /// CPU-allocation-scoped pressure classification. Host-wide
@@ -969,5 +978,79 @@ mod tests {
             Some(1)
         );
         assert_eq!(host_cpu_count("cpu  1 2 3\n"), None);
+    }
+
+    #[test]
+    fn real_retention_path_exercises_failure_verdicts() {
+        use crate::receipts::store::{Receipt, ReceiptStore};
+
+        // FailedStoreEmpty
+        clear_latency_windows();
+        let empty = ReceiptStore::new();
+        assert!(!verify_task_receipt_retention(&empty, "s", "t", "e"));
+        assert!(matches!(
+            evaluate_retention_gate(true, false, true, false, true),
+            KernelRetentionVerdict::FailedStoreEmpty
+        ));
+
+        // FailedReceiptMissing (store non-empty, requested receipt absent)
+        clear_latency_windows();
+        let mut store = ReceiptStore::new();
+        store.record(Receipt {
+            session_id: "s".into(),
+            task_id: "other".into(),
+            event_id: "e".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec![],
+            worktree: String::new(),
+            head_sha: String::new(),
+            dirty_tree_hash: String::new(),
+        });
+        assert!(!verify_task_receipt_retention(&store, "s", "t", "e"));
+        assert!(matches!(
+            evaluate_retention_gate(true, true, false, false, true),
+            KernelRetentionVerdict::FailedReceiptMissing
+        ));
+
+        // FailedWorktreeMoved (bound receipt, current worktree state differs)
+        clear_latency_windows();
+        let mut moved = ReceiptStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        moved.record(Receipt {
+            session_id: "s".into(),
+            task_id: "t".into(),
+            event_id: "e".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec![],
+            worktree: dir.path().display().to_string(),
+            head_sha: "old-head".into(),
+            dirty_tree_hash: "old-dirty".into(),
+        });
+        assert!(!verify_task_receipt_retention(&moved, "s", "t", "e"));
+        assert!(matches!(
+            evaluate_retention_gate(true, true, true, true, false),
+            KernelRetentionVerdict::FailedWorktreeMoved
+        ));
+
+        // FailedOverBudget (budget gate fails)
+        clear_latency_windows();
+        record_latency_sample(200.0, 1.0);
+        let mut ok_store = ReceiptStore::new();
+        ok_store.record(Receipt {
+            session_id: "s".into(),
+            task_id: "t".into(),
+            event_id: "e".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec![],
+            worktree: String::new(),
+            head_sha: String::new(),
+            dirty_tree_hash: String::new(),
+        });
+        assert!(!verify_task_receipt_retention(&ok_store, "s", "t", "e"));
+        assert!(matches!(
+            evaluate_retention_gate(false, true, true, false, true),
+            KernelRetentionVerdict::FailedOverBudget
+        ));
+        clear_latency_windows();
     }
 }

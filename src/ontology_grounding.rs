@@ -11,18 +11,18 @@ pub struct OntologyConfig {
 
 /// Resolve per-namespace ontology config: registry row metadata first, then env.
 pub fn resolve_config(registry_metadata: &Value) -> Option<OntologyConfig> {
-    if let Some(cfg) = registry_metadata.get("ontology_config") {
-        if let Some(path) = cfg.get("path").and_then(|v| v.as_str()) {
-            let mode = cfg
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("annotate")
-                .to_string();
-            return Some(OntologyConfig {
-                path: path.to_string(),
-                mode,
-            });
-        }
+    if let Some(cfg) = registry_metadata.get("ontology_config")
+        && let Some(path) = cfg.get("path").and_then(|v| v.as_str())
+    {
+        let mode = cfg
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("annotate")
+            .to_string();
+        return Some(OntologyConfig {
+            path: path.to_string(),
+            mode,
+        });
     }
     let path = std::env::var("ONTOLOGY_FILE_PATH").ok()?;
     let mode = std::env::var("ONTOLOGY_MODE").unwrap_or_else(|_| "annotate".to_string());

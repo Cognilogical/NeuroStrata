@@ -92,14 +92,14 @@ pub(crate) fn normalize_payload_metadata(
         };
         for item in arr.iter_mut() {
             let Value::String(s) = item else { continue };
-            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s) {
-                if own == namespace {
-                    if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
-                        *item = Value::String(unpinned);
-                        changed = true;
-                    }
-                    continue;
+            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s)
+                && own == namespace
+            {
+                if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
+                    *item = Value::String(unpinned);
+                    changed = true;
                 }
+                continue;
             }
             if known.contains(s.as_str()) {
                 continue;
@@ -114,6 +114,13 @@ pub(crate) fn normalize_payload_metadata(
         }
     }
     changed
+}
+
+/// Ingest-derived and namespace-qualified rows are the target side of the
+/// graph (they are what resolution points AT, not declarations).
+pub(crate) fn is_normalizable_declaration_row(mem: &crate::traits::SearchResult) -> bool {
+    mem.payload.user_id != "auto-ingestor"
+        && !mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
 }
 
 /// AC4 normalization pass over one namespace: every resolvable declared target
@@ -132,11 +139,7 @@ pub async fn normalize_namespace_targets(
     let mut updated = 0usize;
 
     for mem in &all {
-        // Ingest-derived and namespace-qualified rows are the target side of
-        // the graph (they are what resolution points AT, not declarations).
-        if mem.payload.user_id == "auto-ingestor"
-            || mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-        {
+        if !is_normalizable_declaration_row(mem) {
             continue;
         }
         let mut payload = mem.payload.clone();
@@ -158,6 +161,42 @@ pub async fn normalize_namespace_targets(
     }
 
     Ok((all.len(), updated))
+}
+
+#[async_trait]
+impl MemorySubscriber for PostIngestNormalize {
+    fn name(&self) -> &'static str {
+        "post_ingest_normalize"
+    }
+
+    async fn handle(
+        &self,
+        event: &ThalamicPulse,
+        _token: &RecursionToken,
+        ctx: &SubscriberContext<'_>,
+    ) -> Result<(), SubscriberError> {
+        match event {
+            // Trigger normalize / reconcile on ingest-done pulse. Errors are
+            // propagated, not discarded: a normalize or flag-clear failure is
+            // a subscriber error the bus counts, and callers see it. Only the
+            // ingested namespace's flag is cleared — other namespaces may
+            // still hold un-exported mutations and must not pass the gate.
+            ThalamicPulse::Created {
+                kind, namespace, ..
+            } if kind == "ingest_done" => {
+                normalize_namespace_targets(ctx.store, namespace)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("post_ingest_normalize failed: {e}"))?;
+                super::export_freshness_dirty::clear_export_freshness_for_namespace(
+                    ctx.store, namespace,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("clear_export_freshness failed: {e:#}"))?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -298,7 +337,12 @@ mod tests {
         assert!(normalize_payload_metadata(&known, "ns", &mut meta));
         assert_eq!(
             meta["governs"],
-            serde_json::json!(["ns::src/hello.rs", "ns::src/hello.rs", "ns::src/hello.rs", "other::1::src/x.rs"]),
+            serde_json::json!([
+                "ns::src/hello.rs",
+                "ns::src/hello.rs",
+                "ns::src/hello.rs",
+                "other::1::src/x.rs"
+            ]),
             "a resolved target and a pinned one in this namespace both lose the generation;              another namespace's id is left alone"
         );
         assert!(
@@ -420,41 +464,5 @@ mod tests {
                 "topology": {"component": "x"}
             })
         );
-    }
-}
-
-#[async_trait]
-impl MemorySubscriber for PostIngestNormalize {
-    fn name(&self) -> &'static str {
-        "post_ingest_normalize"
-    }
-
-    async fn handle(
-        &self,
-        event: &ThalamicPulse,
-        _token: &RecursionToken,
-        ctx: &SubscriberContext<'_>,
-    ) -> Result<(), SubscriberError> {
-        match event {
-            // Trigger normalize / reconcile on ingest-done pulse. Errors are
-            // propagated, not discarded: a normalize or flag-clear failure is
-            // a subscriber error the bus counts, and callers see it. Only the
-            // ingested namespace's flag is cleared — other namespaces may
-            // still hold un-exported mutations and must not pass the gate.
-            ThalamicPulse::Created {
-                kind, namespace, ..
-            } if kind == "ingest_done" => {
-                normalize_namespace_targets(ctx.store, namespace)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("post_ingest_normalize failed: {e}"))?;
-                super::export_freshness_dirty::clear_export_freshness_for_namespace(
-                    ctx.store, namespace,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("clear_export_freshness failed: {e:#}"))?;
-                Ok(())
-            }
-            _ => Ok(()),
-        }
     }
 }

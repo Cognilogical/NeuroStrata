@@ -10,7 +10,7 @@
 //! caller-supplied bool/flag. An exact (vault) row binds only the literal id or
 //! its own-namespace-stripped alias; it never suffix/legacy-resolves.
 
-use crate::store::ladybug::{edge_specs, has_exact_edge_targets, GenerationScope, KnownIds};
+use crate::store::ladybug::{GenerationScope, KnownIds, edge_specs, has_exact_edge_targets};
 use crate::traits::{SearchResult, VectorStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,10 +79,36 @@ pub struct TargetClassificationSummary {
     pub orphaned_targets: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn classify_namespace_targets(
     namespace: &str,
     memories: &[crate::traits::SearchResult],
     active_generations: &std::collections::HashSet<u64>,
+) -> TargetClassificationSummary {
+    classify_namespace_targets_with_filter(namespace, memories, active_generations, |_| true)
+}
+
+/// AC4 classification matching `post_ingest_normalize::normalize_namespace_targets`:
+/// `KnownIds` is built from ALL rows in `memories`, while declared edges are
+/// classified only on rows normalization is allowed to rewrite.
+pub fn classify_normalizable_namespace_targets(
+    namespace: &str,
+    memories: &[crate::traits::SearchResult],
+    active_generations: &std::collections::HashSet<u64>,
+) -> TargetClassificationSummary {
+    classify_namespace_targets_with_filter(
+        namespace,
+        memories,
+        active_generations,
+        crate::events::subscribers::post_ingest_normalize::is_normalizable_declaration_row,
+    )
+}
+
+fn classify_namespace_targets_with_filter(
+    namespace: &str,
+    memories: &[crate::traits::SearchResult],
+    active_generations: &std::collections::HashSet<u64>,
+    include_source: impl Fn(&crate::traits::SearchResult) -> bool,
 ) -> TargetClassificationSummary {
     // F0160: classification deliberately pins the namespace's live generations
     // (`GenerationScope::NamespacePinned`) because it classifies targets across
@@ -110,6 +136,9 @@ pub fn classify_namespace_targets(
     let mut seen_orphaned: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for m in memories {
+        if !include_source(m) {
+            continue;
+        }
         for edge in edge_specs(&m.payload.metadata) {
             match classify_target(&known, namespace, &m.payload.metadata, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
@@ -193,7 +222,7 @@ pub async fn read_rows_with_optional_pin(
     store: &dyn VectorStore,
     namespace: &str,
 ) -> anyhow::Result<(Vec<SearchResult>, Option<std::collections::HashSet<u64>>)> {
-    use crate::diagnostic::bracket::{bracket_generation_rows, BracketFailure, RowReadRetry};
+    use crate::diagnostic::bracket::{BracketFailure, RowReadRetry, bracket_generation_rows};
     match bracket_generation_rows(
         store,
         namespace,

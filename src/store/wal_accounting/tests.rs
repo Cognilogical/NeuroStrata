@@ -18,7 +18,7 @@ fn header(checksums: bool) -> Vec<u8> {
 fn record(record_type: u8, owner: &str, checksums: bool) -> Vec<u8> {
     let fixed = fixed_prefix_len(record_type).unwrap_or(MIN_RECORD_LEN);
     let mut payload = vec![record_type];
-    payload.extend(std::iter::repeat(0u8).take((fixed - MIN_RECORD_LEN) as usize));
+    payload.extend(std::iter::repeat_n(0u8, (fixed - MIN_RECORD_LEN) as usize));
     payload.extend_from_slice(&(owner.len() as u64).to_ne_bytes());
     payload.extend_from_slice(owner.as_bytes());
     let mut out = (payload.len() as u64).to_ne_bytes().to_vec();
@@ -95,7 +95,7 @@ fn scan_torn_unvalidated() -> WalScan {
 
 fn scan_unattributable() -> WalScan {
     let mut bytes = header(true);
-    bytes.extend(std::iter::repeat(0xFFu8).take(512));
+    bytes.extend(std::iter::repeat_n(0xFFu8, 512));
     scan_wal(&bytes)
 }
 
@@ -685,6 +685,8 @@ fn scan_marks_a_wal_over_the_cap_as_oversized() {
     assert_eq!(scan.commit_evidence(), CommitEvidence::Unknown);
 }
 
+// Both bounds are compile-time constants; asserting them is the point.
+#[allow(clippy::assertions_on_constants)]
 #[test]
 fn the_default_cap_has_headroom_over_the_engine_checkpoint_threshold() {
     // `include/main/database.h:81`: checkpointThreshold defaults to 16 MiB
@@ -1710,7 +1712,7 @@ fn reference_side(pre: u64, post: u64, shape: Shape, foreign: bool) -> SideVerdi
         None => {
             return SideVerdict::Unknown {
                 reason: UnknownReason::CommitEvidenceUnreadable,
-            }
+            };
         }
     };
     if foreign && !matches!(evidence, CommitEvidence::Unknown) {

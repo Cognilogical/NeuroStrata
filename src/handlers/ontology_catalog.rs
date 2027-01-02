@@ -11,7 +11,7 @@ use crate::store::ontology_catalog::{
     CatalogAction, CatalogProjectMode, CatalogProjectSource, CatalogReadRequest,
 };
 use crate::traits::VectorStore;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Longest accepted graph IRI, source id or prefix filter. Managed IRIs are
@@ -151,7 +151,7 @@ pub async fn handle_ontology_catalog_with_principal(
                     None => {
                         return error_reply(
                             "source must be 'all', 'embedded', 'registry' or 'ontology_memory'",
-                        )
+                        );
                     }
                 },
                 Some(_) => return error_reply("source must be a string"),

@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::cli::{handle_synaptic_mesh_command, MeshContext, SynapticMeshCommands};
+use super::cli::{MeshContext, SynapticMeshCommands, handle_synaptic_mesh_command};
 use super::conflict;
 use super::import::load_cursor;
-use super::outbox::{outbox_dir_for, OUTBOX_FILE_NAME};
-use super::storage::{MeshStorage, MANIFEST_FILE_NAME};
+use super::outbox::{OUTBOX_FILE_NAME, outbox_dir_for};
+use super::storage::{MANIFEST_FILE_NAME, MeshStorage};
 use super::storage_api::StorageApi;
 
 /// The conventional mesh root: `~/.NeuroStrata/synaptic-mesh`
@@ -48,13 +48,13 @@ pub fn resolve_node_id_at(home: &Path) -> String {
         }
     }
     let fresh = Uuid::new_v4().to_string();
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            tracing::warn!(
-                "mesh-node-id dir {} could not be created: {e}",
-                dir.display()
-            );
-        }
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!(
+            "mesh-node-id dir {} could not be created: {e}",
+            dir.display()
+        );
     }
     if let Err(e) = std::fs::write(&path, format!("{}\n", fresh)) {
         tracing::warn!("mesh-node-id write to {} failed: {e}", path.display());
@@ -278,55 +278,53 @@ impl MeshService {
         // crash, and every count is explicit rather than silent). Only the
         // manifest's `remote` can name a peer; there is no `remotes` list in
         // the synaptic-mesh/v1 schema, so one remote is probed per namespace.
-        if let Some(remote) = m.remote.as_deref() {
-            if remote.starts_with("http://") || remote.starts_with("https://") {
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        for ns in &m.namespaces {
-                            let ns = ns.clone();
-                            let remote = remote.to_string();
-                            // The status path runs on sync trait signatures; block the
-                            // probe in-place so nested block_on is legal on worker
-                            // threads of the multi-threaded runtime. A current-thread
-                            // runtime (e.g. #[tokio::test]) has no multi-thread worker
-                            // pool for block_in_place, so the probe runs on a scoped
-                            // OS thread instead.
-                            let bearer = std::env::var("NEUROSTRATA_FEDERATION_BEARER_TOKEN")
-                                .unwrap_or_default();
-                            let probe = if handle.runtime_flavor()
-                                == tokio::runtime::RuntimeFlavor::MultiThread
-                            {
-                                tokio::task::block_in_place(|| {
+        if let Some(remote) = m.remote.as_deref()
+            && (remote.starts_with("http://") || remote.starts_with("https://"))
+        {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    for ns in &m.namespaces {
+                        let ns = ns.clone();
+                        let remote = remote.to_string();
+                        // The status path runs on sync trait signatures; block the
+                        // probe in-place so nested block_on is legal on worker
+                        // threads of the multi-threaded runtime. A current-thread
+                        // runtime (e.g. #[tokio::test]) has no multi-thread worker
+                        // pool for block_in_place, so the probe runs on a scoped
+                        // OS thread instead.
+                        let bearer = std::env::var("NEUROSTRATA_FEDERATION_BEARER_TOKEN")
+                            .unwrap_or_default();
+                        let probe = if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread
+                        {
+                            tokio::task::block_in_place(|| {
+                                handle.block_on(self.federated_remote_list(&remote, &ns, &bearer))
+                            })
+                        } else {
+                            std::thread::scope(|s| {
+                                s.spawn(|| {
                                     handle
+                                        .clone()
                                         .block_on(self.federated_remote_list(&remote, &ns, &bearer))
                                 })
-                            } else {
-                                std::thread::scope(|s| {
-                                    s.spawn(|| {
-                                        handle.clone().block_on(
-                                            self.federated_remote_list(&remote, &ns, &bearer),
-                                        )
-                                    })
-                                    .join()
-                                    .map_err(|_| "federated probe thread panicked".to_string())
-                                    .and_then(|probe| probe)
-                                })
-                            };
-                            match probe {
-                                Ok(rows) => lines.push(format!(
-                                    "federated remote {remote} {ns}: {} record(s)",
-                                    rows.len()
-                                )),
-                                Err(e) => lines.push(format!(
-                                    "federated remote {remote} {ns}: unreachable ({e})"
-                                )),
-                            }
+                                .join()
+                                .map_err(|_| "federated probe thread panicked".to_string())
+                                .and_then(|probe| probe)
+                            })
+                        };
+                        match probe {
+                            Ok(rows) => lines.push(format!(
+                                "federated remote {remote} {ns}: {} record(s)",
+                                rows.len()
+                            )),
+                            Err(e) => lines
+                                .push(format!("federated remote {remote} {ns}: unreachable ({e})")),
                         }
                     }
-                    Err(_) => lines.push(
-                        "federated remote: no async runtime in scope — probe skipped".to_string(),
-                    ),
                 }
+                Err(_) => lines.push(
+                    "federated remote: no async runtime in scope — probe skipped".to_string(),
+                ),
             }
         }
 
@@ -568,7 +566,7 @@ fn wal_summary(mesh_dir: &Path) -> WalSummary {
 pub fn sync_enqueue_line(store: &mut dyn StorageApi) -> String {
     let pull = match StorageApi::pull(store) {
         Err(e) if e.starts_with("no mesh joined") => {
-            return "mesh sync-enqueue: no mesh joined — nothing to do".to_string()
+            return "mesh sync-enqueue: no mesh joined — nothing to do".to_string();
         }
         Err(e) => return soft(e),
         Ok(line) => line,
@@ -598,7 +596,7 @@ pub fn recover_report(project_root: &Path) -> String {
         Err(e) => {
             return format!(
                 "mesh recover: the project pointer is unreadable ({e:#}). Fix or delete it manually, then re-join (`mesh join <dir>`)."
-            )
+            );
         }
     };
     let Some((mesh_id, dir, _remote)) = pointer else {
@@ -612,7 +610,7 @@ pub fn recover_report(project_root: &Path) -> String {
                 "mesh recover: the manifest at {} is unreadable ({e:#}). Corrupt-objects recovery (spec §Recovery): back up the WAL at {} and any unpublished commits, then reclone — NEVER `git reset --hard`, never auto-fix.",
                 dir.display(),
                 outbox_dir_for(&dir).join(OUTBOX_FILE_NAME).display()
-            )
+            );
         }
     };
     let root = storage.root().to_path_buf();
@@ -699,13 +697,14 @@ impl StorageApi for MeshService {
         // nothing" was never the intent — the first namespace a project owns
         // is its own.
         let default_ns: Vec<String> = if namespaces.is_empty() {
-            vec![self
-                .project_root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default")
-                .to_string()]
+            vec![
+                self.project_root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_string(),
+            ]
         } else {
             namespaces.to_vec()
         };
@@ -771,12 +770,11 @@ impl StorageApi for MeshService {
         // `join --remote` on the same checkout) must be visible without a
         // restart: when the cached manifest says "no remote", re-read it from
         // disk and adopt the fresher storage if a remote now exists.
-        if storage.manifest().remote.is_none() {
-            if let Ok(refreshed) = MeshStorage::open(storage.root()) {
-                if refreshed.manifest().remote.is_some() {
-                    *storage = refreshed;
-                }
-            }
+        if storage.manifest().remote.is_none()
+            && let Ok(refreshed) = MeshStorage::open(storage.root())
+            && refreshed.manifest().remote.is_some()
+        {
+            *storage = refreshed;
         }
         // Ordering matters: a mesh with no remote is a CONFIG error and must
         // surface as one even before its first commit. Only a configured
@@ -935,10 +933,12 @@ mod tests {
             )
             .expect("init");
         assert!(Uuid::parse_str(&id).is_ok(), "id is uuid, got {id}");
-        assert!(project
-            .join(".NeuroStrata")
-            .join("synaptic-mesh-ref")
-            .exists());
+        assert!(
+            project
+                .join(".NeuroStrata")
+                .join("synaptic-mesh-ref")
+                .exists()
+        );
         let report = svc.status().expect("status after init");
         assert!(report.contains("platform-team"), "report: {report}");
         assert!(report.contains(&id), "report: {report}");
@@ -1156,10 +1156,12 @@ mod tests {
             &base,
         );
         assert!(leave.contains("left"), "leave reply: {leave}");
-        assert!(!project
-            .join(".NeuroStrata")
-            .join("synaptic-mesh-ref")
-            .exists());
+        assert!(
+            !project
+                .join(".NeuroStrata")
+                .join("synaptic-mesh-ref")
+                .exists()
+        );
     }
 
     #[test]
@@ -1822,7 +1824,7 @@ mod tests {
     #[test]
     fn head_exists_is_bounded_by_the_shared_git_timeout() {
         use crate::synaptic_mesh::storage::git_test_support::{
-            assert_reaped, read_pid, EnvRestore, GitShim,
+            EnvRestore, GitShim, assert_reaped, read_pid,
         };
         use std::time::{Duration, Instant};
 

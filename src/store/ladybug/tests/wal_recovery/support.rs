@@ -13,8 +13,8 @@ pub(in crate::store::ladybug::tests) fn write_wal_header(
 }
 
 /// A minimal checksums-off WAL with one committed record.
-pub(in crate::store::ladybug::tests) fn checksums_off_scan_with_commit(
-) -> crate::store::wal_accounting::WalScan {
+pub(in crate::store::ladybug::tests) fn checksums_off_scan_with_commit()
+-> crate::store::wal_accounting::WalScan {
     fn frame(record_type: u8) -> Vec<u8> {
         let mut payload = vec![record_type];
         payload.extend_from_slice(&0u64.to_ne_bytes());

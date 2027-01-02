@@ -18,11 +18,7 @@ pub fn normalize_domain_slug(raw: &str) -> Option<String> {
             separator_pending = true;
         }
     }
-    if slug.is_empty() {
-        None
-    } else {
-        Some(slug)
-    }
+    if slug.is_empty() { None } else { Some(slug) }
 }
 
 /// The normalized slug of a metadata object's `domain` field.
@@ -46,12 +42,11 @@ pub fn domain_keys(metadata: &serde_json::Value) -> Vec<String> {
         }
         Some(Value::Array(arr)) => {
             for v in arr {
-                if let Some(s) = v.as_str() {
-                    if let Some(k) = normalize_domain_slug(s) {
-                        if !out.contains(&k) {
-                            out.push(k);
-                        }
-                    }
+                if let Some(s) = v.as_str()
+                    && let Some(k) = normalize_domain_slug(s)
+                    && !out.contains(&k)
+                {
+                    out.push(k);
                 }
             }
         }
@@ -531,6 +526,9 @@ pub fn page_fell_back(asked: &[String], rows: &[crate::traits::SearchResult]) ->
         })
 }
 
+// The module sits above the public handlers it exercises; moving them above
+// it would churn far more than this lint is worth.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1090,9 +1088,11 @@ mod tests {
         let mut meta = serde_json::json!({"enforcement": "ENFORCED"});
         materialize_facets_bitemporal("rule", &mut meta, 100);
         let facets = meta.get("facets").unwrap().as_array().unwrap();
-        assert!(facets
-            .iter()
-            .any(|v| v.as_str().unwrap() == "enforced-rule"));
+        assert!(
+            facets
+                .iter()
+                .any(|v| v.as_str().unwrap() == "enforced-rule")
+        );
         let bt = meta.get("facets_bitemporal").unwrap().as_array().unwrap();
         assert!(bt.len() == 1);
         let entry: serde_json::Value = bt[0].clone();
@@ -1100,7 +1100,7 @@ mod tests {
             entry.get("facet").unwrap().as_str().unwrap(),
             "enforced-rule"
         );
-        assert_eq!(entry.get("inferred").unwrap().as_bool().unwrap(), true);
+        assert!(entry.get("inferred").unwrap().as_bool().unwrap());
         assert!(entry.get("valid_to").unwrap().is_null());
         assert_eq!(entry.get("valid_from").unwrap().as_i64().unwrap(), 100);
 
@@ -1112,9 +1112,11 @@ mod tests {
         let entry2: serde_json::Value = bt2[0].clone();
         assert_eq!(entry2.get("valid_to").unwrap().as_i64().unwrap(), 110);
         let facets2 = meta.get("facets").unwrap().as_array().unwrap();
-        assert!(!facets2
-            .iter()
-            .any(|v| v.as_str().unwrap() == "enforced-rule"));
+        assert!(
+            !facets2
+                .iter()
+                .any(|v| v.as_str().unwrap() == "enforced-rule")
+        );
 
         // Manual facets should remain
         meta.as_object_mut().unwrap().insert(
@@ -1134,9 +1136,10 @@ mod tests {
         materialize_facets_bitemporal("rule", &mut meta, 125);
         retract_inferred_facets(&mut meta, 130);
         let bt3 = meta.get("facets_bitemporal").unwrap().as_array().unwrap();
-        assert!(bt3
-            .iter()
-            .all(|v| v.get("valid_to").unwrap().as_i64().is_some()));
+        assert!(
+            bt3.iter()
+                .all(|v| v.get("valid_to").unwrap().as_i64().is_some())
+        );
         assert_eq!(
             bt3.last().unwrap().get("valid_to").unwrap().as_i64(),
             Some(130)
@@ -1270,6 +1273,7 @@ mod tests {
 
     /// The all-pairs scan detect_conflicts used before it precomputed per-row
     /// data, kept verbatim as the reference the current version must match.
+    #[allow(clippy::needless_range_loop)]
     fn detect_conflicts_reference(
         memories: &[crate::traits::SearchResult],
     ) -> Vec<(String, Vec<String>)> {
@@ -1419,10 +1423,12 @@ mod tests {
                         flag = true;
                     }
                 }
-                if (same_topo_anchor || same_loc) && sim >= 0.35 && neg_opposition {
-                    if a.payload.memory_type == "rule" || b.payload.memory_type == "rule" {
-                        flag = true;
-                    }
+                if (same_topo_anchor || same_loc)
+                    && sim >= 0.35
+                    && neg_opposition
+                    && (a.payload.memory_type == "rule" || b.payload.memory_type == "rule")
+                {
+                    flag = true;
                 }
                 if high_cosine && neg_opposition {
                     flag = true;
@@ -1744,6 +1750,36 @@ mod tests {
         assert_eq!(canonical_entity_slug("ladybug_db"), "ladybugdb");
         assert_eq!(canonical_entity_slug("lbug"), "lbug");
     }
+
+    /// The flat `rule_kind` signal is a second way to satisfy the rule check,
+    /// not an alternative to it: `rule && (enforcement || rule_kind)` infers
+    /// enforced-rule, and a non-rule row carrying a flat `rule_kind` does not.
+    /// The let-chain collapse had flattened the grouping to
+    /// `rule && enforcement || rule_kind`, which infers it on every row with a
+    /// `rule_kind`, whatever its memory type. The other facet tests only feed
+    /// `rule_kind` to memory_type "rule", so nothing else catches this.
+    #[test]
+    fn inferred_only_facets_keeps_the_rule_kind_disjunction_inside_the_rule_check() {
+        let flat_kind = serde_json::json!({ "rule_kind": "required" });
+        assert_eq!(
+            inferred_only_facets("rule", &flat_kind),
+            vec!["enforced-rule".to_string()]
+        );
+        assert!(
+            inferred_only_facets("fact", &flat_kind).is_empty(),
+            "a flat rule_kind alone must not infer enforced-rule on a non-rule row"
+        );
+
+        let enforced = serde_json::json!({ "enforcement": "ENFORCED" });
+        assert_eq!(
+            inferred_only_facets("rule", &enforced),
+            vec!["enforced-rule".to_string()]
+        );
+        assert!(
+            inferred_only_facets("fact", &enforced).is_empty(),
+            "enforcement on a non-rule row must not infer enforced-rule"
+        );
+    }
 }
 
 /// Compute epistemic facets from a memory's metadata (F16).
@@ -1753,10 +1789,10 @@ pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<St
         out.push("enforced-rule".to_string());
     }
     if memory_type == "fact" {
-        if let Some(attempt) = metadata.get("attempt") {
-            if attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
-                out.push("failed-attempt".to_string());
-            }
+        if let Some(attempt) = metadata.get("attempt")
+            && attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed")
+        {
+            out.push("failed-attempt".to_string());
         }
         if metadata.get("decision").is_some() {
             out.push("architecture-decision".to_string());
@@ -1765,10 +1801,10 @@ pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<St
     // preserve existing facets if present
     if let Some(existing) = metadata.get("facets").and_then(|v| v.as_array()) {
         for f in existing {
-            if let Some(s) = f.as_str() {
-                if !out.contains(&s.to_string()) {
-                    out.push(s.to_string());
-                }
+            if let Some(s) = f.as_str()
+                && !out.contains(&s.to_string())
+            {
+                out.push(s.to_string());
             }
         }
     }
@@ -1821,10 +1857,10 @@ pub fn inferred_only_facets(memory_type: &str, metadata: &serde_json::Value) -> 
         out.push("enforced-rule".to_string());
     }
     if memory_type == "fact" {
-        if let Some(attempt) = metadata.get("attempt") {
-            if attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
-                out.push("failed-attempt".to_string());
-            }
+        if let Some(attempt) = metadata.get("attempt")
+            && attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed")
+        {
+            out.push("failed-attempt".to_string());
         }
         if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed") {
             out.push("failed-attempt".to_string());

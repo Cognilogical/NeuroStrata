@@ -1,6 +1,6 @@
 use crate::store::ladybug::tests::source_guards::{
-    check_for_testing_uses_small_max_db_size, check_wal_recovery_source_contract,
-    production_ladybug_sources, wal_recovery_source_fixture, WAL_RECOVERY_NEEDLES,
+    WAL_RECOVERY_NEEDLES, check_for_testing_uses_small_max_db_size,
+    check_wal_recovery_source_contract, production_ladybug_sources, wal_recovery_source_fixture,
 };
 
 #[test]
@@ -202,8 +202,8 @@ fn production_string_literals_do_not_satisfy_inline_guards() {
     );
     assert_ne!(no_quarantine_dispatch, valid);
     let literal_arm = format!(
-            "{no_quarantine_dispatch}\nconst FAKE_ARM: &str = \"RecoveryArmId::QuarantineReopen RecoveryArmId::QuarantineReopen\";\n"
-        );
+        "{no_quarantine_dispatch}\nconst FAKE_ARM: &str = \"RecoveryArmId::QuarantineReopen RecoveryArmId::QuarantineReopen\";\n"
+    );
     let error = check_wal_recovery_source_contract(&literal_arm)
         .expect_err("string-literal arm dispatch must not satisfy the WAL census");
     assert!(

@@ -79,7 +79,9 @@ drops the cap. `scripts/build.sh` still clears the wrapper on macOS, so builds
 through that script are bounded only by `jobs = 2`.
 
 Windows cannot run the Bash wrapper. PR/push CI (`ci.yml`) builds Linux and
-Windows, while `release.yml` builds all 4 targets including macOS arm64. The
+Windows, while `release.yml` builds all 4 targets including macOS arm64 and
+runs the gating `neurostrata-mcp` binary test suite on `macos-15` after
+clearing `RUSTC_WRAPPER`, uploading `test-receipt-macos.txt` as proof. The
 CI jobs clear `RUSTC_WRAPPER` to an empty value on Windows and macOS, which
 overrides the config wrapper and disables it; `jobs = 2` still applies.
 `scripts/build.ps1` passes

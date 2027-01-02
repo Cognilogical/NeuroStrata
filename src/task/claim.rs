@@ -4,11 +4,11 @@
 //! only as compatibility copies for the push gate and older readers. This
 //! module is the single reader and writer of them.
 
-use super::gate::{age_of_timestamp, age_secs, STALE_AFTER_SECS};
+use super::gate::{STALE_AFTER_SECS, age_of_timestamp, age_secs};
 use super::machine::Status;
-use crate::formal_kernel::{may_change_status, KernelClaimState, KernelHolderRelation};
+use crate::formal_kernel::{KernelClaimState, KernelHolderRelation, may_change_status};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// A holder's repeat claim renews `seen_at` at most this often, so a busy
 /// holder does not rewrite its row on every call.
@@ -155,15 +155,14 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                         .seen_at
                         .clone()
                         .filter(|s| parse_rfc3339_instant(s).is_some());
-                    if claim.ended.is_none() {
-                        if let Some(at) = at {
-                            // No surrounding mutation: the claim is returned
-                            // as read, so a suppressed outcome is inert.
-                            let outcome =
-                                end_claim(&mut claim, EndReason::Released, &at, None, None);
-                            if outcome == EndOutcome::Suppressed {
-                                tracing::debug!("synthesised release suppressed; claim kept");
-                            }
+                    if claim.ended.is_none()
+                        && let Some(at) = at
+                    {
+                        // No surrounding mutation: the claim is returned
+                        // as read, so a suppressed outcome is inert.
+                        let outcome = end_claim(&mut claim, EndReason::Released, &at, None, None);
+                        if outcome == EndOutcome::Suppressed {
+                            tracing::debug!("synthesised release suppressed; claim kept");
                         }
                     }
                     return Some(claim);
@@ -530,6 +529,18 @@ pub fn is_unheld(task: Option<&Value>) -> bool {
     };
     is_blank(legacy_view(t).session_id)
         || read_claim(t).is_some_and(|c| !c.legacy && c.ended.is_some())
+}
+
+/// Whether `task` is a legacy row (no `claim` object) missing either
+/// compatibility scope field (`branch` or `worktree`, absent or blank).
+/// Moving such an `Open` row to `InProgress` takes a claim so the strict
+/// push gate can scope it (#1088).
+pub fn is_legacy_unscoped(task: Option<&Value>) -> bool {
+    let Some(t) = task else {
+        return false;
+    };
+    let view = legacy_view(t);
+    t.get("claim").is_none_or(Value::is_null) && (is_blank(view.branch) || is_blank(view.worktree))
 }
 
 /// Sets `assignee` alone: an assignment that does not change who holds the
@@ -1074,10 +1085,10 @@ pub fn revive(claim: &mut Claim, at: &str) {
 
 /// Records that the holder claimed the task again at `at`.
 pub fn claim_again(claim: &mut Claim, at: &str) {
-    if let Some(earlier) = claim.last_claimed_at.replace(at.into()) {
-        if earlier != at {
-            claim.earlier_claims.push(earlier);
-        }
+    if let Some(earlier) = claim.last_claimed_at.replace(at.into())
+        && earlier != at
+    {
+        claim.earlier_claims.push(earlier);
     }
     let extra = claim
         .earlier_claims
@@ -1312,6 +1323,27 @@ fn redacted_holder_view(h: &Holder) -> Value {
     json!({ "agent_id": h.agent_id })
 }
 
+fn redact_handover_note_view(note: &str) -> String {
+    let Some(rest) = note.strip_prefix("session ") else {
+        return note.to_string();
+    };
+    let Some((old, after_old)) = rest.split_once(" replaced by ") else {
+        return note.to_string();
+    };
+    let (new, suffix) = match after_old.find(' ') {
+        Some(idx) => (&after_old[..idx], &after_old[idx..]),
+        None => (after_old, ""),
+    };
+    let tok = |s: &str| {
+        if s.starts_with("sid:") {
+            s.to_string()
+        } else {
+            opaque_session_token(s)
+        }
+    };
+    format!("session {} replaced by {}{}", tok(old), tok(new), suffix)
+}
+
 fn redacted_ended_view(e: &Ended) -> Value {
     let mut v = serde_json::Map::new();
     v.insert("reason".to_string(), json!(e.reason));
@@ -1320,7 +1352,7 @@ fn redacted_ended_view(e: &Ended) -> Value {
         v.insert("by".to_string(), redacted_holder_view(by));
     }
     if let Some(note) = &e.note {
-        v.insert("note".to_string(), json!(note));
+        v.insert("note".to_string(), json!(redact_handover_note_view(note)));
     }
     Value::Object(v)
 }
@@ -2001,7 +2033,7 @@ mod tests {
     #[test]
     fn an_older_daemons_reclaim_by_the_same_session_is_not_taken_over() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         // A released on this daemon; an older daemon then claimed for A again
         // through the fields only, so the object is ended but the task is held.
@@ -2059,7 +2091,7 @@ mod tests {
     #[test]
     fn an_older_daemons_release_and_reclaim_by_the_same_session_is_a_new_claim() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         let mut task = Map::new();
         moved(&mut task, "open", "in_progress", 7200);
@@ -2094,7 +2126,7 @@ mod tests {
     #[test]
     fn a_session_ended_claim_resumes_through_its_own_record() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         let mut task = Map::new();
         let mut c = claim(10);
@@ -2272,7 +2304,7 @@ mod tests {
     #[test]
     fn a_malformed_seen_at_lets_another_session_take_over() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         let mut task = Map::new();
         let mut c = claim(10);
@@ -3073,7 +3105,7 @@ mod tests {
     #[test]
     fn previous_cycle_stale_end_does_not_block_current_cycle_end() {
         let mut c = claim(10); // claimed_at = ts(10), this cycle
-                               // Stale end record from a previous cycle (ended before this claim started).
+        // Stale end record from a previous cycle (ended before this claim started).
         c.ended = Some(Ended {
             reason: EndReason::SessionEnded,
             at: ts(100), // older than claimed_at
@@ -3089,7 +3121,7 @@ mod tests {
     #[test]
     fn previous_cycle_completed_stale_end_does_not_block_current_cycle_end() {
         let mut c = claim(10); // claimed_at = ts(10), this cycle
-                               // Stale Completed end from a previous cycle.
+        // Stale Completed end from a previous cycle.
         c.ended = Some(Ended {
             reason: EndReason::Completed,
             at: ts(100), // older than claimed_at
@@ -3281,10 +3313,12 @@ mod tests {
             write_claim(&mut task, &claim(10), Some("me"));
             task.insert(
                 "history".into(),
-                json!(moves
-                    .iter()
-                    .map(|(from, to, at)| json!({"from": from, "to": to, "at": at}))
-                    .collect::<Vec<_>>()),
+                json!(
+                    moves
+                        .iter()
+                        .map(|(from, to, at)| json!({"from": from, "to": to, "at": at}))
+                        .collect::<Vec<_>>()
+                ),
             );
             read_claim(&Value::Object(task))
                 .unwrap()
@@ -3537,5 +3571,29 @@ mod tests {
         );
         assert_eq!(history[0]["ended"]["by"]["agent_id"], "sub-2");
         assert_eq!(history[0]["ended"]["reason"], "handed_over");
+    }
+
+    #[test]
+    fn is_legacy_unscoped_checks_absent_claim_and_blank_scope_fields() {
+        assert!(!is_legacy_unscoped(None));
+        assert!(is_legacy_unscoped(Some(&json!({"session_id": "s1"}))));
+        assert!(is_legacy_unscoped(Some(&json!({
+            "claim": null,
+            "branch": "main",
+            "worktree": "   "
+        }))));
+        assert!(is_legacy_unscoped(Some(&json!({
+            "branch": "",
+            "worktree": "/wt"
+        }))));
+        assert!(!is_legacy_unscoped(Some(&json!({
+            "branch": "main",
+            "worktree": "/wt"
+        }))));
+        assert!(!is_legacy_unscoped(Some(&json!({
+            "claim": { "holder": { "session_id": "s1" } },
+            "branch": "",
+            "worktree": ""
+        }))));
     }
 }

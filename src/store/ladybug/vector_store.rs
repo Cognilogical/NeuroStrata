@@ -1,4 +1,8 @@
 use super::{
+    ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet,
+    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, ListScope, MemoryPayload,
+    ProvenancedEdge, QUARANTINE_NAMESPACE, READ_TURN_BUDGET, RelocateOutcome, RowResult,
+    STRUCTURAL_MEMORY_TYPES, SearchInnerRequest, SearchResult, VectorStore,
     active_generation_of_source, active_generation_snapshot_of, async_trait, bounded,
     bump_access_count, cypher_float_array, escape_ladybug_string, estimate_bulk_delete_bytes,
     estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
@@ -6,11 +10,7 @@ use super::{
     memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
     reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
     reject_quarantine_namespace, search_inner, search_lexical_paged, vector_from_value,
-    write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome,
-    DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest, LadybugStore,
-    LexicalSearchRequest, ListScope, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
-    SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE, READ_TURN_BUDGET,
-    STRUCTURAL_MEMORY_TYPES,
+    write_timeout, write_turn_budget,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -355,7 +355,7 @@ impl VectorStore for LadybugStore {
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
             } else if is_task_scope {
-                "AND m.memory_type = 'task'".to_string()
+                format!("AND m.memory_type = 'task' AND {}", task_not_done_sql())
             } else {
                 format!("AND NOT m.memory_type IN [{}]", excluded_types_str)
             };
@@ -403,7 +403,8 @@ impl VectorStore for LadybugStore {
                     &metadata_val,
                     &active,
                     now,
-                ) {
+                ) || is_done_task(&memory_type, &metadata_val)
+                {
                     continue;
                 }
 
@@ -427,10 +428,11 @@ impl VectorStore for LadybugStore {
                         continue;
                     }
                     // spent?
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
-                            continue;
-                        }
+                    if let Some(rf) = metadata_val.get("remaining_fires")
+                        && !rf.is_null()
+                        && rf.as_i64() == Some(0)
+                    {
+                        continue;
                     }
                 }
 
@@ -594,10 +596,11 @@ impl VectorStore for LadybugStore {
                     if is_retired_at(&metadata_val, now) {
                         continue;
                     }
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
-                            continue;
-                        }
+                    if let Some(rf) = metadata_val.get("remaining_fires")
+                        && !rf.is_null()
+                        && rf.as_i64() == Some(0)
+                    {
+                        continue;
                     }
                 }
 
@@ -1454,14 +1457,14 @@ impl VectorStore for LadybugStore {
                 .or_default()
                 .push(id.clone());
             for namespace in &namespaces {
-                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await? {
-                    if aliased != *id {
-                        requested_for
-                            .entry(aliased.clone())
-                            .or_default()
-                            .push(id.clone());
-                        lookup_ids.push(aliased);
-                    }
+                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await?
+                    && aliased != *id
+                {
+                    requested_for
+                        .entry(aliased.clone())
+                        .or_default()
+                        .push(id.clone());
+                    lookup_ids.push(aliased);
                 }
             }
         }
@@ -1755,7 +1758,8 @@ fn task_row_still_eligible_in_conn(
         &metadata,
         active,
         now,
-    ) {
+    ) || is_done_task(&memory_type, &metadata)
+    {
         return Ok(None);
     }
     Ok(Some((
@@ -1774,4 +1778,25 @@ fn task_row_still_eligible_in_conn(
             metadata,
         },
     )))
+}
+
+/// The query condition that drops done task rows before a task query's
+/// LIMIT, so they never take a row of the page. A task's status has no column
+/// of its own yet; it lives in the metadata JSON, matched as the compact text
+/// the store writes ([`crate::task::machine::Status::metadata_text`]). A row
+/// in another layout passes here and is dropped by [`is_done_task`]. The text
+/// under another key also matches; such a task is left out, which only misses
+/// a match.
+fn task_not_done_sql() -> String {
+    format!(
+        "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
+        escape_ladybug_string(&crate::task::machine::Status::Done.metadata_text())
+    )
+}
+
+/// Whether a row is a done task, read from its parsed status: both Task-scope
+/// reads drop it, which also catches a layout the query's text match misses.
+fn is_done_task(memory_type: &str, metadata: &Value) -> bool {
+    memory_type == "task"
+        && crate::task::gate::task_status_of(metadata) == crate::task::machine::Status::Done
 }

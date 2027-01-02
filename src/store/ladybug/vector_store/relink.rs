@@ -1,11 +1,11 @@
 use crate::store::ladybug::{
-    create_missing_edges, edge_provenance_entry, edge_specs, emit_write_shape_warning,
-    escape_ladybug_string, estimate_edge_pairs_bytes, estimate_edge_targets_bytes,
-    estimate_maintenance_wal_bytes, has_exact_edge_targets, is_retired, is_valid_relation_name,
-    non_quarantine_predicate, reconcile_declared_edges_on, reject_embedded_namespace,
-    reject_quarantine_namespace, retire_replaced_stubs, rollback_or_report, row_source_key,
-    write_shape_warnings, EdgeCitations, EdgeProvenanceSource, EdgeReplay, KnownIds, LadybugStore,
-    RowResult, SearchResult, VectorStore, ROW_OVERHEAD_BYTES,
+    EdgeCitations, EdgeProvenanceSource, EdgeReplay, KnownIds, LadybugStore, ROW_OVERHEAD_BYTES,
+    RowResult, SearchResult, VectorStore, create_missing_edges, edge_provenance_entry, edge_specs,
+    emit_write_shape_warning, escape_ladybug_string, estimate_edge_pairs_bytes,
+    estimate_edge_targets_bytes, estimate_maintenance_wal_bytes, has_exact_edge_targets,
+    is_retired, is_valid_relation_name, non_quarantine_predicate, reconcile_declared_edges_on,
+    reject_embedded_namespace, reject_quarantine_namespace, retire_replaced_stubs,
+    rollback_or_report, row_source_key, write_shape_warnings,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -48,7 +48,7 @@ impl LadybugStore {
         let active_paths: std::collections::HashSet<String> = memories
             .iter()
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, gen, _)) if gen == active_gen => {
+                Some((_, generation_no, _)) if generation_no == active_gen => {
                     Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
                 }
                 _ => None,
@@ -69,7 +69,7 @@ impl LadybugStore {
                     && matches!(m.payload.memory_type.as_str(), "symbol" | "code_ast")
             })
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, gen, _)) if gen == active_gen => {
+                Some((_, generation_no, _)) if generation_no == active_gen => {
                     Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
                 }
                 _ => None,
@@ -163,7 +163,7 @@ impl LadybugStore {
             // generation-scoped) are always live.
             if memory.payload.user_id == "auto-ingestor" {
                 match crate::parser::ingest::split_scoped_id(&memory.id) {
-                    Some((_, gen, _)) if gen == active_gen => {}
+                    Some((_, generation_no, _)) if generation_no == active_gen => {}
                     _ => continue,
                 }
             }
@@ -694,10 +694,11 @@ impl LadybugStore {
                          RETURN m.metadata"
                     );
                         let mut rows = conn.query(&read_q)?;
-                        if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
-                            if let lbug::Value::String(meta_str) = &row[0] {
-                                if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
-                                    if let Some(obj) = meta.as_object_mut() {
+                        if let Some(row) = rows.next().map(|r| r.row_result()).transpose()?
+                            && let lbug::Value::String(meta_str) = &row[0]
+                                && let Ok(mut meta) = serde_json::from_str::<Value>(meta_str)
+    && let Some(obj) = meta.as_object_mut() {
+
                                         let sources = obj
                                             .entry("edge_sources".to_string())
                                             .or_insert_with(|| serde_json::json!([]));
@@ -728,9 +729,6 @@ impl LadybugStore {
                                             conn.query(&update_q)?;
                                         }
                                     }
-                                }
-                            }
-                        }
                     }
                     reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep_owned)?;
                     Ok(created)

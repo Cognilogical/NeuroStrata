@@ -257,9 +257,11 @@ impl IngestJobs {
             match progress.state {
                 IngestState::Finished => return Ok(progress),
                 IngestState::Failed => {
-                    return Err(anyhow::anyhow!(progress
-                        .error
-                        .unwrap_or_else(|| "ingestion failed".to_string())))
+                    return Err(anyhow::anyhow!(
+                        progress
+                            .error
+                            .unwrap_or_else(|| "ingestion failed".to_string())
+                    ));
                 }
                 IngestState::Running => {}
             }

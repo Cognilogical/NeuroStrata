@@ -2,13 +2,13 @@
 //! fixtures whose answer is fixed, kept compiled shapes answer as a fresh
 //! parse does.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::rdf::embedded_shapes::check_embedded_shapes;
 use crate::rdf::shacl::{
-    embedded_ttl_shapes, memory_rule_violations, merge_w3c_violations,
+    ShaclViolation, embedded_ttl_shapes, memory_rule_violations, merge_w3c_violations,
     project_memory_payload_to_turtle, validate_against_embedded_shapes, validate_memory,
-    validate_rdf_with_ontobug, ShaclViolation,
+    validate_rdf_with_ontobug,
 };
 use crate::traits::MemoryPayload;
 

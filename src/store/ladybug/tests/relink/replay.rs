@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    governs_count, governs_edges_from, insert_row, memory_ddl, open, query_count, rel_table_ddl,
-    retired_test_payload, retired_test_store, seed, PROBE_SOURCE,
+    PROBE_SOURCE, governs_count, governs_edges_from, insert_row, memory_ddl, open, query_count,
+    rel_table_ddl, retired_test_payload, retired_test_store, seed,
 };
 use crate::store::ladybug::tests::relink::store_with_two_declarations;
 use serde_json::json;
@@ -139,10 +139,10 @@ async fn relink_remaps_a_superseded_scoped_declaration_onto_the_active_generatio
 
     let seed = |id: &str, metadata: &str| {
         format!(
-                "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
-                escape_ladybug_string(id),
-                escape_ladybug_string(metadata)
-            )
+            "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(metadata)
+        )
     };
     // The rule names the file by its generation-1 id, but generation 2 is
     // the published tree, so generation 1 is superseded and unreachable.

@@ -105,8 +105,7 @@ pub async fn precheck_namespace_without_writes(
     let ids: Vec<String> = memories.iter().map(|m| m.id.clone()).collect();
     let known = crate::store::ladybug::KnownIds::new(ids.iter().map(String::as_str));
     for mem in &mut memories {
-        if mem.payload.user_id == "auto-ingestor"
-            || mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        if !crate::events::subscribers::post_ingest_normalize::is_normalizable_declaration_row(mem)
         {
             continue;
         }
@@ -117,7 +116,7 @@ pub async fn precheck_namespace_without_writes(
         );
     }
 
-    let summary = crate::diagnostic::classify::classify_namespace_targets(
+    let summary = crate::diagnostic::classify::classify_normalizable_namespace_targets(
         namespace,
         &memories,
         &bracketed.active_generations,
@@ -495,9 +494,22 @@ mod tests {
     #[tokio::test]
     async fn precheck_blocks_a_raw_target_that_resolves_to_a_materialized_id() {
         let mock = crate::guard::testkit::MockStore::new();
-        for (id, metadata) in [
-            ("ns::3::src/x.rs", serde_json::json!({})),
-            ("rule-1", serde_json::json!({ "governs": ["src/x.rs"] })),
+        for (id, user_id, memory_type, metadata) in [
+            (
+                "ns::3::src/x.rs",
+                "auto-ingestor",
+                "file",
+                serde_json::json!({}),
+            ),
+            // Legacy exact_edge_targets without vault_source: normalization
+            // preserves the target un-rewritten, while classify_target still
+            // enforces AC4 so the resolvable raw target blocks completion.
+            (
+                "rule-1",
+                "alice",
+                "rule",
+                serde_json::json!({ "governs": ["src/x.rs"], "exact_edge_targets": true }),
+            ),
         ] {
             crate::traits::VectorStore::upsert(
                 &mock,
@@ -506,8 +518,8 @@ mod tests {
                 vec![0.0; 4],
                 crate::traits::MemoryPayload {
                     content: String::new(),
-                    user_id: "auto-ingestor".into(),
-                    memory_type: "file".into(),
+                    user_id: user_id.into(),
+                    memory_type: memory_type.into(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
@@ -543,5 +555,81 @@ mod tests {
             .expect("an empty snapshot is an answer");
         assert!(summary.declared_targets.is_empty());
         assert!(summary.raw_declared_targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn precheck_ignores_unnormalized_targets_on_auto_ingestor_and_qualified_rows() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // Seed a distinct, properly normalized row that is neither
+        // auto-ingested nor namespace-qualified.
+        crate::traits::VectorStore::upsert(
+            &mock,
+            "ns",
+            "ns::src/real.rs",
+            vec![0.0; 4],
+            crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: "alice".into(),
+                memory_type: "file".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        for (id, user_id, metadata) in [
+            // Auto-ingestor user_id: skipped by user_id arm only.
+            (
+                "ingested-bare-doc",
+                "auto-ingestor",
+                serde_json::json!({ "related_to": ["src/real.rs"] }),
+            ),
+            // Qualified id with auto-ingestor user_id: skipped by BOTH arms.
+            (
+                "ns::src/generated.rs",
+                "auto-ingestor",
+                serde_json::json!({ "related_to": ["src/real.rs"] }),
+            ),
+            // Qualified id with non-ingestor user_id: skipped by qualified id arm only.
+            (
+                "ns::src/main.rs",
+                "alice",
+                serde_json::json!({ "related_to": ["src/real.rs"] }),
+            ),
+        ] {
+            crate::traits::VectorStore::upsert(
+                &mock,
+                "ns",
+                id,
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: user_id.into(),
+                    memory_type: "file".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let store: &dyn crate::traits::VectorStore = &mock;
+        normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("ingested/qualified rows are skipped by normalization and must not block AC4");
+        // Removing either skip arm would let normalization rewrite the
+        // skipped rows' declared target to the materialized row id.
+        for id in ["ingested-bare-doc", "ns::src/main.rs"] {
+            let metadata = mock.metadata_of("ns", id).expect("seeded row");
+            assert_eq!(
+                metadata["related_to"][0],
+                serde_json::json!("src/real.rs"),
+                "row {id} must not be rewritten by normalization"
+            );
+        }
     }
 }

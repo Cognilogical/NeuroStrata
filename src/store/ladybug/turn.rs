@@ -315,10 +315,10 @@ impl HolderMark {
 }
 
 fn warn_if_long_turn(released: Option<TurnHolder>) {
-    if let Some(holder) = released {
-        if holder.since.elapsed() > LONG_TURN_WARN {
-            tracing::warn!("long store turn: {}", holder.describe_full());
-        }
+    if let Some(holder) = released
+        && holder.since.elapsed() > LONG_TURN_WARN
+    {
+        tracing::warn!("long store turn: {}", holder.describe_full());
     }
 }
 
@@ -666,6 +666,18 @@ pub(super) async fn bounded<T>(
     }
 }
 
+use super::CheckpointLatch;
+use super::Dirty;
+use super::ENGINE_CALLS_FINISHED;
+use super::ENGINE_CALLS_STARTED;
+use super::LadybugStore;
+use super::MarkDirtyOnDrop;
+use super::READ_TURNS_BUSY;
+#[cfg(test)]
+use super::TURN_WAIT;
+use super::WRITE_COLLISION_RETRIES;
+use super::WRITE_COLLISIONS;
+use super::WRITES_ABANDONED;
 use super::acquire_cap_lock_exclusive;
 use super::cap_lock_path_for;
 use super::compute_cap_lock_deadline;
@@ -682,18 +694,6 @@ use super::stored_registry_row_in_conn;
 use super::would_exceed_cap;
 use super::write_queue_wait_budget;
 use super::write_turn_budget;
-use super::CheckpointLatch;
-use super::Dirty;
-use super::LadybugStore;
-use super::MarkDirtyOnDrop;
-use super::ENGINE_CALLS_FINISHED;
-use super::ENGINE_CALLS_STARTED;
-use super::READ_TURNS_BUSY;
-#[cfg(test)]
-use super::TURN_WAIT;
-use super::WRITES_ABANDONED;
-use super::WRITE_COLLISIONS;
-use super::WRITE_COLLISION_RETRIES;
 #[cfg(test)]
 use crate::store::ladybug::fault_injection;
 use crate::traits::MemoryPayload;
@@ -1145,7 +1145,9 @@ impl LadybugStore {
 
     /// Logs a turn while it is still held too long, so a stuck one shows up
     /// even when no other call waits for it. Runs until it is dropped.
-    pub(crate) fn watch_held_turn(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub(crate) fn watch_held_turn(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let slot = Arc::clone(&self.turn_holder);
         async move {
             let mut logged = None;

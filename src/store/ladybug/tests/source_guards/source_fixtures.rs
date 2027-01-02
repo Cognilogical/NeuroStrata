@@ -27,8 +27,8 @@ pub(in crate::store::ladybug::tests) fn write_temp_ladybug_tree(
 
 pub(in crate::store::ladybug::tests) fn wal_recovery_source_fixture() -> String {
     let mut src = String::from(
-            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {\n    Ok(Database::new(request.local_path, config)?)\n}\n",
-        );
+        "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {\n    Ok(Database::new(request.local_path, config)?)\n}\n",
+    );
     for arm in RECOVERY_ARMS.iter() {
         let path = format!("RecoveryArmId::{:?}", arm.id);
         src.push_str(&format!(

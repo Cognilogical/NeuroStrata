@@ -1249,29 +1249,33 @@ async fn mutation_gate_decides_from_the_passed_snapshot() {
     )
     .unwrap();
     // A snapshot that saw an attested file still authorizes.
-    assert!(session_authorized_for_mutation(
-        &f.store,
-        NS,
-        SessionFileEvidence::Evidenced,
-        "ses-a",
-        "anonymous",
-        NOW,
-    )
-    .await
-    .unwrap());
+    assert!(
+        session_authorized_for_mutation(
+            &f.store,
+            NS,
+            SessionFileEvidence::Evidenced,
+            "ses-a",
+            "anonymous",
+            NOW,
+        )
+        .await
+        .unwrap()
+    );
     // The disk file now changes to attested, but a snapshot that saw it
     // unusable keeps refusing: no second read flips the answer.
     write_attested_session_file(&f.root(), NS, "ses-a");
-    assert!(!session_authorized_for_mutation(
-        &f.store,
-        NS,
-        SessionFileEvidence::Unusable,
-        "ses-a",
-        "anonymous",
-        NOW,
-    )
-    .await
-    .unwrap());
+    assert!(
+        !session_authorized_for_mutation(
+            &f.store,
+            NS,
+            SessionFileEvidence::Unusable,
+            "ses-a",
+            "anonymous",
+            NOW,
+        )
+        .await
+        .unwrap()
+    );
 }
 
 /// #723 P1: an unrelated session id is still refused for a

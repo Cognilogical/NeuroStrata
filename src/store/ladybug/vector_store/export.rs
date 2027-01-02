@@ -1,5 +1,5 @@
 use crate::store::ladybug::{
-    all_active_generations, is_retired_at, LadybugStore, RowResult, QUARANTINE_NAMESPACE,
+    LadybugStore, QUARANTINE_NAMESPACE, RowResult, all_active_generations, is_retired_at,
 };
 use anyhow::Result;
 
@@ -45,12 +45,12 @@ impl LadybugStore {
                 // A generation-scoped node whose `(namespace, generation)` is not
                 // live was superseded: excluded from the export and its edges
                 // dropped below (via `retired_ids`), exactly as `list` does.
-                if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(&id) {
-                    if !active_gens.contains(&(namespace.clone(), gen)) {
+                if let Some((_, generation_no, _)) = crate::parser::ingest::split_scoped_id(&id)
+    && !active_gens.contains(&(namespace.clone(), generation_no)) {
+
                         retired_ids.insert(id.clone());
                         continue;
                     }
-                }
 
                 let mut absolute_path = "".to_string();
                 let mut domain = None;
@@ -58,8 +58,9 @@ impl LadybugStore {
                 let mut full_metadata = serde_json::json!({});
                 let mut superseded_by = serde_json::Value::Null;
 
-                if let lbug::Value::String(metadata_str) = &row[5] {
-                    if let Ok(metadata_val) = serde_json::from_str::<serde_json::Value>(metadata_str) {
+                if let lbug::Value::String(metadata_str) = &row[5]
+    && let Ok(metadata_val) = serde_json::from_str::<serde_json::Value>(metadata_str) {
+
                         retired = is_retired_at(&metadata_val, now);
                         if let Some(abs_path) = metadata_val.get("absolute_path").and_then(|v| v.as_str()) {
                             absolute_path = abs_path.to_string();
@@ -70,7 +71,6 @@ impl LadybugStore {
                         superseded_by = metadata_val.get("superseded_by").cloned().unwrap_or(serde_json::Value::Null);
                         full_metadata = metadata_val;
                     }
-                }
 
                 // Track retired ids so edges can be filtered below.
                 if retired {

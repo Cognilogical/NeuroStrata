@@ -22,8 +22,8 @@ use crate::traits::{Embedder, MemoryPayload, VectorStore};
 use ignore::WalkBuilder;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tree_sitter::{Parser, Query, StreamingIterator};
 
@@ -32,10 +32,10 @@ use tree_sitter::{Parser, Query, StreamingIterator};
 // target. These re-exports keep `ingest.rs` and the store naming the same
 // functions through the path they already use.
 pub use crate::parser::generation::{
-    exact_target_match, exact_target_match_fallible, exact_target_spellings, generation_key,
-    generation_scoped_id, ingest_version, is_stored_plain_target, is_unpinned_own_target,
-    logical_path_of, own_namespace_path, sha256_hex, split_scoped_id, symbol_id, unpinned_target,
-    NAMESPACE_SEPARATOR,
+    NAMESPACE_SEPARATOR, exact_target_match, exact_target_match_fallible, exact_target_spellings,
+    generation_key, generation_scoped_id, ingest_version, is_stored_plain_target,
+    is_unpinned_own_target, logical_path_of, own_namespace_path, sha256_hex, split_scoped_id,
+    symbol_id, unpinned_target,
 };
 
 /// Directory names the ingest walk never descends into. Shared with the
@@ -563,11 +563,11 @@ fn parse_markdown_sections(content: &str) -> Vec<DocSection> {
                     let after = &r[start..];
                     if let Some(bracket_end) = after.find(']') {
                         let rest2 = &after[bracket_end + 1..];
-                        if rest2.starts_with('(') {
-                            if let Some(paren_end) = rest2.find(')') {
-                                let url = &rest2[1..paren_end];
-                                links.push(url.to_string());
-                            }
+                        if rest2.starts_with('(')
+                            && let Some(paren_end) = rest2.find(')')
+                        {
+                            let url = &rest2[1..paren_end];
+                            links.push(url.to_string());
                         }
                         r = &after[bracket_end + 1..];
                     } else {
@@ -870,12 +870,11 @@ fn process_walked_entry(
     let file_sha256 = sha256_hex(&bytes);
 
     // Incremental skip.
-    if !force_reparse {
-        if let Some(prev_hash) = prev_file_map.get(&entry.node_path) {
-            if prev_hash == &file_sha256 {
-                return Ok(ProcessedEntry::UnchangedFile { file_sha256 });
-            }
-        }
+    if !force_reparse
+        && let Some(prev_hash) = prev_file_map.get(&entry.node_path)
+        && prev_hash == &file_sha256
+    {
+        return Ok(ProcessedEntry::UnchangedFile { file_sha256 });
     }
 
     let lang_name = entry
@@ -897,14 +896,14 @@ fn process_walked_entry(
     } else {
         None
     };
-    if let Some(text) = &scan_text {
-        if let Some(reason) = scan_for_ingest(text) {
-            return Ok(ProcessedEntry::SecretSkipped {
-                reason,
-                had_previous: prev_file_map.contains_key(&entry.node_path),
-                file_sha256,
-            });
-        }
+    if let Some(text) = &scan_text
+        && let Some(reason) = scan_for_ingest(text)
+    {
+        return Ok(ProcessedEntry::SecretSkipped {
+            reason,
+            had_previous: prev_file_map.contains_key(&entry.node_path),
+            file_sha256,
+        });
     }
 
     // ParsedFile.
@@ -1346,32 +1345,32 @@ fn replay_processed_entry(
                 return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
             }
 
-            if !doc_sections.is_empty() {
-                if let Err(e) = state.tx.blocking_send(IngestItem::DocSections {
+            if !doc_sections.is_empty()
+                && let Err(e) = state.tx.blocking_send(IngestItem::DocSections {
                     node_path: entry.node_path.clone(),
                     sections: doc_sections,
                     file_sha256: file_sha256.clone(),
-                }) {
-                    return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
-                }
+                })
+            {
+                return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
             }
 
             if !imports.is_empty() {
                 state.raw_imports.insert(entry.node_path.clone(), imports);
             }
 
-            if !symbols.is_empty() {
-                if let Some(ln) = lang_name {
-                    let path_display = entry.path_str.clone();
-                    if let Err(e) = state.tx.blocking_send(IngestItem::ParsedSymbols {
-                        node_path: entry.node_path.clone(),
-                        lang_name: ln,
-                        symbols,
-                        path_display,
-                        file_sha256: file_sha256.clone(),
-                    }) {
-                        return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
-                    }
+            if !symbols.is_empty()
+                && let Some(ln) = lang_name
+            {
+                let path_display = entry.path_str.clone();
+                if let Err(e) = state.tx.blocking_send(IngestItem::ParsedSymbols {
+                    node_path: entry.node_path.clone(),
+                    lang_name: ln,
+                    symbols,
+                    path_display,
+                    file_sha256: file_sha256.clone(),
+                }) {
+                    return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
                 }
             }
         }
@@ -2186,11 +2185,12 @@ pub async fn ingest_directory(
         match vector_store.generation_summary(namespace, prev_gen).await {
             Ok(rows) => {
                 for r in rows {
-                    let (_ns, gen, tail) = match crate::parser::ingest::split_scoped_id(&r.id) {
-                        Some(x) => x,
-                        None => continue,
-                    };
-                    if gen != prev_gen {
+                    let (_ns, generation_no, tail) =
+                        match crate::parser::ingest::split_scoped_id(&r.id) {
+                            Some(x) => x,
+                            None => continue,
+                        };
+                    if generation_no != prev_gen {
                         continue;
                     }
                     if matches!(r.memory_type.as_str(), "directory" | "file" | "markdown") {
@@ -2204,7 +2204,9 @@ pub async fn ingest_directory(
             }
             Err(e) => {
                 summary_failed = true;
-                tracing::warn!("vector_store.generation_summary failed while building prev_file_map for '{namespace}': {e}; forcing a full re-parse");
+                tracing::warn!(
+                    "vector_store.generation_summary failed while building prev_file_map for '{namespace}': {e}; forcing a full re-parse"
+                );
             }
         }
     }
@@ -2446,11 +2448,11 @@ pub async fn ingest_directory(
         };
         for r in rows {
             let id = r.id.clone();
-            let (_ns, gen, tail) = match crate::parser::ingest::split_scoped_id(&id) {
+            let (_ns, generation_no, tail) = match crate::parser::ingest::split_scoped_id(&id) {
                 Some(x) => x,
                 None => continue,
             };
-            if gen != prev_gen {
+            if generation_no != prev_gen {
                 continue;
             }
             // A row whose path key is not one the current walk produces
@@ -2678,18 +2680,18 @@ pub async fn ingest_directory(
                                 calls: sym_calls,
                             });
                         }
-                    } else if row_kind == "file" && !dependency_map.contains_key(&file_path) {
-                        if let Some(arr) =
+                    } else if row_kind == "file"
+                        && !dependency_map.contains_key(&file_path)
+                        && let Some(arr) =
                             payload.metadata.get("imports").and_then(|v| v.as_array())
-                        {
-                            let targets: Vec<String> = arr
-                                .iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .filter(|p| current_paths.contains(p))
-                                .collect();
-                            if !targets.is_empty() {
-                                dependency_map.insert(file_path.clone(), targets);
-                            }
+                    {
+                        let targets: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .filter(|p| current_paths.contains(p))
+                            .collect();
+                        if !targets.is_empty() {
+                            dependency_map.insert(file_path.clone(), targets);
                         }
                     }
                     if let Err(e) = vector_store.upsert(namespace, &new_id, vec, payload).await {
@@ -5274,13 +5276,13 @@ mod tests {
         )
         .await
         .expect("second ingest");
-        let gen = store
+        let generation_no = store
             .active_generation("probe", &source_key_for(&tmp))
             .await
             .expect("read");
 
         let mut got = store
-            .generation_summary("probe", gen)
+            .generation_summary("probe", generation_no)
             .await
             .expect("summary");
         let mut want: Vec<GenerationRow> = store
@@ -5289,7 +5291,8 @@ mod tests {
             .expect("list")
             .into_iter()
             .filter(|r| {
-                crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == gen)
+                crate::parser::ingest::split_scoped_id(&r.id)
+                    .is_some_and(|(_, g, _)| g == generation_no)
             })
             .map(|r| GenerationRow::from_payload(r.id, &r.payload))
             .collect();
@@ -5313,7 +5316,7 @@ mod tests {
         );
 
         let stale = store
-            .generation_summary("probe", gen + 1000)
+            .generation_summary("probe", generation_no + 1000)
             .await
             .expect("summary");
         assert!(
@@ -5388,9 +5391,9 @@ mod tests {
             "b took the second number, a's re-ingest the third"
         );
 
-        for gen in 1..=3u64 {
+        for generation_no in 1..=3u64 {
             let mut got = store
-                .generation_summary("probe", gen)
+                .generation_summary("probe", generation_no)
                 .await
                 .expect("summary");
             let mut want: Vec<GenerationRow> = store
@@ -5399,13 +5402,17 @@ mod tests {
                 .expect("list")
                 .into_iter()
                 .filter(|r| {
-                    crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == gen)
+                    crate::parser::ingest::split_scoped_id(&r.id)
+                        .is_some_and(|(_, g, _)| g == generation_no)
                 })
                 .map(|r| GenerationRow::from_payload(r.id, &r.payload))
                 .collect();
             got.sort_by(|a, b| a.id.cmp(&b.id));
             want.sort_by(|a, b| a.id.cmp(&b.id));
-            assert_eq!(got, want, "generation {gen}: same rows as the full listing");
+            assert_eq!(
+                got, want,
+                "generation {generation_no}: same rows as the full listing"
+            );
         }
         let first = store
             .generation_summary("probe", 1)
@@ -6467,11 +6474,13 @@ use super::x;"#;
             "a never-indexed skipped fixture must not force a new generation"
         );
         let skipped_row = generation_scoped_id("test-ns", 1, "skip.rs");
-        assert!(store
-            .get("test-ns", &skipped_row)
-            .await
-            .expect("read")
-            .is_none());
+        assert!(
+            store
+                .get("test-ns", &skipped_row)
+                .await
+                .expect("read")
+                .is_none()
+        );
         std::fs::remove_dir_all(&tmp).ok();
         std::fs::remove_dir_all(&db).ok();
     }
@@ -6545,7 +6554,7 @@ use super::x;"#;
             // unscoped bookkeeping writes are never disturbed.
             if self.armed(CarryFault::Upsert)
                 && id.contains(self.upsert_marker)
-                && matches!(split_scoped_id(id), Some((_, gen, _)) if gen >= 2)
+                && matches!(split_scoped_id(id), Some((_, generation_no, _)) if generation_no >= 2)
             {
                 anyhow::bail!("injected carry upsert failure (test double)");
             }
@@ -8710,22 +8719,21 @@ pub async fn dry_run_directory(
             let secs = parse_markdown_sections(&content);
             doc_sections += secs.len();
             parseable += 1;
-        } else if let Some(ln) = lang_name {
-            if let Some(ts_lang) = get_language(&ln) {
-                parseable += 1;
-                let mut parser = tree_sitter::Parser::new();
-                if parser.set_language(&ts_lang).is_ok() {
-                    if let Some(tree) = parser.parse(&content, None) {
-                        let schema_lang = &schema.languages[&ln];
-                        for (_qname, qstr) in &schema_lang.queries {
-                            if let Ok(q) = tree_sitter::Query::new(&ts_lang, qstr) {
-                                let mut cursor = tree_sitter::QueryCursor::new();
-                                let mut iter =
-                                    cursor.matches(&q, tree.root_node(), content.as_bytes());
-                                while let Some(_) = iter.next() {
-                                    symbols += 1;
-                                }
-                            }
+        } else if let Some(ln) = lang_name
+            && let Some(ts_lang) = get_language(&ln)
+        {
+            parseable += 1;
+            let mut parser = tree_sitter::Parser::new();
+            if parser.set_language(&ts_lang).is_ok()
+                && let Some(tree) = parser.parse(&content, None)
+            {
+                let schema_lang = &schema.languages[&ln];
+                for (_qname, qstr) in &schema_lang.queries {
+                    if let Ok(q) = tree_sitter::Query::new(&ts_lang, qstr) {
+                        let mut cursor = tree_sitter::QueryCursor::new();
+                        let mut iter = cursor.matches(&q, tree.root_node(), content.as_bytes());
+                        while let Some(_) = iter.next() {
+                            symbols += 1;
                         }
                     }
                 }
@@ -9111,7 +9119,7 @@ pub async fn resolve_cross_file_calls_for_generation(
     staged_symbols: &[StagedSymbolInfo],
     dependency_map: &std::collections::HashMap<String, Vec<String>>,
 ) -> usize {
-    use crate::formal_kernel::{resolve_cross_file_call, CrossFileResolution};
+    use crate::formal_kernel::{CrossFileResolution, resolve_cross_file_call};
 
     let mut by_file_and_name: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();

@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    insert_row, insert_row_with_location, memory_ddl, open, rel_table_ddl, seed, stored_namespace,
-    FaultGuard,
+    FaultGuard, insert_row, insert_row_with_location, memory_ddl, open, rel_table_ddl, seed,
+    stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{
     edge_statement, memory_ddl_without_namespace,
@@ -32,16 +32,20 @@ async fn a_forged_metadata_namespace_is_quarantined_on_a_multi_tenant_store() {
         stored_namespace(&store, "forged-row").await.as_deref(),
         Some(QUARANTINE_NAMESPACE)
     );
-    assert!(store
-        .get("victim", "forged-row")
-        .await
-        .expect("victim lookup")
-        .is_none());
-    assert!(store
-        .get_quarantined("forged-row")
-        .await
-        .expect("recovery lookup")
-        .is_some());
+    assert!(
+        store
+            .get("victim", "forged-row")
+            .await
+            .expect("victim lookup")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_quarantined("forged-row")
+            .await
+            .expect("recovery lookup")
+            .is_some()
+    );
 }
 
 /// `#9`: two sibling tenants are ambiguity, even when the metadata claim
@@ -69,11 +73,13 @@ async fn ambiguous_siblings_quarantine_even_a_matching_claim() {
         stored_namespace(&store, "src/main.rs").await.as_deref(),
         Some(QUARANTINE_NAMESPACE)
     );
-    assert!(store
-        .get("beta", "src/main.rs")
-        .await
-        .expect("beta lookup")
-        .is_none());
+    assert!(
+        store
+            .get("beta", "src/main.rs")
+            .await
+            .expect("beta lookup")
+            .is_none()
+    );
 }
 
 /// `#9`: a two-segment namespace prefix is structural evidence, so a
@@ -107,11 +113,13 @@ async fn a_two_segment_prefix_does_not_authenticate_a_conflicting_claim() {
             .as_deref(),
         Some(QUARANTINE_NAMESPACE)
     );
-    assert!(store
-        .get("beta", "alpha::src/main.rs")
-        .await
-        .expect("beta lookup")
-        .is_none());
+    assert!(
+        store
+            .get("beta", "alpha::src/main.rs")
+            .await
+            .expect("beta lookup")
+            .is_none()
+    );
 }
 
 /// `#9`: pass 1 recovers a scoped row first; pass 2 then sees it as
@@ -123,13 +131,13 @@ async fn pass_one_recovers_before_pass_two_quarantines_the_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl_without_namespace(),
-            &[
-                "CREATE (:Memory {id: 'alpha::7::src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
-                "CREATE (:Memory {id: 'src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{\"namespace\":\"beta\"}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
-            ],
-        );
+        &db,
+        &memory_ddl_without_namespace(),
+        &[
+            "CREATE (:Memory {id: 'alpha::7::src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+            "CREATE (:Memory {id: 'src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{\"namespace\":\"beta\"}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+        ],
+    );
 
     let store = open(&db);
     store
@@ -161,13 +169,13 @@ async fn pass_one_recovery_blocks_unrelated_forged_metadata_in_pass_two() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl_without_namespace(),
-            &[
-                "CREATE (:Memory {id: 'alpha::7::src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
-                "CREATE (:Memory {id: 'forged-row', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'forged-row', location_lines: '', metadata: '{\"namespace\":\"beta\"}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
-            ],
-        );
+        &db,
+        &memory_ddl_without_namespace(),
+        &[
+            "CREATE (:Memory {id: 'alpha::7::src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+            "CREATE (:Memory {id: 'forged-row', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'forged-row', location_lines: '', metadata: '{\"namespace\":\"beta\"}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+        ],
+    );
 
     let store = open(&db);
     store
@@ -189,11 +197,13 @@ async fn pass_one_recovery_blocks_unrelated_forged_metadata_in_pass_two() {
         Some(QUARANTINE_NAMESPACE),
         "a tenant exists now, so the unrelated claim is not exposed"
     );
-    assert!(store
-        .get("beta", "forged-row")
-        .await
-        .expect("beta lookup")
-        .is_none());
+    assert!(
+        store
+            .get("beta", "forged-row")
+            .await
+            .expect("beta lookup")
+            .is_none()
+    );
 }
 
 /// `#3`: a syntactically valid forged scoped id must not recover a tenant by
@@ -285,11 +295,13 @@ async fn pass_one_quarantines_forged_valid_scoped_id_without_corroboration() {
             .as_deref(),
         Some(QUARANTINE_NAMESPACE)
     );
-    assert!(store
-        .get("victim", "victim::7::secret")
-        .await
-        .expect("victim lookup")
-        .is_none());
+    assert!(
+        store
+            .get("victim", "victim::7::secret")
+            .await
+            .expect("victim lookup")
+            .is_none()
+    );
 }
 
 /// `#9`: a store that already holds only quarantined rows is not a pristine
@@ -322,11 +334,13 @@ async fn a_quarantine_only_store_rejects_uncorroborated_metadata_claims() {
         Some(QUARANTINE_NAMESPACE),
         "quarantined rows are durable evidence of a modern store"
     );
-    assert!(store
-        .get("beta", "forged-row")
-        .await
-        .expect("beta lookup")
-        .is_none());
+    assert!(
+        store
+            .get("beta", "forged-row")
+            .await
+            .expect("beta lookup")
+            .is_none()
+    );
 }
 
 /// `#9`: an edge already incident on another tenant contradicts a

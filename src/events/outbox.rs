@@ -166,7 +166,7 @@ fn lock_instance_until(
             Err(e) => {
                 return Err(EventOutboxError::Io(std::io::Error::other(format!(
                     "outbox advisory lock: {e}"
-                ))))
+                ))));
             }
         }
     }
@@ -1253,38 +1253,57 @@ impl EventOutbox {
         seq: u64,
         attempts: u32,
     ) -> Result<bool, EventOutboxError> {
-        let Some(entry) = self
-            .pending_limited(class, usize::MAX)
-            .into_iter()
-            .find(|entry| entry.seq == seq)
-        else {
-            return Ok(false);
-        };
-        let record = serde_json::json!({
-            "v": entry.v,
-            "seq": entry.seq,
-            "class": class.as_str(),
-            "at": entry.at,
-            "attempts": attempts,
-            "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "pulse": entry.pulse,
-        });
-        let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
-        use std::io::Write;
-        writeln!(file, "{record}")?;
-        file.sync_data()?;
-        // The directory entry for a newly created dead-letter log must be
-        // durable before advance() can return early on a concurrent no-op ack
-        // (another handle already advanced). Otherwise a crash can lose the
-        // first dead-letter file while the offset is already past this seq.
-        sync_dir(&self.dir);
-        self.advance(class, seq)?;
-        Ok(true)
+        self.with_instance_lock(|| {
+            let mut inner = self.lock()?;
+            self.merge_disk_state(&mut inner);
+            let current = inner.offsets.get(class);
+            let acked = inner.acked(class);
+            let Some(entry) = inner
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.class == class
+                        && entry.seq == seq
+                        && entry.seq > current
+                        && !acked.contains(&entry.seq)
+                })
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            let record = serde_json::json!({
+                "v": entry.v,
+                "seq": entry.seq,
+                "class": class.as_str(),
+                "at": entry.at,
+                "attempts": attempts,
+                "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "pulse": entry.pulse,
+            });
+            let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
+            use std::io::Write;
+            writeln!(file, "{record}")?;
+            file.sync_data()?;
+            // The directory entry for a newly created dead-letter log must be
+            // durable before advance moves the offset past this seq.
+            sync_dir(&self.dir);
+            self.advance_locked(inner, class, seq)?;
+            Ok(true)
+        })
     }
 
     fn advance_inner(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {
         let mut inner = self.lock()?;
         self.merge_disk_state(&mut inner);
+        self.advance_locked(inner, class, seq)
+    }
+
+    fn advance_locked(
+        &self,
+        mut inner: std::sync::MutexGuard<'_, Inner>,
+        class: EventClass,
+        seq: u64,
+    ) -> Result<(), EventOutboxError> {
         let current = inner.offsets.get(class);
         if seq <= current {
             return Ok(());
@@ -1503,9 +1522,82 @@ fn sync_dir(dir: &Path) {
 /// only at their own boundary. Refuse symlinks, wrong file types, and
 /// (on Unix) foreign-owned paths; a non-NotFound metadata error aborts
 /// rather than being skipped, since creation would follow an unverified path.
+/// A symlinked ancestor is trusted only when it names a known system root,
+/// is owned by `required_uid`, points at one of that root's known targets,
+/// and sits strictly above the outbox path (never the leaf itself).
 #[cfg(unix)]
-pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+fn is_trusted_system_symlink_ancestor(
+    ancestor: &Path,
+    path: &Path,
+    uid: u32,
+    link_target: &Path,
+    trusted_pairs: &[(&Path, &[&Path])],
+    required_uid: u32,
+) -> bool {
+    if ancestor == path || uid != required_uid {
+        return false;
+    }
+    trusted_pairs
+        .iter()
+        .any(|(trusted_ancestor, trusted_targets)| {
+            ancestor == *trusted_ancestor && trusted_targets.contains(&link_target)
+        })
+}
+
+/// macOS roots /var and /tmp are themselves root-owned OS symlinks (to
+/// private/var and private/tmp), so an outbox beneath them would be refused
+/// for a redirect the operator did not plant (neurostrata-29b7). The allowlist
+/// is exact: only those two paths, only root-owned, only the known targets,
+/// and never the leaf itself.
+///
+/// Production routes through [`validate_outbox_path_with_policy`]; this
+/// wrapper keeps the exact production table addressable by name for the
+/// allowlist test and the capability ledger.
+#[cfg(unix)]
+#[allow(dead_code)]
+fn is_trusted_macos_system_symlink_ancestor(
+    ancestor: &Path,
+    path: &Path,
+    uid: u32,
+    link_target: &Path,
+) -> bool {
+    is_trusted_system_symlink_ancestor(
+        ancestor,
+        path,
+        uid,
+        link_target,
+        &[
+            (
+                Path::new("/var"),
+                [Path::new("private/var"), Path::new("/private/var")].as_slice(),
+            ),
+            (
+                Path::new("/tmp"),
+                [Path::new("private/tmp"), Path::new("/private/tmp")].as_slice(),
+            ),
+        ],
+        0,
+    )
+}
+
+#[cfg(unix)]
+fn validate_outbox_path_with_policy(
+    path: &Path,
+    expect_dir: bool,
+    allow_system_symlinks: bool,
+    trusted_pairs: &[(&Path, &[&Path])],
+    required_uid: u32,
+) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing parent-traversal outbox path {}", path.display()),
+        ));
+    }
     // Checking only the leaf is not enough: `create_dir_all` and
     // `OpenOptions` follow symlinked ANCESTORS too. Refuse an existing
     // symlink anywhere on the way to the outbox before creation, chmod, or
@@ -1513,10 +1605,26 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ))
+                // A system root the policy trusts (macOS /var and /tmp in
+                // production) is exempt; anything else -- or an unreadable
+                // link -- is refused exactly as before.
+                let trusted = allow_system_symlinks
+                    && std::fs::read_link(ancestor).is_ok_and(|target| {
+                        is_trusted_system_symlink_ancestor(
+                            ancestor,
+                            path,
+                            meta.uid(),
+                            &target,
+                            trusted_pairs,
+                            required_uid,
+                        )
+                    });
+                if !trusted {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing symlinked outbox ancestor {}", ancestor.display()),
+                    ));
+                }
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this
@@ -1547,8 +1655,37 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+    validate_outbox_path_with_policy(
+        path,
+        expect_dir,
+        cfg!(target_os = "macos"),
+        &[
+            (
+                Path::new("/var"),
+                [Path::new("private/var"), Path::new("/private/var")].as_slice(),
+            ),
+            (
+                Path::new("/tmp"),
+                [Path::new("private/tmp"), Path::new("/private/tmp")].as_slice(),
+            ),
+        ],
+        0,
+    )
+}
+
 #[cfg(not(unix))]
 pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing parent-traversal outbox path {}", path.display()),
+        ));
+    }
     // Best-effort on non-Unix: refuse symlinks/junction-like reparse points.
     // Checking only the leaf is not enough: `create_dir_all` and
     // `OpenOptions` follow symlinked ANCESTORS too.
@@ -1558,7 +1695,7 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ))
+                ));
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this
@@ -1804,6 +1941,221 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// neurostrata-29b7: the macOS system-symlink allowlist is exact. Only
+    /// root-owned `/var` and `/tmp` pointing at their known `private/*`
+    /// targets pass, and only as an ancestor -- never the leaf, never
+    /// another uid, never another path or target.
+    #[cfg(unix)]
+    #[test]
+    fn trusted_macos_system_symlink_ancestor_allowlist_is_exact() {
+        // Allowed: each system root with either target spelling, root-owned,
+        // and strictly above the outbox path.
+        for (ancestor, target) in [
+            ("/var", "private/var"),
+            ("/var", "/private/var"),
+            ("/tmp", "private/tmp"),
+            ("/tmp", "/private/tmp"),
+        ] {
+            let ancestor = Path::new(ancestor);
+            let path = ancestor.join("outbox");
+            assert!(
+                is_trusted_macos_system_symlink_ancestor(ancestor, &path, 0, Path::new(target)),
+                "{ancestor:?} -> {target:?} must be trusted for uid 0"
+            );
+        }
+        // A non-root owner is never trusted, even on the right path+target.
+        assert!(
+            !is_trusted_macos_system_symlink_ancestor(
+                Path::new("/var"),
+                Path::new("/var/outbox"),
+                501,
+                Path::new("private/var")
+            ),
+            "uid 501 must never be trusted"
+        );
+        // The leaf itself is never exempt, even on the right path+target.
+        assert!(
+            !is_trusted_macos_system_symlink_ancestor(
+                Path::new("/var"),
+                Path::new("/var"),
+                0,
+                Path::new("private/var")
+            ),
+            "ancestor == path must never be trusted"
+        );
+        // A wrong target is never trusted, even on the right path.
+        for (ancestor, target) in [
+            ("/var", "/tmp/evil"),
+            ("/tmp", "/tmp/evil"),
+            ("/var", "private/varx"),
+        ] {
+            assert!(
+                !is_trusted_macos_system_symlink_ancestor(
+                    Path::new(ancestor),
+                    Path::new(ancestor).join("outbox").as_path(),
+                    0,
+                    Path::new(target)
+                ),
+                "{ancestor:?} -> {target:?} must never be trusted"
+            );
+        }
+        // Any other root-owned path is never trusted, even with a plausible
+        // target: other system roots and paths beneath the trusted ones.
+        for (ancestor, target) in [
+            ("/etc", "private/etc"),
+            ("/Users", "private/Users"),
+            ("/var/folders/evil", "private/var"),
+        ] {
+            assert!(
+                !is_trusted_macos_system_symlink_ancestor(
+                    Path::new(ancestor),
+                    Path::new(ancestor).join("outbox").as_path(),
+                    0,
+                    Path::new(target)
+                ),
+                "{ancestor:?} must never be trusted"
+            );
+        }
+    }
+
+    /// The policy-generalized validator refuses parent traversal before any
+    /// ancestor walk, never exempts the leaf itself, and enforces the trusted
+    /// table, the required uid, and the allowlist switch through one path.
+    #[cfg(unix)]
+    #[test]
+    fn validate_outbox_path_policy_enforces_parent_dir_leaf_and_trusted_ancestor() {
+        // `..` anywhere in the path is refused before the ancestor walk, for
+        // files and directories alike.
+        let dir = scratch("policy-parent");
+        let nested_dotdot = dir.join("sub/../outbox");
+        for bad in [Path::new("/var/../var"), nested_dotdot.as_path()] {
+            for expect_dir in [false, true] {
+                let err = validate_outbox_path(bad, expect_dir)
+                    .expect_err("a parent-traversal path must be refused");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+                assert!(
+                    err.to_string().contains("refusing parent-traversal"),
+                    "{err}"
+                );
+            }
+        }
+
+        // A stand-in system pair: `fake_var` plays the trusted system root,
+        // pointing at `fake_private_var`.
+        let base = scratch("policy-trusted");
+        // Canonicalize so no ancestor above the fixture is a symlink: on
+        // macOS the temp dir itself sits under the /var system symlink, which
+        // this custom table deliberately does not trust.
+        let base = std::fs::canonicalize(&base).expect("fixture base must canonicalize");
+        let fake_private_var = base.join("fake_private_var");
+        std::fs::create_dir_all(&fake_private_var).unwrap();
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let fake_var = base.join("fake_var");
+        std::os::unix::fs::symlink(&fake_private_var, &fake_var).unwrap();
+        std::os::unix::fs::symlink(&other, fake_private_var.join("user_link")).unwrap();
+
+        let my_uid = unsafe { libc::geteuid() };
+        let targets = [fake_private_var.as_path()];
+        let pairs = [(fake_var.as_path(), targets.as_slice())];
+
+        // A trusted ancestor above a missing leaf is allowed.
+        validate_outbox_path_with_policy(&fake_var.join("outbox"), true, true, &pairs, my_uid)
+            .expect("a trusted system symlink ancestor must be allowed");
+        // The leaf itself is never exempt, even when it matches the table.
+        let err = validate_outbox_path_with_policy(&fake_var, true, true, &pairs, my_uid)
+            .expect_err("a symlinked leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // `..` is refused before the ancestor walk, even under a trusted root.
+        let err = validate_outbox_path_with_policy(
+            &fake_var.join("..").join("fake_var"),
+            true,
+            true,
+            &pairs,
+            my_uid,
+        )
+        .expect_err("a parent-traversal path must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // A user symlink nested under the trusted root is not trusted.
+        let err = validate_outbox_path_with_policy(
+            &fake_var.join("user_link").join("outbox"),
+            true,
+            true,
+            &pairs,
+            my_uid,
+        )
+        .expect_err("a nested user symlink must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // A uid mismatch refuses the trusted ancestor.
+        let err = validate_outbox_path_with_policy(
+            &fake_var.join("outbox"),
+            true,
+            true,
+            &pairs,
+            my_uid.wrapping_add(1),
+        )
+        .expect_err("a uid mismatch must refuse the trusted ancestor");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        // A disabled allowlist refuses the trusted ancestor.
+        let err =
+            validate_outbox_path_with_policy(&fake_var.join("outbox"), true, false, &pairs, my_uid)
+                .expect_err("a disabled allowlist must refuse the trusted ancestor");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// neurostrata-29b7: a user-planted symlink is still refused -- both as an
+    /// ancestor of the outbox and as the outbox leaf itself -- on every
+    /// platform, including macOS, where only the two system roots are exempt.
+    #[cfg(unix)]
+    #[test]
+    fn validate_outbox_path_rejects_user_symlink_ancestor_and_leaf() {
+        let dir = scratch("symlink-ancestor-leaf");
+        // Ancestor: the outbox nested beneath a user-owned symlinked dir.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let nested = link.join("nested").join("outbox");
+        for expect_dir in [false, true] {
+            let err = validate_outbox_path(&nested, expect_dir)
+                .expect_err("a user symlinked ancestor must be refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expect_dir={expect_dir}: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("refusing symlinked outbox ancestor"),
+                "expect_dir={expect_dir}: {err}"
+            );
+        }
+        // Leaf: the outbox path itself is a user-owned symlink. The ancestors
+        // walk meets the leaf first, so the matching expect_dir refuses there.
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"x").unwrap();
+        let leaf = dir.join("leaf");
+        std::os::unix::fs::symlink(&target, &leaf).unwrap();
+        let err =
+            validate_outbox_path(&leaf, false).expect_err("a user symlinked leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string()
+                .contains("refusing symlinked outbox ancestor"),
+            "{err}"
+        );
+        let leaf_dir = dir.join("leaf-dir");
+        std::os::unix::fs::symlink(&real, &leaf_dir).unwrap();
+        let err = validate_outbox_path(&leaf_dir, true)
+            .expect_err("a user symlinked dir leaf must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string()
+                .contains("refusing symlinked outbox ancestor"),
+            "{err}"
+        );
     }
 
     /// Two independently opened handles over the same directory must not
@@ -2609,5 +2961,74 @@ mod tests {
             matches!(refused_again, EventOutboxError::BacklogFull { .. }),
             "the refusal is the documented BacklogFull error: {refused_again:?}"
         );
+    }
+
+    #[test]
+    fn dead_letter_two_handles_retiring_same_seq_write_one_line() {
+        let dir = scratch("dead-letter-dedupe");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let seq = h1.append(EventClass::Mesh, &created("m1")).expect("append");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let r1 = h1
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h1 dead_letter");
+        let r2 = h2
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h2 dead_letter");
+        assert!(r1 || r2, "at least one handle must retire seq");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
+    }
+
+    #[test]
+    fn dead_letter_finds_entry_appended_by_another_handle() {
+        let dir = scratch("dead-letter-cross-handle");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let seq = h2.append(EventClass::Mesh, &created("m1")).expect("append");
+        let retired = h1
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h1 dead_letter");
+        assert!(retired, "entry appended via h2 must be found and retired");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
+    }
+
+    #[test]
+    fn dead_letter_times_out_when_lock_held_without_writing_then_succeeds() {
+        let dir = scratch("dead-letter-lock-timeout");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let seq = h1.append(EventClass::Mesh, &created("m1")).expect("append");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("open lock");
+        lock_instance_until(
+            &lock_file,
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(50),
+        )
+        .expect("hold instance lock");
+        let err = h2.dead_letter(EventClass::Mesh, seq, 3);
+        let dl_exists_while_locked = dir.join(EventOutbox::DEAD_LETTER_FILE).exists();
+        let _ = fs2::FileExt::unlock(&lock_file);
+        assert!(err.is_err(), "dead_letter must time out while lock is held");
+        assert!(
+            !dl_exists_while_locked,
+            "dead_letter must not write while lock is held"
+        );
+        let retired = h2
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("retry after unlock");
+        assert!(retired, "retry after unlock must retire the entry");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
     }
 }

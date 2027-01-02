@@ -229,7 +229,9 @@ impl SemanticEvaluator {
                     .iter()
                     .position(|l| l.namespace == namespace && l.memory_type == memory_type)
                 else {
-                    anyhow::bail!("could not list {memory_type} rows in '{namespace}': the read did not cover them");
+                    anyhow::bail!(
+                        "could not list {memory_type} rows in '{namespace}': the read did not cover them"
+                    );
                 };
                 // Take the rows out of the listing instead of copying them.
                 for row in std::mem::take(&mut listed[at].rows) {
@@ -823,10 +825,12 @@ mod tests {
                 .unwrap()),
             ["expiring"]
         );
-        assert!(evaluator
-            .candidate_rules_from(listed(), expires + 1)
-            .unwrap()
-            .is_empty());
+        assert!(
+            evaluator
+                .candidate_rules_from(listed(), expires + 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A read that does not return every rule listing is an error, not a

@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, memory_ddl, open, row_payload, seed, stored_namespace,
-    FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, count_memory, insert_row, memory_ddl, open, row_payload, seed,
+    stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{
     rebuild_state_ddl, rebuild_state_row, table_exists,

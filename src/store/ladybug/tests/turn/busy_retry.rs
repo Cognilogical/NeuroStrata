@@ -6,8 +6,8 @@ use std::time::Duration;
 #[test]
 fn the_engines_refusal_is_recognised_as_a_collision() {
     let refusal = anyhow::anyhow!(
-            "Query execution failed: Cannot start a new write transaction in the system. Only one write transaction at a time is allowed in the system."
-        );
+        "Query execution failed: Cannot start a new write transaction in the system. Only one write transaction at a time is allowed in the system."
+    );
     assert!(is_write_collision(&refusal));
 }
 

@@ -256,7 +256,7 @@ function createMockDaemonServer(port = 0) {
                   content: [
                     {
                       type: 'text',
-                      text: '{"verdict":{"bucket":"Pass"},"rule_ids_triggered":[]}'
+                      text: '{"verdict":{"bucket":"SandboxPassHighFidelity"},"rule_ids_triggered":[]}'
                     }
                   ]
                 })
@@ -3207,7 +3207,12 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
                   { name: 'neurostrata_guard_validate' },
                   { name: 'neurostrata_task_create' }
                 ],
-                content: [{ type: 'text', text: '{"verdict":"allow"}' }]
+                content: [
+                  {
+                    type: 'text',
+                    text: '{"verdict":{"bucket":"SandboxPassHighFidelity"}}'
+                  }
+                ]
               }
             })
       )
@@ -3518,4 +3523,65 @@ test('a PreToolUse through the runner, in the OpenCode spelling, skips the task 
     })
   })
   assertLeanPreToolUse(assert, run, 'ses-oc-lean')
+})
+
+test('cli-hook denies PreToolUse and warns on Stop when bundle exports no callable handler', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const dir = mkdtempSync(join(tmpdir(), 'ns-oc-no-handler-'))
+  try {
+    mkdirSync(join(dir, 'dist'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }))
+    writeFileSync(
+      join(dir, 'cli-hook.mjs'),
+      readFileSync(
+        fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+        'utf8'
+      )
+    )
+    writeFileSync(
+      join(dir, 'dist', 'index.js'),
+      `export const WORKING_SET_FRAME_OPEN = "[open]";
+export async function initialize() {}
+export function isSubagentEvent() { return false; }
+export async function onTurnEnd() {}
+export function readHarnessConfig() { return {}; }
+export function resolveHookProjectDir(_h, e) { return e.cwd; }
+export function usableNamespace(ns) { return ns; }
+export default {};
+`
+    )
+    const pre = spawnSync(process.execPath, [join(dir, 'cli-hook.mjs')], {
+      input: JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        cwd: dir,
+        tool_name: 'Write',
+        tool_input: { file_path: join(dir, 'a.rs') }
+      }),
+      encoding: 'utf8'
+    })
+    assert.equal(pre.status, 0, pre.stderr)
+    const preReply = JSON.parse(pre.stdout)
+    assert.equal(
+      preReply?.hookSpecificOutput?.permissionDecision,
+      'deny',
+      pre.stdout
+    )
+    assert.match(
+      String(preReply?.hookSpecificOutput?.permissionDecisionReason ?? ''),
+      /no hook handler/i
+    )
+    const stop = spawnSync(process.execPath, [join(dir, 'cli-hook.mjs')], {
+      input: JSON.stringify({
+        hook_event_name: 'Stop',
+        cwd: dir
+      }),
+      encoding: 'utf8'
+    })
+    assert.equal(stop.status, 0, stop.stderr)
+    const stopReply = JSON.parse(stop.stdout)
+    assert.equal(stopReply?.continue, true, stop.stdout)
+    assert.match(String(stopReply?.systemMessage ?? ''), /no hook handler/i)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

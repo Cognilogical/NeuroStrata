@@ -176,7 +176,7 @@
     },
     {
       "id": "harness-plugin-session-stamp",
-      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. (Hermes uses a Python shim + Node bridge; session stamping is not implemented in the v1 bridge.)",
+      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. Official Nous Hermes (hermesagent.com) plugin stamps session ids via Python shim + Node bridge, passing session_id through @neurostrata/plugin-core, returning modifiedArgs when inputs change, with strictMode off by default (a guard deny is a warning; strictMode true blocks).",
       "entrypoints": [
         {
           "kind": "ts_fn",
@@ -253,6 +253,191 @@
         "docs/features-api/mcp-and-http-api.md",
         "docs/extend/harness-plugins.md"
       ]
+    },
+    {
+      "id": "mcp-tool-error-signaling",
+      "claim": "MCP tools/call sets isError: true when neurostrata_add_memory rejects a missing namespace or neurostrata_search_memory fails during store init, embedding, or lexical snapshot revalidation, and omits isError on success.",
+      "entrypoints": [
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_add_memory"
+        },
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_search_memory"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_add_memory_result"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_search_memory_result"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "server::tests::watch::tools_call_add_memory_missing_namespace_sets_is_error"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/mcp-tool-error-signaling.patch",
+        "expected_failure": "missing namespace rejection must set isError"
+      },
+      "docs": ["docs/features-api/mcp-and-http-api.md"]
+    },
+    {
+      "id": "realtime-mesh-transport",
+      "claim": "Starting a real-time NeuroMesh node through POST /mesh/realtime persists inbound twin and cognitive deltas as mesh-stamped LadybugStore rows that survive store reopen across peers.",
+      "entrypoints": [
+        {
+          "kind": "http_route",
+          "file": "src/daemon.rs",
+          "symbol": "/mesh/realtime"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/daemon.rs",
+          "symbol": "handle_http_mesh_realtime"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/synaptic_mesh/cli.rs",
+          "symbol": "daemon_mesh_up_at"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/synaptic_mesh/reactor.rs",
+          "symbol": "persist_twin_delta_to_store"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/daemon.rs",
+          "symbol": "handle_http_mesh_realtime"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "daemon::tests::mesh_realtime_http_up_join_peers_persists_ladybug_rows"
+      },
+      "persistence": {
+        "probe_test": "daemon::tests::mesh_realtime_http_up_join_peers_persists_ladybug_rows",
+        "reopen": true
+      },
+      "mutation": {
+        "patch": "tests/capability-mutations/realtime-mesh-transport.patch",
+        "expected_failure": "deltas published through the daemon route must persist in node B's store"
+      },
+      "docs": [
+        "docs/features-api/mcp-and-http-api.md",
+        "docs/features-api/cli-reference.md"
+      ]
+    },
+    {
+      "id": "learning-promotion-guards",
+      "claim": "Promoting or rolling back a learning candidate copies the serving bundle to the root cache before mutating ActiveManifest and fails closed without mutating manifest state when root-cache sync fails.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "promote"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "rollback"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "copy_bundle_to_root_cache"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/learning/trainer.rs",
+          "symbol": "safe_candidate_bundle_dir"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "learning::trainer::tests::promote_fails_closed_on_root_cache_copy_failure_and_keeps_manifest"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/learning-promotion-guards.patch",
+        "expected_failure": "on an `Ok` value"
+      },
+      "docs": ["docs/features-api/cli-reference.md"]
+    },
+    {
+      "id": "macos-outbox-watcher-parity",
+      "claim": "macOS outbox validation permits exact root-owned /var and /tmp system symlink ancestors while rejecting leaf symlinks and parent traversal, and macOS FSEvents translation converts absent-path Create events to Remove without letting a queued Create drop a subsequent Remove.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/events/outbox.rs",
+          "symbol": "validate_outbox_path"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/ingest_watch.rs",
+          "symbol": "translate_native_event"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/events/outbox.rs",
+          "symbol": "validate_outbox_path_with_policy"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/ingest_watch.rs",
+          "symbol": "enqueue_coalesced"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/events/outbox.rs",
+          "symbol": "is_trusted_macos_system_symlink_ancestor"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/ingest_watch.rs",
+          "symbol": "translate_create_for_path"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "ingest_watch::tests::macos_create_for_absent_path_translates_to_remove_and_coalescing_keeps_remove"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/macos-outbox-watcher-parity.patch",
+        "expected_failure": "deleted file Create must translate to Remove"
+      },
+      "docs": ["docs/features-api/ops/building.md"]
     }
   ]
 }

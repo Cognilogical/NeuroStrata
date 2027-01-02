@@ -55,12 +55,12 @@ async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
         // successful load is only excusable as a publication race, and a
         // blind retry would hide any other failure behind a second load.
         assert_ne!(
-                store
-                    .legacy_alias_epoch
-                    .load(std::sync::atomic::Ordering::Acquire),
-                epoch_before,
-                "an unloaded cache after a successful load must be an epoch bump, not an arbitrary failure"
-            );
+            store
+                .legacy_alias_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            epoch_before,
+            "an unloaded cache after a successful load must be an epoch bump, not an arbitrary failure"
+        );
         store
             .load_legacy_aliases()
             .await
@@ -68,12 +68,12 @@ async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
     }
 
     assert_eq!(
-            store
-                .migration_write_deadline_calls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "null-namespace recovery and alias refresh must run in one write_with_deadline_migration turn"
-        );
+        store
+            .migration_write_deadline_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "null-namespace recovery and alias refresh must run in one write_with_deadline_migration turn"
+    );
     assert!(
         store
             .legacy_aliases_loaded
@@ -206,8 +206,8 @@ async fn one_turn_migration_holds_writer_turn_for_both_heavy_legs() {
         "the turn hold cannot exceed the whole migration call: held={held:?}, elapsed={elapsed:?}"
     );
     eprintln!(
-            "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
-        );
+        "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
+    );
 }
 
 /// Finding 2 (#590): a writer queued behind a held turn must report busy
@@ -288,9 +288,9 @@ async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
         "the writer must really wait for the held turn; elapsed={elapsed:?}"
     );
     assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
-        );
+        elapsed < std::time::Duration::from_secs(1),
+        "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
+    );
 
     drop(held);
     store
@@ -315,37 +315,45 @@ async fn queued_write_execution_budget_starts_after_turn_acquired() {
     let store = open(&db);
     store.init("ns").await.expect("init store");
 
-    let held = store.write_lock.clone().lock_owned().await;
-    let releaser = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-        drop(held);
-    });
+    // The queue wait runs under a 2 s TURN_WAIT scope so the 600 ms held
+    // turn fits comfortably inside it even on a slow macOS runner; the
+    // execution budget below is the real assertion, not the queue bound.
+    let elapsed = TURN_WAIT
+        .scope(std::time::Duration::from_secs(2), async {
+            let held = store.write_lock.clone().lock_owned().await;
+            let releaser = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                drop(held);
+            });
 
-    // Budget is 500ms. Old code anchored the deadline before the 180ms
-    // queue wait, leaving ~320ms for execution, so a 400ms statement times
-    // out. New code starts the execution deadline after acquiring the
-    // turn, so 100ms of the full 500ms budget remains spare. The queue
-    // wait stays well under its own 250ms bound.
-    let start = std::time::Instant::now();
-    store
-        .write_with_deadline_admitted(
-            "post-queue write",
-            None,
-            false,
-            std::time::Duration::from_millis(500),
-            std::panic::Location::caller(),
-            |_conn| {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                Ok(())
-            },
-        )
-        .await
-        .expect("execution budget must be fresh after queue wait");
-    let elapsed = start.elapsed();
-    releaser.await.expect("releaser");
+            // Budget is 1000ms. Old code anchored the deadline before the
+            // 600ms queue wait, leaving 1000ms - 600ms = 400ms < 550ms for
+            // execution, so the statement times out (it fails by 150ms).
+            // New code starts the execution deadline after acquiring the
+            // turn, so the 550ms statement runs against the full 1000ms
+            // budget with 450ms of headroom for OS scheduler/timer slack.
+            let start = std::time::Instant::now();
+            store
+                .write_with_deadline_admitted(
+                    "post-queue write",
+                    None,
+                    false,
+                    std::time::Duration::from_millis(1000),
+                    std::panic::Location::caller(),
+                    |_conn| {
+                        std::thread::sleep(std::time::Duration::from_millis(550));
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("execution budget must be fresh after queue wait");
+            releaser.await.expect("releaser");
+            start.elapsed()
+        })
+        .await;
 
     assert!(
-        elapsed >= std::time::Duration::from_millis(580),
+        elapsed >= std::time::Duration::from_millis(1100),
         "test must actually wait in queue then execute: {elapsed:?}"
     );
 }
