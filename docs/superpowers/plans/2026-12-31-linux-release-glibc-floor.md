@@ -1,5 +1,7 @@
 # Linux Release glibc Floor Implementation Plan
 
+> **Record, not a tracker:** this is the plan as written before implementation. Its checkboxes were not updated; completion evidence is recorded in pull request #1149.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make published Linux binaries run on Ubuntu 24.04, Debian 13, and Rocky Linux 10 by pinning publishing builds to Ubuntu 24.04, bounding ELF symbol requirements, and gating releases with `podman` container load checks.
@@ -30,17 +32,28 @@
 
 ## Milestones and execution order (spec-first, eval-first, TDD)
 
-1. **M0 — Owner floor decision + spec baseline (Task 0).** Record supported distro floor sign-off; spec is the source of truth.  
+1. **M0 — Owner floor decision + spec baseline (Task 0).** Record supported distro floor sign-off; spec is the source of truth.
+
    _Acceptance:_ owner sign-off recorded; unsupported distros explicit; no code before decision.
-2. **M1 — Eval/fixture harness + ELF checker (Task 1).** Capture real v1.19.1 readelf fixtures on Linux first; write failing tests then implement checker; wire self-test into `scripts (ubuntu)`.  
+
+2. **M1 — Eval/fixture harness + ELF checker (Task 1).** Capture real v1.19.1 readelf fixtures on Linux first; write failing tests then implement checker; wire self-test into `scripts (ubuntu)`.
+
    _Acceptance:_ fixtures captured in separate per-arch dirs; all fixture/fail-closed tests pass with exact `FAIL:` assertions; self-test gates `test (ubuntu)`.
-3. **M2 — Pinned publishing builders + ELF gate (Task 2).** Pin release/nightly Linux runners; run checker from `workflow_sha` in release; document older-tag overwrite behavior.  
+
+3. **M2 — Pinned publishing builders + ELF gate (Task 2).** Pin release/nightly Linux runners; run checker from `workflow_sha` in release; document older-tag overwrite behavior.
+
    _Acceptance:_ no Linux publishing job uses `ubuntu-latest`; ELF gate runs before packaging; required check names unchanged.
-4. **M3 — Podman container load checks (Task 3).** Ensure podman, load binary in Ubuntu 24.04/Debian 13/Rocky 10, compare exact version.  
+
+4. **M3 — Podman container load checks (Task 3).** Ensure podman, load binary in Ubuntu 24.04/Debian 13/Rocky 10, compare exact version.
+
    _Acceptance:_ podman-only `--network none` loop present in both workflows; exact non-empty version check; YAML/YAML-grep checks pass.
-5. **M4 — Dry-run and nightly safety gates (Task 4 + Task 5 dry-runs).** Add release dry*run input/validation/ref/sha/publish skip and nightly dry_run/main-only publish guard; execute dry-runs and negative guard dispatches.  
-   \_Acceptance:* expression/grep checks pass; dry-run passes both Linux arches and skips publish; guard-negative dispatches fail verify without publish; nightly dry-run skips publish and run URLs recorded.
-6. **M5 — Evidence, §7.2 gap-family review, docs, draft PR, post-merge verification (Task 5).** Verify real v1.19.1 assets on Linux, record measured maxima and dry-run URLs, update docs/changelog, run §7.2 gap-family review before merge recommendation, open well-documented draft PR, and after release/nightly observe/close #1143.  
+
+5. **M4 — Dry-run and nightly safety gates (Task 4 + Task 5 dry-runs).** Add release dry\*run input/validation/ref/sha/publish skip and nightly dry_run/main-only publish guard; execute dry-runs and negative guard dispatches.
+
+   \_Acceptance:\* expression/grep checks pass; dry-run passes both Linux arches and skips publish; guard-negative dispatches fail verify without publish; nightly dry-run skips publish and run URLs recorded.
+
+6. **M5 — Evidence, §7.2 gap-family review, docs, draft PR, post-merge verification (Task 5).** Verify real v1.19.1 assets on Linux, record measured maxima and dry-run URLs, update docs/changelog, run §7.2 gap-family review before merge recommendation, open well-documented draft PR, and after release/nightly observe/close #1143.
+
    _Acceptance:_ real asset amd64 exit1/arm64 exit0 recorded; docs match measured evidence and keep smoke-test 26.04 harness; §7.2 review recorded; draft PR documents owner decision/pending checks; #1143 only closed after a new release passes.
 
 ---
@@ -128,7 +141,8 @@ Include tests asserting exact error text (not only exit code):
 
 - [ ] **Step 2: Run tests to verify RED**
 
-Run: `python3 -I scripts/test_check_linux_elf_floor.py`  
+Run: `python3 -I scripts/test_check_linux_elf_floor.py`
+
 Expected: all tests FAIL/ERROR against missing checker; failures show intended checker behavior, not a traceback in test code.
 
 - [ ] **Step 3: Implement `scripts/check-linux-elf-floor.py`**

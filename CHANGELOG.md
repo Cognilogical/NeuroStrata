@@ -4,6 +4,12 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
+## [1.20.1] - Unreleased
+
+> The v1.19.1 and v1.20.0 `linux-amd64` archives need glibc 2.43 and do not load on Ubuntu 24.04. Linux builds are now pinned to Ubuntu 24.04 and checked before they are packaged (#1143).
+
+---
+
 ## [1.20.0] - 2027-01-01
 
 > This release collects the changes since v1.19.1: send-once context delivery and the Generational Context Graph, claims and session custody as first-class state, durable event outbox and store migration safety, plugin and harness correctness across Claude Code, Codex, OpenCode, Hermes, OpenClaw and GitHub CLI, a read-only shell guard fast path, staged auto-fix, the Rust 2024 edition migration (`Cargo.toml`, `crates/neurostrata-core/Cargo.toml`, `crates/neurostrata-wasm/Cargo.toml`, `crates/ontobug/Cargo.toml`, #1112), and the LadybugDB 0.22.3 → 0.24.1 upgrade.

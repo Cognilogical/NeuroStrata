@@ -19,8 +19,9 @@ def fixture(files):
         " Addr: 0x0000000000000000  Offset: 0x00000008  Link: 5 (.dynstr)",
     ]
     for f_index, (filename, names) in enumerate(files):
+        offset = f"0x{f_index * 16:04x}" if f_index else "000000"
         lines.append(
-            f"  {f_index * 16:06x}: Version: 1  File: {filename}  Cnt: {len(names)}"
+            f"  {offset}: Version: 1  File: {filename}  Cnt: {len(names)}"
         )
         for n_index, name in enumerate(names):
             lines.append(
@@ -32,6 +33,14 @@ def fixture(files):
 PASS_FIXTURE = fixture(
     [("libc.so.6", ["GLIBC_2.39", "GLIBCXX_3.4.31", "CXXABI_1.3.15"])]
 )
+
+
+class FixtureHelperTest(unittest.TestCase):
+    def test_file_offsets_match_readelf(self):
+        # readelf prints zero as 000000 and every later offset as 0x....
+        text = fixture([("liba.so", ["GLIBC_2.2.5"]), ("libb.so", ["GLIBC_2.3"])])
+        self.assertIn("\n  000000: Version: 1  File: liba.so", text)
+        self.assertIn("\n  0x0010: Version: 1  File: libb.so", text)
 
 
 class FloorCheckerTestCase(unittest.TestCase):

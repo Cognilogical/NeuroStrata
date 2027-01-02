@@ -77,6 +77,28 @@ class ReleaseLinuxFloorWorkflowTest(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", self.release_release)
         self.assertIn("github.ref == 'refs/heads/main'", self.release_release)
 
+    def test_release_publishes_a_rebuild_dispatched_from_its_own_tag(self):
+        guard = (
+            "if: ${{ !inputs.dry_run && (github.event_name == 'push' || "
+            "github.ref == 'refs/heads/main' || "
+            "github.ref == format('refs/tags/{0}', inputs.tag)) }}\n"
+        )
+        self.assertIn(guard, self.release_release)
+
+    def test_release_publish_is_serialized_per_tag(self):
+        self.assertIn(
+            "    concurrency:\n"
+            "      group: release-publish-${{ inputs.tag || github.ref_name }}\n"
+            "      cancel-in-progress: false\n",
+            self.release_release,
+        )
+
+    def test_release_checker_checkout_is_linux_only(self):
+        self.assertRegex(
+            self.release_build,
+            r"- name: Checkout release floor checker\n        if: runner\.os == 'Linux'\n",
+        )
+
     def test_nightly_dry_run_and_main_only_publish_guard(self):
         self.assertIn("dry_run:", self.nightly)
         self.assertIn("if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}", self.nightly_publish)

@@ -222,8 +222,17 @@ Linux build jobs run `scripts/check-linux-elf-floor.py` and load-test the
 binary with podman in `docker.io/library/ubuntu:24.04`,
 `docker.io/library/debian:13`, and `docker.io/rockylinux/rockylinux:10`.
 Ubuntu 22.04, Debian 12, and Rocky Linux 9 are not supported by these builds
-(follow-up: neurostrata-fbv3). The v1.19.1 `linux-amd64` archive predates this floor and remains
-broken on Ubuntu 24.04/Debian 13; the v1.19.1 arm64 archive already runs there.
+(follow-up: neurostrata-fbv3). The v1.19.1 and v1.20.0 `linux-amd64` archives predate this floor
+and do not load on Ubuntu 24.04; their arm64 archives do.
+
+The checker refuses a `GLIBC_*`, `GLIBCXX_*` or `CXXABI_*` name that has no version number, such as
+`GLIBC_ABI_DT_RELR` (`FAIL: ... unrecognised non-numeric version name`). If a build legitimately
+needs one, confirm that all three supported images provide it, add the exact name to
+`NON_NUMERIC_ALLOWLIST` in `scripts/check-linux-elf-floor.py`, and add a test for it.
+
+To rebuild a published tag, dispatch `release.yml` with `tag` set, from `main` or from that same tag.
+A dispatch from any other branch builds and checks but does not publish. A dispatch from the tag runs
+the workflow file stored in that tag, so older tags keep their older behaviour.
 
 Verify a downloaded release archive (and the checksum file) against the workflow
 identity that built it (ns-750):
