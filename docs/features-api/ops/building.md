@@ -231,8 +231,10 @@ needs one, confirm that all three supported images provide it, add the exact nam
 `NON_NUMERIC_ALLOWLIST` in `scripts/check-linux-elf-floor.py`, and add a test for it.
 
 To rebuild a published tag, dispatch `release.yml` with `tag` set, from `main` or from that same tag.
-A dispatch from any other branch builds and checks but does not publish. A dispatch from the tag runs
-the workflow file stored in that tag, so older tags keep their older behaviour.
+A dispatch from any other branch or tag builds and checks but does not publish. A dispatch from the
+tag, or re-running its old run, uses the workflow file stored in that tag. Tags up to and including
+`v1.20.0` predate the library floor: rebuild them only from `main`, and never re-run their old runs,
+which would upload `linux-amd64` binaries that need glibc 2.43 again.
 
 Verify a downloaded release archive (and the checksum file) against the workflow
 identity that built it (ns-750):
