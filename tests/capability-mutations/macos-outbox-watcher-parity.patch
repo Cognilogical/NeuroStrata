@@ -1,0 +1,29 @@
+diff --git a/src/ingest_watch.rs b/src/ingest_watch.rs
+--- a/src/ingest_watch.rs
++++ b/src/ingest_watch.rs
+@@ -556,23 +556,10 @@ fn translate_create_for_path(path: &Path, check_absent: bool) -> WatchEventKind
+ /// translates to `Remove` instead, mirroring the raced-delete arms for
+ /// `Modify` and `Any | Other`. Only a proven NotFound/ENOTDIR converts; any
+ /// other stat failure keeps `Create` (unknown != deleted) and is logged.
+ fn translate_create_for_path(path: &Path, check_absent: bool) -> WatchEventKind {
+-    if !check_absent {
+-        return WatchEventKind::Create;
+-    }
+-    match std::fs::symlink_metadata(path) {
+-        Err(error) if is_not_found_like(&error) => WatchEventKind::Remove,
+-        Err(error) => {
+-            tracing::debug!(
+-                "create path {} unreadable ({}); keeping Create (unknown != deleted)",
+-                path.display(),
+-                error
+-            );
+-            WatchEventKind::Create
+-        }
+-        Ok(_) => WatchEventKind::Create,
+-    }
++    let _ = (path, check_absent);
++    WatchEventKind::Create
+ }
+ 
+ /// Translate one native notification into the normalized core event. Returns
+ /// `None` for read-side notifications: ingesting a root reads its files, and
