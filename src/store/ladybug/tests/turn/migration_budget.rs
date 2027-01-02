@@ -315,37 +315,45 @@ async fn queued_write_execution_budget_starts_after_turn_acquired() {
     let store = open(&db);
     store.init("ns").await.expect("init store");
 
-    let held = store.write_lock.clone().lock_owned().await;
-    let releaser = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-        drop(held);
-    });
+    // The queue wait runs under a 2 s TURN_WAIT scope so the 600 ms held
+    // turn fits comfortably inside it even on a slow macOS runner; the
+    // execution budget below is the real assertion, not the queue bound.
+    let elapsed = TURN_WAIT
+        .scope(std::time::Duration::from_secs(2), async {
+            let held = store.write_lock.clone().lock_owned().await;
+            let releaser = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                drop(held);
+            });
 
-    // Budget is 500ms. Old code anchored the deadline before the 180ms
-    // queue wait, leaving ~320ms for execution, so a 400ms statement times
-    // out. New code starts the execution deadline after acquiring the
-    // turn, so 100ms of the full 500ms budget remains spare. The queue
-    // wait stays well under its own 250ms bound.
-    let start = std::time::Instant::now();
-    store
-        .write_with_deadline_admitted(
-            "post-queue write",
-            None,
-            false,
-            std::time::Duration::from_millis(500),
-            std::panic::Location::caller(),
-            |_conn| {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                Ok(())
-            },
-        )
-        .await
-        .expect("execution budget must be fresh after queue wait");
-    let elapsed = start.elapsed();
-    releaser.await.expect("releaser");
+            // Budget is 1000ms. Old code anchored the deadline before the
+            // 600ms queue wait, leaving 1000ms - 600ms = 400ms < 550ms for
+            // execution, so the statement times out (it fails by 150ms).
+            // New code starts the execution deadline after acquiring the
+            // turn, so the 550ms statement runs against the full 1000ms
+            // budget with 450ms of headroom for OS scheduler/timer slack.
+            let start = std::time::Instant::now();
+            store
+                .write_with_deadline_admitted(
+                    "post-queue write",
+                    None,
+                    false,
+                    std::time::Duration::from_millis(1000),
+                    std::panic::Location::caller(),
+                    |_conn| {
+                        std::thread::sleep(std::time::Duration::from_millis(550));
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("execution budget must be fresh after queue wait");
+            releaser.await.expect("releaser");
+            start.elapsed()
+        })
+        .await;
 
     assert!(
-        elapsed >= std::time::Duration::from_millis(580),
+        elapsed >= std::time::Duration::from_millis(1100),
         "test must actually wait in queue then execute: {elapsed:?}"
     );
 }

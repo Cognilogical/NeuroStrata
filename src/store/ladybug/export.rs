@@ -75,12 +75,37 @@ impl LadybugStore {
         coordinated: bool,
         during_copy: &dyn Fn(&str),
     ) -> Result<()> {
+        Self::export_database_files_inner(source, dir, coordinated, during_copy, &mut |_| {})
+    }
+
+    /// Test-only entry point that runs `between_copy` between each member
+    /// copy and its post-copy stat, so the retry/abort arithmetic is
+    /// testable without racing a real writer (#209).
+    #[cfg(test)]
+    pub(super) fn export_database_files_with_copy_hook(
+        source: &std::path::Path,
+        dir: &std::path::Path,
+        between_copy: &mut dyn FnMut(&std::path::Path),
+    ) -> Result<()> {
+        Self::export_database_files_inner(source, dir, false, &|_| {}, between_copy)
+    }
+
+    /// [`Self::export_database_files_with_provenance_observed`] with an
+    /// explicit between-copy hook. Production passes a no-op, so its
+    /// behavior is unchanged.
+    fn export_database_files_inner(
+        source: &std::path::Path,
+        dir: &std::path::Path,
+        coordinated: bool,
+        during_copy: &dyn Fn(&str),
+        between_copy: &mut dyn FnMut(&std::path::Path),
+    ) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let target = dir.join("ladybug.store");
         // Bracketed copy: an external writer mutating the file between the
         // stat calls means the copy is torn, so retry once and abort the
         // snapshot if it still changes (issue #95).
-        copy_file_bracketed(source, &target, "source store")?;
+        copy_file_bracketed_with(source, &target, "source store", &mut *between_copy)?;
         during_copy("ladybug.store");
 
         // A WAL left behind after the checkpoint (or before recovery in
@@ -119,25 +144,28 @@ impl LadybugStore {
                 } else {
                     ".wal"
                 };
-                copy_file_bracketed(
+                copy_file_bracketed_with(
                     &append_suffix(source, wal_suffix),
                     &dest_wal,
                     "write-ahead log",
+                    &mut *between_copy,
                 )?;
                 during_copy("ladybug.store.wal");
                 remove_stale(&dest_checkpoint_wal)?;
             }
             WalRole::Both => {
-                copy_file_bracketed(
+                copy_file_bracketed_with(
                     &append_suffix(source, ".wal"),
                     &dest_wal,
                     "active write-ahead log",
+                    &mut *between_copy,
                 )?;
                 during_copy("ladybug.store.wal");
-                copy_file_bracketed(
+                copy_file_bracketed_with(
                     &append_suffix(source, ".wal.checkpoint"),
                     &dest_checkpoint_wal,
                     "frozen write-ahead log",
+                    &mut *between_copy,
                 )?;
                 during_copy("ladybug.store.wal.checkpoint");
             }
@@ -169,7 +197,7 @@ impl LadybugStore {
             let from = append_suffix(source, suffix);
             let to = dir.join(member);
             if from.exists() {
-                copy_file_bracketed(&from, &to, label)?;
+                copy_file_bracketed_with(&from, &to, label, &mut *between_copy)?;
                 during_copy(member);
             } else if to.exists() {
                 std::fs::remove_file(&to).map_err(|e| {
@@ -274,15 +302,6 @@ pub(super) fn append_suffix(base: &std::path::Path, suffix: &str) -> PathBuf {
     let mut os = base.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
-}
-
-/// [`copy_file_bracketed_with`] with no hook: the production copy.
-fn copy_file_bracketed(
-    source: &std::path::Path,
-    dest: &std::path::Path,
-    label: &str,
-) -> Result<()> {
-    copy_file_bracketed_with(source, dest, label, |_| {})
 }
 
 /// Copy one snapshot member, bracketed by its source `(len, mtime)` (#95, #209).
